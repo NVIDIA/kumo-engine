@@ -275,6 +275,19 @@ class DiskGraphEngine:
         can change selections because native sampling uses physical node IDs.
     :param num_shards: index shards.
     :param encoder_cutoffs: ``encoder_cutoff`` values whose column statistics an ingest computes.
+    :param history: optional temporal history specification (mapping or path to a JSON file)
+        declaring per-table ``'audit_log'``, ``'snapshots'`` (dated ``'times'`` or stacked
+        ``'snapshot_time'``), or ``'scd2'`` (``'valid_from'`` / ``'valid_to'``) sources, or a
+        top-level unified ``'audit_log'``. All referenced Parquet paths must be local.
+    :param history_mode: materialization mode for temporal history during dataset ingest;
+        only ``"versions"`` (in-place attribute and edge version sidecars) is supported on
+        dataset ingestion. Pre-built ``"event_table"`` snapshots can be opened via
+        ``from_snapshot()``.
+    :param allow_mutable_fkeys: whether temporal history may mutate foreign-key columns,
+        building temporal edge-version sidecars alongside attribute versions.
+    :param max_versions_per_node: maximum historical versions allowed per node before ingest
+        refuses, or ``None`` for unbounded. Defaults to ``50``.
+    :param mem_budget_mb: optional memory budget in MiB for temporal history ingestion.
     """
 
     name = "diskgraph"
@@ -288,7 +301,7 @@ class DiskGraphEngine:
         random_seed: int | None = 0,
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
-        history: Mapping[str, Any] | str | Path | None = None,
+        history: Mapping[str, Any] | str | os.PathLike[str] | None = None,
         history_mode: str = "versions",
         allow_mutable_fkeys: bool = False,
         max_versions_per_node: int | None = 50,
@@ -316,7 +329,7 @@ class DiskGraphEngine:
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
         binding: IndexBinding | None = None,
-        history: Mapping[str, Any] | str | Path | None = None,
+        history: Mapping[str, Any] | str | os.PathLike[str] | None = None,
         history_mode: str = "versions",
         allow_mutable_fkeys: bool = False,
         max_versions_per_node: int | None = 50,
@@ -324,8 +337,11 @@ class DiskGraphEngine:
     ) -> None:
         if isinstance(encoder_cutoffs, str):
             raise TypeError("encoder_cutoffs is a list of cutoffs; wrap a single one in a list")
-        if history is not None and not isinstance(history, (Mapping, str, Path)):
-            raise TypeError("history must be a mapping or a path to a JSON file")
+        if history is not None:
+            if not isinstance(history, (Mapping, str, os.PathLike)):
+                raise TypeError("history must be a mapping or a path to a JSON file")
+            if isinstance(history, os.PathLike) and not isinstance(os.fspath(history), str):
+                raise TypeError("history must be a mapping or a path to a JSON file")
         _validate_history_options(
             history_mode=history_mode,
             allow_mutable_fkeys=allow_mutable_fkeys,
@@ -704,6 +720,14 @@ class DiskGraphSource:
         metadata = read_index_metadata(artifact.path)
         self._clock = metadata.get("timestamp_unit", "seconds")
         self._versioned_tables, self._versioned_relations = read_versioned_info(artifact.path)
+        version_info = json.loads(diskgraph.versioned_tables_info(artifact.path))
+        self._versioned_changed_columns: dict[str, frozenset[str]] = {
+            table_name: frozenset(
+                (*info.get("changed_columns", ()), *info.get("mutable_fkeys", ()))
+            )
+            for table_name, info in version_info.get("tables", {}).items()
+            if info.get("changed_columns") or info.get("mutable_fkeys")
+        }
         self.has_history = bool(self._versioned_tables or self._versioned_relations)
         self._num_threads = num_threads
         self._random_seed = random_seed
@@ -779,6 +803,10 @@ class DiskGraphSource:
         from diskgraph import convert_ticks
 
         if value is None:
+            if self.has_history:
+                raise ValueError(
+                    "as_of_time is required when the DiskGraph engine serves temporal history"
+                )
             return 0  # Clockless contracts have no anchor timestamp.
         if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
             value = dt.datetime.combine(value, dt.time(), tzinfo=dt.UTC)
@@ -1400,9 +1428,16 @@ class DiskGraphSource:
             if cutoff is None
             else self._diskgraph.convert_ticks(cutoff, "nanoseconds", self._clock, rounding="floor")
         )
+        filtered = [
+            item
+            for item in requests
+            if item[1] not in self._versioned_changed_columns.get(item[0], ())
+        ]
+        if not filtered:
+            return ColumnStats({}, {"value": ticks, "unit": self._clock})
         return read_column_stats(
             self._index_path,
-            requests,
+            filtered,
             ticks,
             self._clock,
             self._num_threads,
@@ -1410,6 +1445,15 @@ class DiskGraphSource:
         )
 
     def column_text(self, encoder: TableColumnEncoder, cutoff: int | None) -> tuple[str, str]:
+        versioned = [
+            f"{table}.{column}"
+            for table, column in encoder.columns
+            if column in self._versioned_changed_columns.get(table, ())
+        ]
+        if versioned:
+            raise ValueError(
+                f"cannot train base-row text tokenizer from versioned changed columns {versioned!r}"
+            )
         ticks = (
             None
             if cutoff is None
@@ -1459,6 +1503,13 @@ class DiskGraphSource:
         required: Sequence[str],
         cutoff: int | None,
     ) -> str:
+        changed = self._versioned_changed_columns.get(table, frozenset())
+        referenced = sorted(({column for column, _, _ in columns} | set(required)) & changed)
+        if referenced:
+            raise ValueError(
+                f"native token length planning does not support versioned changed columns "
+                f"{referenced!r} on table {table!r}; batch by sample count alone"
+            )
         ticks = (
             None
             if cutoff is None
@@ -2474,6 +2525,12 @@ class DiskGraphSource:
                     physical in self._versioned_relations
                     or target_table in self._versioned_tables
                 ):
+                    if clock is not None:
+                        raise ValueError(
+                            f"DiskGraph cannot run strategy='uniform' on timed versioned "
+                            f"traversal {traversal.relation!r} -> {target_table!r} "
+                            f"(clock {clock!r}); use strategy='recent'"
+                        )
                     sampling_strategy, missing_time_policy = (
                         "temporal_most_recent",
                         "uniform_fallback",
@@ -2682,18 +2739,40 @@ class DiskGraphSource:
             }
         runtime = getattr(self, "_runtime_batch", None)
         if runtime is not None and table in runtime.raw_features:
-            ids = runtime.graphs["main"].node_ids.get(table)
+            graph = runtime.graphs["main"]
+            ids = graph.node_ids.get(table)
             if ids is not None and np.array_equal(ids.to_numpy(), np.asarray(node_ids)):
-                batches = runtime.raw_features[table].record_batches
-                if batches:
-                    data = self._pa.Table.from_batches(batches)
-                    if all(name in data.column_names for name in names):
-                        return {
-                            name: self._decode_decimal_array(
-                                table, name, data[name].combine_chunks()
+                cutoffs_match = True
+                if table in self._versioned_tables or anchor_times is not None:
+                    task = getattr(runtime, "task", None)
+                    seed_timestamps = getattr(task, "seed_timestamps", None)
+                    owners = getattr(graph, "batch_dict", {}).get(table)
+                    if anchor_times is None or seed_timestamps is None or owners is None:
+                        cutoffs_match = False
+                    else:
+                        seed_np = seed_timestamps.to_numpy(zero_copy_only=False)
+                        owners_np = owners.to_numpy(zero_copy_only=False)
+                        cutoffs_match = (
+                            len(owners_np) == len(node_ids)
+                            and len(seed_np) > 0
+                            and int(owners_np.min()) >= 0
+                            and int(owners_np.max()) < len(seed_np)
+                            and np.array_equal(
+                                seed_np[owners_np],
+                                np.asarray(anchor_times, dtype=np.int64),
                             )
-                            for name in names
-                        }
+                        )
+                if cutoffs_match:
+                    batches = runtime.raw_features[table].record_batches
+                    if batches:
+                        data = self._pa.Table.from_batches(batches)
+                        if all(name in data.column_names for name in names):
+                            return {
+                                name: self._decode_decimal_array(
+                                    table, name, data[name].combine_chunks()
+                                )
+                                for name in names
+                            }
         take_indices_arrow = None
         if anchor_times is not None and table in self._versioned_tables:
             groups: dict[int, list[int]] = {}

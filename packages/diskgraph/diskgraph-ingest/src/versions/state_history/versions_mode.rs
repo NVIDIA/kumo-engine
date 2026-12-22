@@ -376,7 +376,7 @@ fn encode_and_emit_node(
     fk_writer: &mut Option<ShardFkStreamWriter<'_>>,
     changed_cols: &mut [bool],
     refusals: &mut BTreeMap<String, RefusalGroup>,
-) -> Result<()> {
+) -> Result<u64> {
     // Collapse transitions onto index-clock ticks: `(m, old_v_idx, new_v_idx)`.
     let mut by_tick: BTreeMap<i64, Vec<(usize, usize, usize)>> = BTreeMap::new();
     for (v_idx, tick, changed_m) in &res.transitions {
@@ -412,7 +412,7 @@ fn encode_and_emit_node(
             }
         }
         if bad_fk {
-            return Ok(());
+            return Ok(0);
         }
     }
 
@@ -490,7 +490,7 @@ fn encode_and_emit_node(
                         detail,
                     ),
                 );
-                return Ok(());
+                return Ok(0);
             }
         }
     }
@@ -514,7 +514,7 @@ fn encode_and_emit_node(
                 format!("the create-time row has {v0_len} bytes"),
             ),
         );
-        return Ok(());
+        return Ok(0);
     }
 
     let mut last_tick_for_col: Vec<i64> = vec![i64::MIN; mutated_m_order.len()];
@@ -602,7 +602,7 @@ fn encode_and_emit_node(
                                 detail,
                             ),
                         );
-                        return Ok(());
+                        return Ok(0);
                     }
                 }
             };
@@ -658,41 +658,42 @@ fn encode_and_emit_node(
                     format!("the row has {row_len} bytes"),
                 ),
             );
-            return Ok(());
+            return Ok(0);
         }
         if stored_any {
             version_ticks.push(tick);
+            if let Some(limit) = ctx.max_versions_per_node {
+                if version_ticks.len() > limit {
+                    record_refusal(
+                        refusals,
+                        reasons::TOO_MANY_VERSIONS_PER_NODE,
+                        make_sample(
+                            ctx.name,
+                            None,
+                            key_display(),
+                            None,
+                            format!(
+                                "node exceeds max_versions_per_node={limit} (at least {} versions)",
+                                version_ticks.len()
+                            ),
+                        ),
+                    );
+                    return Ok(0);
+                }
+            }
         }
     }
 
     if version_ticks.is_empty() {
-        return Ok(());
-    }
-    if let Some(limit) = ctx.max_versions_per_node {
-        if version_ticks.len() > limit {
-            record_refusal(
-                refusals,
-                reasons::TOO_MANY_VERSIONS_PER_NODE,
-                make_sample(
-                    ctx.name,
-                    None,
-                    key_display(),
-                    None,
-                    format!(
-                        "node has {} versions, exceeding max_versions_per_node={limit}",
-                        version_ticks.len()
-                    ),
-                ),
-            );
-            return Ok(());
-        }
+        return Ok(0);
     }
     if !refusals.is_empty() {
         writer.abort();
         *fk_writer = None;
-        return Ok(());
+        return Ok(0);
     }
 
+    let emitted_changes: u64 = col_pairs.iter().map(|p| p.len() as u64).sum();
     for (pos, &m) in mutated_m_order.iter().enumerate() {
         if !col_pairs[pos].is_empty() {
             changed_cols[ctx.cand_col_indices[m]] = true;
@@ -743,7 +744,7 @@ fn encode_and_emit_node(
             }
         }
     }
-    Ok(())
+    Ok(emitted_changes)
 }
 
 fn fold_state_shard(
@@ -872,10 +873,8 @@ fn fold_state_shard(
         if res.transitions.is_empty() {
             continue;
         }
-        counts.changes += res.cell_changes;
-        counts.nodes += 1;
 
-        encode_and_emit_node(
+        let emitted_changes = encode_and_emit_node(
             ctx,
             node_id,
             local,
@@ -891,6 +890,10 @@ fn fold_state_shard(
             &mut changed_cols,
             &mut refusals,
         )?;
+        if emitted_changes > 0 {
+            counts.changes += emitted_changes;
+            counts.nodes += 1;
+        }
     }
 
     if refusals.is_empty() {

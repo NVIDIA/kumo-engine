@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -547,6 +549,7 @@ class ComputeCluster:
         mem_budget_mb: int | None = None,
     ) -> Any:
         from kumo.engine.graph import (
+            _fingerprint_history_files,
             _normalize_history,
             _validate_history_options,
         )
@@ -561,17 +564,48 @@ class ComputeCluster:
         )
         self._recover()
         history_key = _normalize_history(history)
-        return self._coalesce(
-            (
+        coalesce_key: tuple[Any, ...] | None
+        if history_key is not None:
+            history_files, has_unknown = _fingerprint_history_files(
+                json.loads(history_key)
+            )
+            if has_unknown:
+                coalesce_key = None
+            else:
+                history_content_digest = hashlib.sha256(
+                    json.dumps(
+                        history_files,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                coalesce_key = (
+                    "snapshot",
+                    graph.id,
+                    precision,
+                    record_sources,
+                    history_key,
+                    history_content_digest,
+                    history_mode,
+                    bool(allow_mutable_fkeys),
+                    max_versions_per_node,
+                    mem_budget_mb,
+                )
+        else:
+            coalesce_key = (
                 "snapshot",
                 graph.id,
                 precision,
                 record_sources,
-                history_key,
+                None,
+                None,
                 history_mode,
                 bool(allow_mutable_fkeys),
                 max_versions_per_node,
-            ),
+                mem_budget_mb,
+            )
+        return self._coalesce(
+            coalesce_key,
             lambda producer, runtime: runtime.load(
                 get_ray().get(
                     producer.snapshot.remote(

@@ -2,7 +2,7 @@
 
 Tables whose rows are updated in place (for example, ticket `status`, `priority`, `score`, or an assignee/team foreign key `group_id`) cause future leakage if DiskGraph only indexes their latest state: a model predicting at time `tau` would see edits that happened after `tau`.
 
-Kumo Engine ingests an audit log alongside your base tables so GNN sampling, training-table generation (TTGen), evaluation, and batch prediction read point-in-time (PIT) node attributes and mutable foreign keys rather than future edits. Exact anchoring nuances for link-prediction RHS tables, `fact_time` entity-side filters, and dataset-level statistics/tokenizers are documented in the sections below.
+Kumo Engine ingests temporal history (audit logs, periodic table snapshots, or SCD Type 2 tables) alongside your base tables so GNN sampling, training-table generation (TTGen), evaluation, and batch prediction read point-in-time (PIT) node attributes and mutable foreign keys rather than future edits. Exact anchoring nuances for link-prediction RHS tables, `fact_time` entity-side filters, and dataset-level statistics/tokenizers are documented in the sections below.
 
 ## Quickstart
 
@@ -78,9 +78,12 @@ metrics = trainer.evaluate(preds, labels_snapshot=snapshot)
 
 **Rule of thumb:** use `history_mode="versions"` by default. Use `history_mode="event_table"` when you specifically want the GNN to aggregate over edit history as neighbor nodes or want an index without sidecars.
 
-## Audit-Log Input Contract
+## History Input Contract
 
-`graph.snapshot(..., history=...)` accepts a Python `dict` or JSON string in one of two mutually exclusive shapes (unknown JSON fields are rejected):
+`graph.snapshot(..., history=...)` accepts a Python `dict` or JSON string in one of two mutually exclusive top-level shapes (unknown JSON fields are rejected):
+
+- `"tables"`: per-table history entries where each table configures exactly one of `audit_log`, `snapshots`, or `scd2`.
+- `"audit_log"`: a single unified multi-table audit log routed by `table_column`.
 
 ### 1. Per-table audit logs
 
@@ -124,19 +127,74 @@ history = {
 }
 ```
 
+### 3. Periodic table snapshots (`snapshots`)
+
+Supply periodic point-in-time Parquet snapshots of a table with either an explicit 1:1 `times` list (one ISO-8601 timestamp per entry in `paths`) or a `snapshot_time` column inside the Parquet files (mutually exclusive):
+
+```python
+# Option A: explicit 1:1 timestamp per snapshot path
+history = {
+    "tables": {
+        "tickets": {
+            "snapshots": {
+                "paths": [
+                    "/data/tickets_2025_01_01.parquet",
+                    "/data/tickets_2025_02_01.parquet",
+                ],
+                "times": ["2025-01-01T00:00:00Z", "2025-02-01T00:00:00Z"],
+                # Optional: columns present in snapshots to exclude from diffing
+                # "ignore_columns": ["etl_loaded_at"],
+            }
+        }
+    }
+}
+
+# Option B: snapshot timestamp stored in a column inside the Parquet files
+history = {
+    "tables": {
+        "tickets": {
+            "snapshots": {
+                "paths": ["/data/tickets_snapshots.parquet"],
+                "snapshot_time": "as_of_ts",
+                # "ignore_columns": ["etl_loaded_at"],
+            }
+        }
+    }
+}
+```
+
+### 4. SCD Type 2 intervals (`scd2`)
+
+Supply Slowly Changing Dimension Type 2 Parquet files where each row carries its validity interval `[valid_from, valid_to)` (`NULL` `valid_to` represents the current open interval):
+
+```python
+history = {
+    "tables": {
+        "tickets": {
+            "scd2": {
+                "paths": ["/data/tickets_scd2.parquet"],
+                "valid_from": "effective_from",
+                "valid_to": "effective_to",
+                # Optional: metadata columns to ignore when computing state deltas
+                # "ignore_columns": ["is_current"],
+            }
+        }
+    }
+}
+```
+
 ### Validation rules (fail-closed)
 
-Ingest validates every audit row before publishing the index and refuses the build with a structured summary (counts + up to 5 sample rows per violation) if any invariant fails:
+Ingest validates every history row before publishing the index and refuses the build with a structured summary (counts + up to 5 sample rows per violation) if any invariant fails:
 
-- **Base state must be `latest`:** the final `new_value` for each `(table, key, column)` must equal the value currently stored in the base table (`last_value_mismatch`).
-- **Continuous change chain:** for consecutive edits on the same `(table, key, column)`, each row's `old_value` must equal the previous row's `new_value` (`old_value_mismatch`).
-- **Existing rows and columns only:** audit keys must exist in the base table (`new_row`) and columns must exist in its schema (`new_column`). Edge/link tables, tables without a primary key, float primary keys, and duplicate primary keys cannot be versioned.
+- **Base state must be `latest`:** the final state for each `(table, key, column)` must equal the value currently stored in the base table (`last_value_mismatch`).
+- **Continuous change chain (audit logs):** for consecutive edits on the same `(table, key, column)`, each row's `old_value` must equal the previous row's `new_value` (`old_value_mismatch`).
+- **Existing rows and columns only:** history keys must exist in the base table (`new_row`) and columns must exist in its schema (`new_column`, unless listed in `ignore_columns` for `snapshots` / `scd2`). Edge/link tables, tables without a primary key, float primary keys, and duplicate primary keys cannot be versioned.
 - **Unknown tables fail closed:** in shared per-table (`"table"`) or unified (`"audit_log"`) audit logs, any row referencing a table not present in the history spec fails closed (`UNKNOWN_TABLE_IN_AUDIT`) unless `"ignore_unknown_tables": True` (JSON `true`) is explicitly set.
 - **Per-node version cap (`max_versions_per_node`, default `50`):** in `versions` mode, `Graph.snapshot(..., max_versions_per_node=50)`, `diskgraph.build_versions`, and `diskgraph.ingest_with_history` default to refusing any node with more than 50 distinct version ticks (`TOO_MANY_VERSIONS_PER_NODE`) to prevent hot-node linear-scan read slowdowns. Pass an explicit integer (e.g., `max_versions_per_node=500`) to raise the cap, or `max_versions_per_node=None` to disable it.
 - **Immutable structural columns:** primary keys, `create_time`, `end_time`, weights, and edge sort-key columns cannot be mutated.
 - **Foreign keys require opt-in:** mutating any FK column is refused unless `allow_mutable_fkeys=True`. Even with `allow_mutable_fkeys=True`, FKs whose base edge sort key uses a weight on the source table or a timestamp column other than the source table's `create_time` are refused.
 - **Timestamp ordering:** every `changed_at` must be strictly after the row's `create_time` (`not_after_create_time`), and a single `(key, column)` cannot have two edits at the exact same `changed_at` (`duplicate_cell_time`).
-- **Audit logs only:** periodic table snapshots (`snapshots`) are currently rejected at ingest; supply an `audit_log`.
 
 In `event_table` mode, each row in `T` gets an initial `v0` event emitted at `create_time` (or `min(0, min_audit_ts - 1)` if `T` has no `time_column`), followed by one full-state snapshot row per distinct `changed_at`.
 
@@ -219,7 +277,7 @@ When the right-hand-side (RHS) target table of a temporal link prediction query 
 - **`LinkPredOutputType.TWO_TOWER` (recommended):** evaluates RHS features at each seed's exact point-in-time anchor `tau`.
 - **`ShallowRHS` and `Hybrid` (`RHSEmbeddingMode.FUSION` or `FEATURE`):**
   - **Training:** re-anchor cached RHS features per training batch via `store.at_anchor(tau)` to the **batch minimum** anchor timestamp, preventing future leakage across mixed-timestamp batches (when a batch mixes distinct anchors, a warning is logged recommending `TWO_TOWER`).
-  - **VAL / TEST evaluation:** on multi-anchor stages with versioned RHS features, anchor RHS features at the **stage minimum** timestamp so earlier evaluation seeds never see future RHS state. Single-anchor evaluation (including `PRED`, which enforces a single prediction anchor) or `LinkPredOutputType.TWO_TOWER` provides exact per-seed RHS features.
+  - **VAL / TEST evaluation:** on multi-anchor stages with versioned RHS features, both RHS features and the valid RHS candidate set are anchored at the **stage minimum** timestamp so earlier evaluation seeds never see future RHS state or candidates. Single-anchor evaluation (including `PRED`, which enforces a single prediction anchor) provides exact per-seed RHS features.
 
 ## PQL Patterns & Limitations in `event_table` Mode
 
@@ -242,7 +300,7 @@ In `event_table` mode, mutated columns and moved FKs live on `T__events` instead
 
 ## Lifecycle: Caching, Compatibility, Export/Load, and Ray `ComputeCluster`
 
-- **Automatic cache invalidation:** `graph.snapshot()` fingerprints the `history` spec, `history_mode`, `allow_mutable_fkeys`, and `(resolved_path, size, mtime_ns)` of all local audit-log files. Editing an audit file or toggling `history_mode` / `allow_mutable_fkeys` automatically invalidates the local snapshot cache and rebuilds. Remote audit URIs (`s3://`, `gs://`, etc.) bypass local reuse conservatively.
+- **Automatic cache invalidation:** `graph.snapshot()` stages local history files into a private temp directory, computes streaming SHA-256 content digests of the staged files alongside the `history` spec, `history_mode`, `allow_mutable_fkeys`, and `max_versions_per_node`, and feeds the staged paths to ingest. Editing any history file (even with the same size and mtime) or toggling options automatically invalidates the local snapshot cache and rebuilds. Remote history URIs (`s3://`, `gs://`, etc.) bypass local reuse conservatively.
 - **Snapshot export & load:** `snapshot.export(...)` and `GraphSnapshot.load_from_connector(...)` preserve `index_metadata.v2.json`, `versions/`, `versions/_edges/`, and (in `event_table` mode) the rewritten graph-config sidecar so reloaded snapshots keep full PIT behavior.
 - **Model export & load:** `trainer.export(...)` and `Trainer.load(...)` / `Trainer.load_from_connector(...)` persist `history_semantics` in `TrainingSpec`; `loaded_trainer.history_semantics`, `loaded_trainer.predict(...)`, and `loaded_trainer.evaluate(...)` reproduce the fitted semantics without re-specifying them.
 - **Ray `ComputeCluster`:** `history`, `history_mode`, `allow_mutable_fkeys`, `max_versions_per_node`, `mem_budget_mb`, and `history_semantics` are forwarded through `ComputeCluster.snapshot(...)` and `ComputeCluster.table(...)` and included in snapshot request coalescing keys.

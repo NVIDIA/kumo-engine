@@ -29,6 +29,124 @@ pub fn resolve_metadata_path(metadata_path: &Path) -> PathBuf {
     metadata_path.to_path_buf()
 }
 
+#[derive(Debug, Deserialize)]
+struct V2MetadataStub {
+    format_version: u32,
+    metadata_file: String,
+    #[serde(default)]
+    index_build_id: Option<String>,
+    timestamp_unit: TimeUnit,
+    #[serde(default)]
+    required_features: Vec<String>,
+}
+
+/// Read and validate [`DatasetMetadata`] from `metadata_path`.
+///
+/// When `metadata_path` points to `index_metadata.json`:
+/// - If companion `index_metadata.v2.json` exists alongside it, validates that
+///   `index_metadata.json` is a valid v2 stub (`format_version == 2`,
+///   `metadata_file == "index_metadata.v2.json"`) whose shared fields
+///   (`index_build_id`, `timestamp_unit`, `required_features`) agree with
+///   `index_metadata.v2.json`.
+/// - If `index_metadata.v2.json` is missing, fails closed when
+///   `index_metadata.json` is a v2 stub referencing a missing companion.
+///
+/// Callers that pass `index_metadata.v2.json` directly continue to parse that
+/// file as [`DatasetMetadata`].
+pub fn read_index_metadata(metadata_path: &Path) -> Result<DatasetMetadata> {
+    if metadata_path.file_name() != Some(OsStr::new(INDEX_METADATA_FILENAME)) {
+        let bytes = std::fs::read(metadata_path)?;
+        return Ok(serde_json::from_slice(&bytes)?);
+    }
+
+    let v2_path = metadata_path
+        .parent()
+        .map(|parent| parent.join(INDEX_METADATA_V2_FILENAME));
+    let v2_companion = match &v2_path {
+        Some(v2) => match std::fs::read(v2) {
+            Ok(bytes) => Some((v2.as_path(), bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(DiskgraphError::Io(err)),
+        },
+        None => None,
+    };
+
+    if let Some((v2, v2_bytes)) = v2_companion {
+        let stub_bytes = match std::fs::read(metadata_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(DiskgraphError::InvalidMetadata(format!(
+                    "{} exists but {} is missing",
+                    v2.display(),
+                    metadata_path.display()
+                )));
+            }
+            Err(err) => return Err(DiskgraphError::Io(err)),
+        };
+        let stub: V2MetadataStub = serde_json::from_slice(&stub_bytes).map_err(|err| {
+            DiskgraphError::InvalidMetadata(format!(
+                "{} exists but {} is not a valid v2 metadata stub: {err}",
+                v2.display(),
+                metadata_path.display()
+            ))
+        })?;
+        if stub.format_version != 2 || stub.metadata_file != INDEX_METADATA_V2_FILENAME {
+            return Err(DiskgraphError::InvalidMetadata(format!(
+                "{} has invalid v2 stub header (format_version={}, metadata_file={:?}); \
+                 expected format_version=2 and metadata_file={:?}",
+                metadata_path.display(),
+                stub.format_version,
+                stub.metadata_file,
+                INDEX_METADATA_V2_FILENAME
+            )));
+        }
+        let metadata: DatasetMetadata = serde_json::from_slice(&v2_bytes)?;
+        if stub.index_build_id != metadata.index_build_id
+            || stub.timestamp_unit != metadata.timestamp_unit
+            || stub.required_features != metadata.required_features
+        {
+            return Err(DiskgraphError::InvalidMetadata(format!(
+                "v2 metadata stub at {} disagrees with companion {} \
+                 (stub: build={:?}, unit={:?}, features={:?}; \
+                  v2: build={:?}, unit={:?}, features={:?})",
+                metadata_path.display(),
+                v2.display(),
+                stub.index_build_id,
+                stub.timestamp_unit,
+                stub.required_features,
+                metadata.index_build_id,
+                metadata.timestamp_unit,
+                metadata.required_features,
+            )));
+        }
+        return Ok(metadata);
+    }
+
+    let bytes = std::fs::read(metadata_path)?;
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        let is_v2_stub = val.get("format_version").and_then(|v| v.as_u64()) == Some(2)
+            || val.get("metadata_file").is_some();
+        if is_v2_stub {
+            let features: Vec<String> = val
+                .get("required_features")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Err(DiskgraphError::InvalidMetadata(format!(
+                "index metadata at {} is a v2 stub (required_features={:?}) referencing {} which is missing",
+                metadata_path.display(),
+                features,
+                INDEX_METADATA_V2_FILENAME
+            )));
+        }
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 /// Fail-closed stub written to `index_metadata.json` on versioned indexes so
 /// older DiskGraph readers that lack temporal-history support reject the index
 /// instead of silently serving latest values.
@@ -277,5 +395,139 @@ impl DatasetMetadata {
             .checked_div(10)
             .ok_or_else(|| DiskgraphError::InvalidMetadata("size inflation overflow".into()))?;
         Ok(inflated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("diskgraph-metadata-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_metadata(features: Vec<&str>) -> DatasetMetadata {
+        DatasetMetadata {
+            dataset_name: "test".into(),
+            index_build_id: Some("build-1".into()),
+            parent_index_build_id: None,
+            timestamp_unit: TimeUnit::Seconds,
+            required_features: features.into_iter().map(String::from).collect(),
+            node_types: vec![],
+            edge_relations: vec![],
+        }
+    }
+
+    #[test]
+    fn read_index_metadata_v1_and_v2_roundtrip() {
+        let dir = TempTestDir::new();
+        let meta = sample_metadata(vec![]);
+        let p = dir.path().join(INDEX_METADATA_FILENAME);
+        std::fs::write(&p, serde_json::to_vec(&meta).unwrap()).unwrap();
+        let read = read_index_metadata(&p).unwrap();
+        assert_eq!(read.index_build_id, meta.index_build_id);
+
+        let v2_meta = sample_metadata(vec![FEATURE_VERSIONS_V2]);
+        let v2_path = dir.path().join(INDEX_METADATA_V2_FILENAME);
+        std::fs::write(&v2_path, serde_json::to_vec(&v2_meta).unwrap()).unwrap();
+        std::fs::write(&p, serde_json::to_vec(&v2_metadata_stub_json(&v2_meta)).unwrap()).unwrap();
+
+        let from_stub = read_index_metadata(&p).unwrap();
+        assert_eq!(from_stub.required_features, vec![FEATURE_VERSIONS_V2]);
+
+        let from_v2 = read_index_metadata(&v2_path).unwrap();
+        assert_eq!(from_v2.required_features, vec![FEATURE_VERSIONS_V2]);
+    }
+
+    #[test]
+    fn read_index_metadata_rejects_mismatched_stub_and_missing_companion() {
+        let dir = TempTestDir::new();
+        let p = dir.path().join(INDEX_METADATA_FILENAME);
+        let v2_path = dir.path().join(INDEX_METADATA_V2_FILENAME);
+
+        // Stub without companion must fail closed.
+        let v2_meta = sample_metadata(vec![FEATURE_VERSIONS_V2]);
+        std::fs::write(&p, serde_json::to_vec(&v2_metadata_stub_json(&v2_meta)).unwrap()).unwrap();
+        assert!(matches!(
+            read_index_metadata(&p),
+            Err(DiskgraphError::InvalidMetadata(_))
+        ));
+
+        // Companion exists alongside v1 (non-stub) index_metadata.json -> fail.
+        let v1_meta = sample_metadata(vec![]);
+        std::fs::write(&p, serde_json::to_vec(&v1_meta).unwrap()).unwrap();
+        std::fs::write(&v2_path, serde_json::to_vec(&v2_meta).unwrap()).unwrap();
+        assert!(matches!(
+            read_index_metadata(&p),
+            Err(DiskgraphError::InvalidMetadata(_))
+        ));
+
+        // Companion exists but index_metadata.json missing -> fail.
+        std::fs::remove_file(&p).unwrap();
+        assert!(matches!(
+            read_index_metadata(&p),
+            Err(DiskgraphError::InvalidMetadata(_))
+        ));
+
+        // Stub disagrees on index_build_id -> fail.
+        let mut bad_stub = v2_metadata_stub_json(&v2_meta);
+        bad_stub["index_build_id"] = serde_json::json!("other-build");
+        std::fs::write(&p, serde_json::to_vec(&bad_stub).unwrap()).unwrap();
+        assert!(matches!(
+            read_index_metadata(&p),
+            Err(DiskgraphError::InvalidMetadata(_))
+        ));
+
+        // Stub disagrees on timestamp_unit -> fail.
+        let mut bad_stub = v2_metadata_stub_json(&v2_meta);
+        bad_stub["timestamp_unit"] = serde_json::json!("milliseconds");
+        std::fs::write(&p, serde_json::to_vec(&bad_stub).unwrap()).unwrap();
+        assert!(matches!(
+            read_index_metadata(&p),
+            Err(DiskgraphError::InvalidMetadata(_))
+        ));
+
+        // Stub disagrees on required_features -> fail.
+        let mut bad_stub = v2_metadata_stub_json(&v2_meta);
+        bad_stub["required_features"] = serde_json::json!([]);
+        std::fs::write(&p, serde_json::to_vec(&bad_stub).unwrap()).unwrap();
+        assert!(matches!(
+            read_index_metadata(&p),
+            Err(DiskgraphError::InvalidMetadata(_))
+        ));
+
+        // Stub wrong format_version -> fail.
+        let mut bad_stub = v2_metadata_stub_json(&v2_meta);
+        bad_stub["format_version"] = serde_json::json!(3);
+        std::fs::write(&p, serde_json::to_vec(&bad_stub).unwrap()).unwrap();
+        assert!(matches!(
+            read_index_metadata(&p),
+            Err(DiskgraphError::InvalidMetadata(_))
+        ));
+
+        // Stub wrong metadata_file -> fail.
+        let mut bad_stub = v2_metadata_stub_json(&v2_meta);
+        bad_stub["metadata_file"] = serde_json::json!("other.json");
+        std::fs::write(&p, serde_json::to_vec(&bad_stub).unwrap()).unwrap();
+        assert!(matches!(
+            read_index_metadata(&p),
+            Err(DiskgraphError::InvalidMetadata(_))
+        ));
     }
 }

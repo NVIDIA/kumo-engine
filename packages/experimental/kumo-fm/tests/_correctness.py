@@ -11,9 +11,9 @@ from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from kumo.pytorch import api
 
 from kumo import fm
+from kumo.pytorch import api
 
 
 def instant(second):

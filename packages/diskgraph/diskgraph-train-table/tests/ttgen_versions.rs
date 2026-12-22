@@ -1720,3 +1720,168 @@ fn anytime_in_window_simultaneous_edge_filter_and_bounce_dedup() {
     assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count_distinct", Some("priority"), None, Some((0, 1000)), None)), vec!["0@0=2", "1@0=3"]);
     assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t, "count_distinct", Some("priority"), None, Some((0, 1000)), Some(remote_region_eq("tickets", "AMER")))), vec!["0@0=1", "1@0=0"]);
 }
+
+#[test]
+fn virtual_versions_changed_at_filter_in_aggregate_and_has_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_tickets_groups_index(dir.path());
+    let tv = tickets_versions_edge();
+
+    // Ticket 42 changed at 300, 500, 700; ticket 43 changed at 300, 400, 600; ticket 44 never changed.
+    let ge_500 = compare(json!({"column": "changed_at"}), "gte", json!({"constant": {"int": 500}}));
+    assert_eq!(
+        run_tickets(
+            &index,
+            "window_end",
+            vec![0],
+            "numerical",
+            agg_op(tv.clone(), "count", None, Some("changed_at"), Some((0, 1000)), Some(ge_500)),
+        ),
+        vec!["42@0=2", "43@0=1", "44@0=0"]
+    );
+
+    let eq_400 = compare(json!({"column": "changed_at"}), "eq", json!({"constant": {"int": 400}}));
+    assert_eq!(
+        run_tickets(
+            &index,
+            "window_end",
+            vec![0],
+            "numerical",
+            agg_op(tv.clone(), "count", None, Some("changed_at"), Some((0, 1000)), Some(eq_400)),
+        ),
+        vec!["42@0=0", "43@0=1", "44@0=0"]
+    );
+
+    // HasEdges on T__versions with row_filter on virtual `changed_at`.
+    let gt_650 = compare(json!({"column": "changed_at"}), "gt", json!({"constant": {"int": 650}}));
+    let mut has_op = has_edges_op(tv, Some("changed_at"), (0, 1000));
+    has_op["has_edges"]["row_filter"] = gt_650;
+    assert_eq!(
+        run_tickets(&index, "window_end", vec![0], "boolean", has_op),
+        vec!["42@0=true", "43@0=false", "44@0=false"]
+    );
+}
+
+#[test]
+fn multi_window_label_ops_resolve_entity_column_at_own_window_end() {
+    let (_dir, index) = history_index();
+    // User 2 has cap=10.0 before 1500 and cap=1.0 at >= 1500; order at ts=1200 has amount=1.0.
+    // At obs=1000:
+    //   short_cnt has window [0, 400] -> own window end = 1400 (cap=10.0 -> 1.0 < 10.0 -> count=1)
+    //   long_has  has window [0, 600] -> own window end = 1600 (has order at 1200 -> true)
+    // Taking max window end (1600) across label ops would wrongly read cap=1.0 for short_cnt!
+    let under_cap = compare(
+        json!({"column": "amount"}),
+        "lt",
+        json!({"entity_column": "cap"}),
+    );
+    let mut plan = plan_with(json!([
+        aggregate("short_cnt", "count", None, 400, under_cap),
+        {"compare": {"alias": "short_ok", "lhs": "short_cnt", "op": "gt", "rhs": {"int": 0}}},
+        {"has_edges": {"alias": "long_has", "path": [orders_edge()], "window": [0, 600]}},
+        {"logical_op": {"alias": "label", "op": "and", "operands": ["short_ok", "long_has"]}},
+    ]));
+    plan["temporal"]["timestamps"] = json!([1000]);
+    plan["target_stype"] = json!("boolean");
+    assert_eq!(
+        execute(&plan, &index, "TARGET1").unwrap(),
+        vec!["0@1000=true", "1@1000=true", "2@1000=true"]
+    );
+}
+
+#[test]
+fn coarse_sort_key_exact_fact_time_window_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let users = dir.path().join("users.parquet");
+    let orders = dir.path().join("orders.parquet");
+    write_parquet(
+        &users,
+        vec![("user_id", Arc::new(Int64Array::from(vec![0])) as ArrayRef)],
+    );
+    // Facts at ts=61 (<= win_lo=62), ts=65 (inside (62, 75]), and ts=80 (> win_hi=75),
+    // all sharing coarse bucket 2 when unit="m" (step=60s: ceil(61..=80 / 60) == 2).
+    write_parquet(
+        &orders,
+        vec![
+            ("order_id", Arc::new(Int64Array::from(vec![0, 1, 2])) as ArrayRef),
+            ("user_id", Arc::new(Int64Array::from(vec![0, 0, 0]))),
+            ("amount", Arc::new(Float64Array::from(vec![10.0, 20.0, 30.0]))),
+            ("ts", Arc::new(Int64Array::from(vec![65, 80, 61]))),
+        ],
+    );
+    let order_time = json!({
+        "table": "orders",
+        "column": "ts",
+        "bitwidth": 32,
+        "anchor_time": 0,
+        "unit": "m"
+    });
+    let config = json!({
+        "dataset_name": "coarse_sk",
+        "num_shards": 1,
+        "tables": [
+            {
+                "name": "users",
+                "source": {"type": "parquet", "paths": [users]},
+                "primary_key": "user_id",
+                "columns": [{"name": "user_id", "ingested_dtype": "int64"}],
+            },
+            {
+                "name": "orders",
+                "source": {"type": "parquet", "paths": [orders]},
+                "primary_key": "order_id",
+                "columns": [
+                    {"name": "order_id", "ingested_dtype": "int64"},
+                    {"name": "user_id", "ingested_dtype": "int64"},
+                    {"name": "amount", "ingested_dtype": "float64"},
+                    {"name": "ts", "ingested_dtype": "int64"},
+                ],
+                "fkeys": [
+                    {"src_column": "user_id", "dst_table": "users", "reverse": {"time": order_time}},
+                ],
+            },
+        ],
+    });
+    fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    let index = ingest_index(dir.path());
+
+    // Window (62, 75] anchored at obs=62 with offset [0, 13]:
+    // Must include order 0 (ts=65, amount=10.0) and exclude order 1 (ts=80) and order 2 (ts=61).
+    let target_agg = json!({
+        "aggregate": {
+            "alias": "sum_amt",
+            "path": [orders_edge()],
+            "func": "sum",
+            "target_col": "amount",
+            "window": [0, 13],
+            "row_filter": null,
+        }
+    });
+    for sem in ["fact_time", "anytime_in_window"] {
+        let plan = entity_plan("users", "user_id", sem, vec![62], "numerical", json!([target_agg.clone()]));
+        assert_eq!(
+            execute(&plan, &index, "TARGET1").unwrap(),
+            vec!["0@62=10.0"],
+            "coarse sort-key exact fact-time filtering failed under {sem}"
+        );
+    }
+
+    // Target sequence (autoregression / future_labels) must also decline the coarse fast path
+    // under FactTime and evaluate exact bounds.
+    let seq_plan = json!({
+        "entity": {"table": "users", "column": "user_id"},
+        "temporal": {"timestamps": [62], "forecast_length": 1, "lag_timesteps": 1},
+        "prediction_type": "forecasting",
+        "stages": [{"ops": [
+            {"autoregression": {"alias": "autoregression_labels", "target_op": target_agg.clone(), "lag_offsets": [0]}},
+            {"future_labels": {"alias": "future_labels", "target_op": target_agg, "future_offsets": [0]}},
+            {"column": {"alias": "entity_id_target", "table": "users", "column": "user_id", "path": []}},
+        ]}],
+        "target_stype": "numerical",
+        "history_semantics": "fact_time",
+    });
+    assert_eq!(
+        execute(&seq_plan, &index, "future_labels").unwrap(),
+        vec!["0@62=[10.0]"]
+    );
+}

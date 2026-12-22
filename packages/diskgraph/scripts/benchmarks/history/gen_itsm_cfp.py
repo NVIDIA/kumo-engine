@@ -406,6 +406,66 @@ class ChunkAuditBuilder:
         latest_idx[row_idx[last_pos]] = new_idx[last_pos]
         return pc.take(pool_pa, pa.array(latest_idx, type=pa.int32())), row_idx, ts_s
 
+    def mutate_pool_with_derived_bool(
+        self,
+        col: str,
+        derived_col: str,
+        v0_idx: np.ndarray,
+        pool_pa: pa.Array,
+        target_idx: int,
+        counts: np.ndarray,
+        t_lo: np.ndarray,
+        t_hi: np.ndarray,
+    ) -> tuple[pa.Array, pa.Array]:
+        """Mutate `col` over `pool_pa` and emit synchronized audit events for `derived_col = (col == pool_pa[target_idx])`."""
+        pool_n = len(pool_pa)
+        m = int(counts.sum())
+        if m == 0 or pool_n < 2:
+            return (
+                pc.take(pool_pa, pa.array(v0_idx, type=pa.int32())),
+                pa.array(v0_idx == target_idx, type=pa.bool_()),
+            )
+        row_idx = np.repeat(np.arange(self.n, dtype=np.int32), counts)
+        steps = self.rng.integers(1, pool_n, size=m, dtype=np.int64)
+        offs = np.cumsum(counts, dtype=np.int64) - counts
+        cs = np.concatenate(([0], np.cumsum(steps, dtype=np.int64)))
+        cum_in_row = cs[1:] - np.repeat(cs[offs], counts)
+        new_idx = ((v0_idx[row_idx].astype(np.int64) + cum_in_row) % pool_n).astype(np.int32)
+        is_first = np.r_[True, row_idx[1:] != row_idx[:-1]]
+        prev_new = np.r_[0, new_idx[:-1]]
+        old_idx = np.where(is_first, v0_idx[row_idx], prev_new).astype(np.int32)
+        ts_s = gen_increasing_ts(self.rng, row_idx, counts, t_lo, t_hi)
+        self._append(
+            col, row_idx,
+            pc.take(pool_pa, pa.array(old_idx, type=pa.int32())),
+            pc.take(pool_pa, pa.array(new_idx, type=pa.int32())),
+            ts_s,
+        )
+        old_bool = old_idx == target_idx
+        new_bool = new_idx == target_idx
+        changed = old_bool != new_bool
+        if np.any(changed):
+            bool_str = pa.array(["false", "true"], type=pa.string())
+            self._append(
+                derived_col,
+                row_idx[changed],
+                pc.take(bool_str, pa.array(old_bool[changed].astype(np.int8))),
+                pc.take(bool_str, pa.array(new_bool[changed].astype(np.int8))),
+                ts_s[changed],
+            )
+        if self.base_state == "initial":
+            return (
+                pc.take(pool_pa, pa.array(v0_idx, type=pa.int32())),
+                pa.array(v0_idx == target_idx, type=pa.bool_()),
+            )
+        latest_idx = v0_idx.copy()
+        last_pos = np.flatnonzero(np.r_[row_idx[:-1] != row_idx[1:], True])
+        latest_idx[row_idx[last_pos]] = new_idx[last_pos]
+        return (
+            pc.take(pool_pa, pa.array(latest_idx, type=pa.int32())),
+            pa.array(latest_idx == target_idx, type=pa.bool_()),
+        )
+
     def mutate_paths(
         self, col: str, vocab: list[str], paths: np.ndarray, path_ids: np.ndarray,
         counts: np.ndarray, t_lo: np.ndarray, t_hi: np.ndarray,
@@ -552,6 +612,52 @@ class ChunkAuditBuilder:
         last_pos = np.flatnonzero(np.r_[row_idx[:-1] != row_idx[1:], True])
         latest[row_idx[last_pos]] = new_ts[last_pos]
         return pa.array(latest, type=pa.timestamp("s"))
+
+    def mutate_ts_pair_shift(
+        self,
+        col_a: str,
+        col_b: str,
+        v0_a: np.ndarray,
+        v0_b: np.ndarray,
+        counts: np.ndarray,
+        t_lo: np.ndarray,
+        t_hi: np.ndarray,
+    ) -> tuple[pa.Array, pa.Array]:
+        """Mutate paired schedule timestamps together so `col_b >= col_a` at every revision."""
+        m = int(counts.sum())
+        if m == 0:
+            return pa.array(v0_a, type=pa.timestamp("s")), pa.array(v0_b, type=pa.timestamp("s"))
+        row_idx = np.repeat(np.arange(self.n, dtype=np.int32), counts)
+        deltas = self.rng.integers(1, 6, size=m, dtype=np.int64) * 86_400
+        offs = np.cumsum(counts, dtype=np.int64) - counts
+        cs = np.concatenate(([0], np.cumsum(deltas, dtype=np.int64)))
+        cum_d = cs[1:] - np.repeat(cs[offs], counts)
+        new_a = v0_a[row_idx] + cum_d
+        new_b = v0_b[row_idx] + cum_d
+        is_first = np.r_[True, row_idx[1:] != row_idx[:-1]]
+        old_a = np.where(is_first, v0_a[row_idx], np.r_[0, new_a[:-1]])
+        old_b = np.where(is_first, v0_b[row_idx], np.r_[0, new_b[:-1]])
+        ts_s = gen_increasing_ts(self.rng, row_idx, counts, t_lo, t_hi)
+        self._append(
+            col_a, row_idx,
+            pa.array(old_a, type=pa.timestamp("s")).cast(pa.string()),
+            pa.array(new_a, type=pa.timestamp("s")).cast(pa.string()),
+            ts_s,
+        )
+        self._append(
+            col_b, row_idx,
+            pa.array(old_b, type=pa.timestamp("s")).cast(pa.string()),
+            pa.array(new_b, type=pa.timestamp("s")).cast(pa.string()),
+            ts_s,
+        )
+        if self.base_state == "initial":
+            return pa.array(v0_a, type=pa.timestamp("s")), pa.array(v0_b, type=pa.timestamp("s"))
+        latest_a = v0_a.copy()
+        latest_b = v0_b.copy()
+        last_pos = np.flatnonzero(np.r_[row_idx[:-1] != row_idx[1:], True])
+        latest_a[row_idx[last_pos]] = new_a[last_pos]
+        latest_b[row_idx[last_pos]] = new_b[last_pos]
+        return pa.array(latest_a, type=pa.timestamp("s")), pa.array(latest_b, type=pa.timestamp("s"))
 
     def to_table(self) -> pa.Table:
         if not self._doc:
@@ -767,6 +873,8 @@ def _rare_counts(rng: np.random.Generator, n: int, frac: float, hi: int = 3) -> 
 
 
 def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "latest") -> dict[str, Any]:
+    if scale <= 0:
+        raise ValueError(f"scale must be > 0, got {scale}")
     t0 = time.perf_counter()
     rng = np.random.default_rng(seed)
     id_gen = SysIdGenerator(seed)
@@ -881,11 +989,19 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
     op_counts = rng.integers(8, 21, n_ci, dtype=np.int32)
     ci_op, _, _ = ab.mutate_pool("operational_status", rng.integers(0, len(OP_STATUSES), n_ci, np.int32), pa.array(OP_STATUSES, pa.string()), op_counts, t_lo, t_hi)
     ci_is, _, _ = ab.mutate_pool("install_status", rng.integers(0, len(INSTALL_STATUSES), n_ci, np.int32), pa.array(INSTALL_STATUSES, pa.string()), _rare_counts(rng, n_ci, 0.07, 2), t_lo, t_hi)
-    ci_env, _, _ = ab.mutate_pool("environment", rng.integers(0, len(ENVIRONMENTS), n_ci, np.int32), pa.array(ENVIRONMENTS, pa.string()), _rare_counts(rng, n_ci, 0.06, 2), t_lo, t_hi)
+    ci_env, ci_prod = ab.mutate_pool_with_derived_bool(
+        "environment",
+        "production_system",
+        rng.integers(0, len(ENVIRONMENTS), n_ci, np.int32),
+        pa.array(ENVIRONMENTS, pa.string()),
+        ENVIRONMENTS.index("Production"),
+        _rare_counts(rng, n_ci, 0.06, 2),
+        t_lo,
+        t_hi,
+    )
     ci_act = ab.mutate_bool("active", rng.random(n_ci) < 0.93, _rare_counts(rng, n_ci, 0.07, 2), t_lo, t_hi)
     ci_loc, _, _ = ab.mutate_pool("location", rng.integers(0, n_loc, n_ci, np.int32), loc_ids, _rare_counts(rng, n_ci, 0.06, 2), t_lo, t_hi)
     sink.write_chunk("cmdb_ci", ab.to_table(), fk_map["cmdb_ci"])
-    ci_prod = pc.equal(ci_env, pa.scalar("Production"))
     save_tbl("cmdb_ci", pa.table({
         "sys_id": ci_ids, "name": make_indexed_names("ci-host", n_ci),
         "sys_class_name": pc.take(ci_cls_pa, pa.array(rng.integers(0, len(CI_CLASSES), n_ci, np.int32))),
@@ -1053,11 +1169,12 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
         tp_mut, _, _ = ab.mutate_pool("test_plan", rng.integers(0, len(TEST_PLANS), b, np.int32), tp_pa, tp_cnt, t_lo, t_mid_hi)
         tp_col = mask_nullable(tp_mut, has_tp)
 
-        # start_date / end_date (0-2)
+        # start_date / end_date (0-2), shifted together so end_date >= start_date
         sd_v0 = ct_s + rng.integers(86_400, 10 * 86_400, b, dtype=np.int64)
         ed_v0 = sd_v0 + rng.integers(3600, 12 * 3600, b, dtype=np.int64)
-        sd_col = ab.mutate_ts_shift("start_date", sd_v0, _rare_counts(rng, b, 0.08, 2), t_lo, t_mid_hi)
-        ed_col = ab.mutate_ts_shift("end_date", ed_v0, _rare_counts(rng, b, 0.08, 2), t_lo, t_mid_hi)
+        sd_col, ed_col = ab.mutate_ts_pair_shift(
+            "start_date", "end_date", sd_v0, ed_v0, _rare_counts(rng, b, 0.08, 2), t_lo, t_mid_hi,
+        )
 
         # close_code / work_start / work_end / active (1x at close for ~90% closed)
         cc_vals = pc.take(cc_pa, pa.array(rng.choice(len(CLOSE_CODES), b, p=[0.85, 0.05, 0.10]).astype(np.int32)))
@@ -1432,6 +1549,8 @@ def main() -> None:
     ap.add_argument("--base-state", choices=["latest", "initial"], default="latest", help="Base table state: latest (default; compatible with versions and event_table) or initial (event_table only)")
     ap.add_argument("--verify", action="store_true", help="Run full verification suite after generation")
     args = ap.parse_args()
+    if args.scale <= 0:
+        ap.error(f"--scale must be > 0, got {args.scale}")
 
     meta = generate_dataset(args.out_dir, args.scale, args.seed, base_state=args.base_state)
     print(json.dumps(meta, indent=2))

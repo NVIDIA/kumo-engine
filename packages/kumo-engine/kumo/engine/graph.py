@@ -76,7 +76,11 @@ from typing import (
 )
 
 from kumo_core.artifacts import PROVENANCE_FILE
-from kumo_core.pquery import NativeGraph, normalize_graph
+from kumo_core.pquery import (
+    NativeGraph,
+    PredictiveQueryPlanError,
+    normalize_graph,
+)
 from kumo_core.sources.identity import version_kind
 from kumoapi.graph import Edge
 from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
@@ -248,42 +252,67 @@ def _extract_history_paths(parsed_history: Mapping[str, Any]) -> List[str]:
     return sorted(paths)
 
 
+_HISTORY_HASH_CHUNK = 1 << 20  # 1 MiB streaming chunks
+
+
+def _sha256_file(path: Path) -> Tuple[int, str]:
+    """Return ``(size_bytes, sha256_hex)`` for a local file via streaming."""
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, 'rb') as fh:
+        while True:
+            chunk = fh.read(_HISTORY_HASH_CHUNK)
+            if not chunk:
+                break
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
 def _stat_history_path(path: Path, entries: List[List[Any]]) -> bool:
-    """Append ``[path, size, mtime_ns]`` records; return True on any stat miss."""
+    """Append ``[path, size, sha256]`` records; return True on any I/O miss."""
     try:
         resolved = path.resolve()
-        st = resolved.stat()
+        if resolved.is_file():
+            size, digest = _sha256_file(resolved)
+            entries.append([str(resolved), size, digest])
+            return False
+        if not resolved.is_dir():
+            return True
+        dir_files = sorted(p for p in resolved.rglob('*') if p.is_file())
     except OSError:
         return True
-    if resolved.is_file():
-        entries.append([str(resolved), st.st_size, st.st_mtime_ns])
-        return False
-    if not resolved.is_dir():
-        return True
-    dir_files = sorted(p for p in resolved.rglob('*') if p.is_file())
     if not dir_files:
-        entries.append([str(resolved), 0, st.st_mtime_ns])
+        entries.append([str(resolved), 0, ''])
         return False
     has_unknown = False
     for fp in dir_files:
         try:
-            fst = fp.stat()
+            size, digest = _sha256_file(fp)
         except OSError:
             has_unknown = True
         else:
-            entries.append([str(fp), fst.st_size, fst.st_mtime_ns])
+            entries.append([str(fp), size, digest])
     return has_unknown
 
 
 def _fingerprint_history_files(
     parsed_history: Mapping[str, Any],
 ) -> Tuple[List[List[Any]], bool]:
-    """Stat local files referenced by ``parsed_history`` for cache invalidation.
+    """Hash local files referenced by ``parsed_history`` for cache invalidation.
 
     Returns ``(entries, has_unknown)`` where ``entries`` is a deterministic
-    list of ``[resolved_path, st_size, st_mtime_ns]`` records and
+    list of ``[resolved_path, size_bytes, sha256_hex]`` records and
     ``has_unknown`` is ``True`` if any referenced path is remote or cannot be
-    stat'd locally (matching ``table_data_versions``'s ``unknown`` behavior).
+    read locally (matching ``table_data_versions``'s ``unknown`` behavior).
     """
     entries: List[List[Any]] = []
     has_unknown = False
@@ -301,8 +330,176 @@ def _fingerprint_history_files(
             candidates = [Path(raw_path)]
         for candidate in candidates:
             has_unknown |= _stat_history_path(candidate, entries)
-    entries.sort(key=lambda item: item[0])
-    return entries, has_unknown
+    by_path = {entry[0]: entry for entry in entries}
+    return [by_path[k] for k in sorted(by_path)], has_unknown
+
+
+def _stage_and_fingerprint_history(
+    parsed_history: Mapping[str, Any],
+    staging_root: Path,
+) -> Tuple[Dict[str, Any], List[List[Any]], bool]:
+    """Stage local history inputs into ``staging_root`` and hash staged files.
+
+    Hardlinks files when possible (falling back to copying), computes streaming
+    SHA-256 digests on the staged files (eliminating TOCTOU between
+    fingerprinting and ingest), and returns
+    ``(rewritten_history, fingerprint_entries, has_unknown)``. Preserves 1:1
+    entry arity for ``snapshots.times``.
+    """
+    rewritten: Dict[str, Any] = copy.deepcopy(_coerce_json_paths(parsed_history))
+    staged_by_resolved: Dict[Path, Tuple[Path, List[List[Any]]]] = {}
+    entries_by_path: Dict[str, List[Any]] = {}
+    has_unknown = False
+    slot_counter = 0
+
+    def _next_slot() -> str:
+        nonlocal slot_counter
+        slot = f'{slot_counter:04d}'
+        slot_counter += 1
+        return slot
+
+    def _record(file_entries: List[List[Any]]) -> None:
+        for entry in file_entries:
+            entries_by_path[entry[0]] = entry
+
+    def _stage_single_candidate(
+        candidate: Path,
+        dest_parent: Path,
+        prefix: str,
+    ) -> Tuple[Optional[Path], bool]:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None, True
+        if resolved in staged_by_resolved:
+            staged_path, cached_entries = staged_by_resolved[resolved]
+            _record(cached_entries)
+            return staged_path, False
+        try:
+            if resolved.is_file():
+                dst = dest_parent / f'{prefix}_{resolved.name}'
+                _link_or_copy(resolved, dst)
+                size, digest = _sha256_file(dst)
+                file_entries = [[str(resolved), size, digest]]
+                staged_by_resolved[resolved] = (dst, file_entries)
+                _record(file_entries)
+                return dst, False
+            if resolved.is_dir():
+                dst_dir = dest_parent / f'{prefix}_{resolved.name}'
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                dir_files = sorted(
+                    p for p in resolved.rglob('*') if p.is_file()
+                )
+                if not dir_files:
+                    file_entries = [[str(resolved), 0, '']]
+                    staged_by_resolved[resolved] = (dst_dir, file_entries)
+                    _record(file_entries)
+                    return dst_dir, False
+                file_entries = []
+                dir_unknown = False
+                for fp in dir_files:
+                    rel = fp.relative_to(resolved)
+                    dst_fp = dst_dir / rel
+                    try:
+                        _link_or_copy(fp, dst_fp)
+                        size, digest = _sha256_file(dst_fp)
+                    except OSError:
+                        dir_unknown = True
+                    else:
+                        file_entries.append([str(fp), size, digest])
+                if not dir_unknown:
+                    staged_by_resolved[resolved] = (dst_dir, file_entries)
+                _record(file_entries)
+                return dst_dir, dir_unknown
+        except OSError:
+            return None, True
+        return None, True
+
+    def _stage_path_item(
+        raw_str: str,
+        *,
+        preserve_arity: bool,
+    ) -> Tuple[List[str], bool]:
+        if '://' in raw_str:
+            return [raw_str], True
+        if glob.has_magic(raw_str):
+            matched = sorted(glob.glob(raw_str, recursive=True))
+            if not matched:
+                return [raw_str], True
+            if preserve_arity and len(matched) > 1:
+                glob_dir = staging_root / f'{_next_slot()}_glob'
+                glob_dir.mkdir(parents=True, exist_ok=True)
+                glob_unknown = False
+                for idx, match in enumerate(matched):
+                    _, item_unknown = _stage_single_candidate(
+                        Path(match), glob_dir, f'{idx:04d}'
+                    )
+                    glob_unknown |= item_unknown
+                return [str(glob_dir)], glob_unknown
+            out_paths: List[str] = []
+            glob_unknown = False
+            for match in matched:
+                staged, item_unknown = _stage_single_candidate(
+                    Path(match), staging_root, _next_slot()
+                )
+                if staged is not None:
+                    out_paths.append(str(staged))
+                else:
+                    out_paths.append(match)
+                glob_unknown |= item_unknown
+            return out_paths, glob_unknown
+        staged, item_unknown = _stage_single_candidate(
+            Path(raw_str), staging_root, _next_slot()
+        )
+        return ([str(staged)] if staged is not None else [raw_str]), item_unknown
+
+    def _rewrite_section(section: Any, *, preserve_arity: bool) -> None:
+        nonlocal has_unknown
+        if not isinstance(section, dict):
+            return
+        if 'paths' in section:
+            raw_paths = section['paths']
+            if isinstance(raw_paths, str):
+                staged_list, item_unknown = _stage_path_item(
+                    raw_paths, preserve_arity=True
+                )
+                has_unknown |= item_unknown
+                section['paths'] = staged_list[0]
+            elif isinstance(raw_paths, list):
+                new_paths: List[Any] = []
+                for item in raw_paths:
+                    if isinstance(item, str):
+                        staged_list, item_unknown = _stage_path_item(
+                            item, preserve_arity=preserve_arity
+                        )
+                        has_unknown |= item_unknown
+                        new_paths.extend(staged_list)
+                    else:
+                        new_paths.append(item)
+                section['paths'] = new_paths
+        if 'path' in section and isinstance(section['path'], str):
+            staged_list, item_unknown = _stage_path_item(
+                section['path'], preserve_arity=True
+            )
+            has_unknown |= item_unknown
+            section['path'] = staged_list[0]
+
+    _rewrite_section(rewritten.get('audit_log'), preserve_arity=False)
+    tables = rewritten.get('tables')
+    if isinstance(tables, dict):
+        for table_spec in tables.values():
+            if isinstance(table_spec, dict):
+                for key in _HISTORY_SOURCE_KEYS:
+                    section = table_spec.get(key)
+                    preserve = (
+                        key == 'snapshots'
+                        and isinstance(section, dict)
+                        and section.get('times') is not None
+                    )
+                    _rewrite_section(section, preserve_arity=preserve)
+
+    sorted_entries = [entries_by_path[k] for k in sorted(entries_by_path)]
+    return rewritten, sorted_entries, has_unknown
 
 
 def _format_versions_refusal(
@@ -958,10 +1155,13 @@ def _write_snapshot_manifest(result: Any, snapshot_id: str,
 def index_timestamp_precision(index_path: Path) -> TimestampPrecision:
     r"""The clock an index stores timestamps in (seconds when it records
     none)."""
-    path = Path(index_path) / 'index_metadata.json'
-    if not path.is_file():
+    from kumo_core.diskgraph.metadata import read_index_metadata_dict
+
+    try:
+        meta = read_index_metadata_dict(index_path)
+    except FileNotFoundError:
         return 'seconds'
-    return json.loads(path.read_text()).get('timestamp_unit', 'seconds')
+    return meta.get('timestamp_unit', 'seconds')
 
 
 @dataclass(frozen=True)
@@ -1449,10 +1649,25 @@ class Graph:
             ]
             if timestamp_precision != 'seconds':
                 version_parts.append(timestamp_precision.encode())
+            history_staging_dir: Optional[Path] = None
+            staged_history_json: Optional[str] = history_json
             if history_json is not None:
                 parsed_history = json.loads(history_json)
-                history_files, history_has_unknown = _fingerprint_history_files(
-                    parsed_history)
+                persist_dir.mkdir(parents=True, exist_ok=True)
+                history_staging_dir = Path(
+                    tempfile.mkdtemp(
+                        dir=str(persist_dir),
+                        prefix='history_inputs_',
+                    )
+                )
+                staged_history, history_files, history_has_unknown = (
+                    _stage_and_fingerprint_history(
+                        parsed_history, history_staging_dir
+                    )
+                )
+                staged_history_json = json.dumps(
+                    staged_history, sort_keys=True, separators=(',', ':')
+                )
                 history_fingerprint = hashlib.sha256(
                     json.dumps(
                         {
@@ -1495,8 +1710,32 @@ class Graph:
                         / _EVENT_TABLE_GRAPH_CONFIG_FILE
                     )
                     if saved_cfg.is_file():
-                        effective_graph_config = json.loads(
-                            saved_cfg.read_text(encoding='utf-8'))
+                        try:
+                            loaded_cfg = json.loads(
+                                saved_cfg.read_text(encoding='utf-8'))
+                            if not isinstance(loaded_cfg, dict):
+                                raise ValueError(
+                                    f'{_EVENT_TABLE_GRAPH_CONFIG_FILE} must '
+                                    'be a JSON object')
+                            normalize_graph(loaded_cfg)
+                        except (
+                            OSError,
+                            json.JSONDecodeError,
+                            ValueError,
+                            PredictiveQueryPlanError,
+                        ) as exc:
+                            logger.warning(
+                                'Graph.snapshot: cached event_table snapshot '
+                                'at %s has unreadable/invalid %s (%s); '
+                                'rebuilding',
+                                existing.index_path,
+                                _EVENT_TABLE_GRAPH_CONFIG_FILE,
+                                exc,
+                            )
+                            effective_graph_config = graph_config
+                            existing = None
+                        else:
+                            effective_graph_config = loaded_cfg
                     else:
                         logger.info(
                             'Graph.snapshot: cached event_table snapshot at '
@@ -1578,7 +1817,7 @@ class Graph:
                             try:
                                 raw_mat = diskgraph.materialize_event_tables(
                                     json.dumps(base_ingest_config),
-                                    history_json,
+                                    staged_history_json,
                                     event_tables_dir,
                                     mem_budget_mb=mem_budget_mb,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
@@ -1637,7 +1876,7 @@ class Graph:
                             try:
                                 raw_report = diskgraph.build_versions(
                                     str(output_dir),
-                                    history_json,
+                                    staged_history_json,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
                                     mem_budget_mb=mem_budget_mb,
                                     max_versions_per_node=max_versions_per_node,
@@ -1668,14 +1907,16 @@ class Graph:
                                          fresh=existing is None,
                                          build=build)
                 if existing is None:
-                    result = store.publish(handle, result)
                     if history_json is not None:
-                        store.verify(handle)
+                        store._verify_path(str(result.index_path))
+                    result = store.publish(handle, result)
             except BaseException:
                 if private_staging_dir is not None:
                     shutil.rmtree(private_staging_dir, ignore_errors=True)
                 raise
             finally:
+                if history_staging_dir is not None:
+                    shutil.rmtree(history_staging_dir, ignore_errors=True)
                 if private_staging_ingest_config is not None:
                     try:
                         private_staging_ingest_config.unlink(missing_ok=True)

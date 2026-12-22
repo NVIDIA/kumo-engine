@@ -304,6 +304,51 @@ column by column, without building a Python record per event. It refuses raw typ
 that a model tensor can't hold (strings, dates, decimals) before fetching any
 rows, rather than converting them.
 
+### Temporal history (audit logs, snapshots, and SCD2)
+
+When entity tables mutate over time, pass `history` (a mapping or path to a JSON
+file) to `DiskGraphEngine` to build point-in-time version sidecars alongside the
+base index. Each table entry under `history["tables"]` declares exactly one
+source kind:
+
+- `audit_log`: change rows with key, column, old/new value, and `changed_at`
+  columns (or a single top-level unified `audit_log` with `table_column`).
+- `snapshots`: either one Parquet file per snapshot paired 1:1 with ISO-8601
+  `times`, or stacked Parquet files carrying a `snapshot_time` column (with
+  optional `ignore_columns`).
+- `scd2`: Slowly Changing Dimension type 2 Parquet files with `valid_from` and
+  `valid_to` columns (and optional `ignore_columns`).
+
+All history paths must be local Parquet files; directories and globs are
+expanded for `audit_log`, `scd2`, and stacked `snapshots` (`snapshot_time`),
+while dated `snapshots` (`times`) require each path entry to resolve to a single
+Parquet file. Pass `allow_mutable_fkeys=True` when history mutates foreign-key
+columns so temporal edge-version sidecars are built too.
+
+<!-- test: skip (history files and dataset belong to the caller) -->
+```python
+engine = kp.DiskGraphEngine(
+    history={
+        "tables": {
+            "accounts": {
+                "scd2": {
+                    "paths": ["/path/to/accounts_scd2.parquet"],
+                    "valid_from": "valid_from",
+                    "valid_to": "valid_to",
+                    "ignore_columns": ["is_current"],
+                }
+            }
+        }
+    },
+    allow_mutable_fkeys=True,
+)
+```
+
+Dataset ingestion supports `history_mode="versions"` (in-place version sidecars
+serving the original schema). Pre-built `versions` or `event_table` snapshots
+can also be opened directly via `DiskGraphEngine.from_snapshot(snapshot)`
+without the source Parquet files.
+
 ### What it supports
 
 The DiskGraph engine supports entity fields, event histories, typed

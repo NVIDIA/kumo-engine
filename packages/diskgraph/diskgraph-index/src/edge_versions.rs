@@ -6,7 +6,7 @@ use crate::builder::shard_node_count;
 use crate::graph::{sync_directory, sync_file_len};
 use crate::versions::{bitmap_len, sync_shard_files, IndexedBlobShard, VERSIONS_DIR};
 use anyhow::{anyhow, ensure, Context, Result};
-use diskgraph_core::metadata::DatasetMetadata;
+use diskgraph_core::metadata::{DatasetMetadata, FEATURE_EDGE_VERSIONS_V1};
 use diskgraph_core::sortkey::SortKeyDecoder;
 use diskgraph_core::time::TimeUnit;
 use serde::{Deserialize, Serialize};
@@ -425,6 +425,26 @@ impl ReverseShardWriter {
                     .entries
                     .write_all(&interval.sort_key.to_le_bytes())?;
             }
+        }
+
+        let mut min_t: Option<i64> = None;
+        let mut max_t: Option<i64> = None;
+        let mut record_tick = |t: i64| {
+            if t != i64::MIN && t != i64::MAX {
+                min_t = Some(min_t.map_or(t, |v| v.min(t)));
+                max_t = Some(max_t.map_or(t, |v| v.max(t)));
+            }
+        };
+        for interval in &entry.open {
+            record_tick(interval.t_start);
+            record_tick(interval.t_end);
+        }
+        for interval in &entry.closed {
+            record_tick(interval.t_start);
+            record_tick(interval.t_end);
+        }
+        if let (Some(first), Some(last)) = (min_t, max_t) {
+            self.sink.record_time_bounds(first, last);
         }
 
         let open_rec_size = if self.sink.has_sort_key { 24u64 } else { 16u64 };
@@ -906,6 +926,10 @@ impl ShardEdgeVersions {
         );
         let open_count = read_u32(bytes, 0) as usize;
         let closed_count = read_u32(bytes, 4) as usize;
+        ensure!(
+            open_count > 0 || closed_count > 0,
+            "local id {local} reverse edge entry must have at least one open or closed edge"
+        );
         let open_rec_size = if self.has_sort_key { 24usize } else { 16usize };
         let closed_rec_size = if self.has_sort_key { 32usize } else { 24usize };
         let num_blocks = rev_block_count(closed_count);
@@ -1136,19 +1160,29 @@ impl EdgeVersions {
         root: &Path,
         metadata: &DatasetMetadata,
     ) -> Result<HashMap<String, RelationEdgeVersions>> {
-        Self::load_filtered(root, metadata, None)
+        Self::load_filtered(root, metadata, None, false)
     }
 
     pub fn load_filtered(
         root: &Path,
         metadata: &DatasetMetadata,
         only_tables: Option<&HashSet<String>>,
+        required: bool,
     ) -> Result<HashMap<String, RelationEdgeVersions>> {
         let edges_root = root.join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR);
         let manifest_path = edges_root.join(EDGE_VERSIONS_MANIFEST_FILENAME);
         let bytes = match fs::read(&manifest_path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if required {
+                    return Err(anyhow!(
+                        "index requires feature '{}' but {} is missing; refusing to serve latest-only edges",
+                        FEATURE_EDGE_VERSIONS_V1,
+                        manifest_path.display()
+                    ));
+                }
+                return Ok(HashMap::new());
+            }
             Err(error) => {
                 return Err(error).context(format!("read {}", manifest_path.display()));
             }
@@ -1166,6 +1200,14 @@ impl EdgeVersions {
             metadata.index_build_id,
             metadata.timestamp_unit
         );
+        if required {
+            ensure!(
+                !manifest.relations.is_empty(),
+                "index requires feature '{}' but {} declares no versioned relations",
+                FEATURE_EDGE_VERSIONS_V1,
+                manifest_path.display()
+            );
+        }
 
         let mut relations = HashMap::new();
         for (rel_name, rel_meta) in manifest.relations {

@@ -219,19 +219,24 @@ impl TableHistory {
 }
 
 impl HistorySpec {
-    pub fn from_json(json: &str) -> Result<Self> {
-        let spec: Self = serde_json::from_str(json).context("parse the history spec")?;
+    pub fn validate(&self) -> Result<()> {
         ensure!(
-            !spec.tables.is_empty() || spec.audit_log.is_some(),
+            !self.tables.is_empty() || self.audit_log.is_some(),
             "a history spec needs either top-level audit_log or non-empty tables"
         );
         ensure!(
-            !(spec.audit_log.is_some() && !spec.tables.is_empty()),
+            !(self.audit_log.is_some() && !self.tables.is_empty()),
             "a history spec uses either top-level audit_log or per-table tables, not both"
         );
-        for (name, history) in &spec.tables {
+        for (name, history) in &self.tables {
             history.validate(name)?;
         }
+        Ok(())
+    }
+
+    pub fn from_json(json: &str) -> Result<Self> {
+        let spec: Self = serde_json::from_str(json).context("parse the history spec")?;
+        spec.validate()?;
         Ok(spec)
     }
 }

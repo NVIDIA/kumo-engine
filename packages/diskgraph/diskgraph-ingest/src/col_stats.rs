@@ -1175,17 +1175,17 @@ impl FileColStats {
     /// Call after the counts were read: publication can set the capped flag.
     #[cfg(any(test, feature = "test-util"))]
     fn category_capped(&self, table_cat: Option<&TableCategoryCounts>) -> Vec<Option<bool>> {
+        if self.cat_strategy == CategoryCountStrategy::None {
+            return vec![None; self.num_columns()];
+        }
+        let cat_map_is_exhaustive =
+            self.cat_strategy == CategoryCountStrategy::Hybrid && !self.row_subsample;
         (0..self.num_columns())
             .map(|col_idx| {
-                (self.cat_strategy == CategoryCountStrategy::Hybrid)
-                    .then(|| {
-                        table_cat?
-                            .columns
-                            .get(col_idx)?
-                            .as_ref()
-                            .map(|shared| shared.is_capped())
-                    })
-                    .flatten()
+                let tc = table_cat?;
+                let shared = tc.columns.get(col_idx)?.as_ref()?;
+                let exhaustive = cat_map_is_exhaustive && !tc.row_subsample;
+                Some(!exhaustive || shared.is_capped())
             })
             .collect()
     }
@@ -1216,8 +1216,12 @@ impl FileColStats {
             )
         };
         let table_cat = Arc::try_unwrap(table_cat).map_err(|_| still_shared())?;
+        let table_row_subsample = table_cat.row_subsample;
         let scale =
-            table_cat.row_subsample && self.cat_strategy != CategoryCountStrategy::Graduation;
+            table_row_subsample && self.cat_strategy != CategoryCountStrategy::Graduation;
+        let cat_map_is_exhaustive = self.cat_strategy == CategoryCountStrategy::Hybrid
+            && !self.row_subsample
+            && !table_row_subsample;
         let mut jobs = Vec::new();
         for (col_idx, shared) in table_cat.columns.into_iter().enumerate().take(n) {
             if let Some(shared) = shared {
@@ -1254,9 +1258,9 @@ impl FileColStats {
                 .collect()
         });
         for (col_idx, published) in done {
+            let has_counts = published.counts.is_some();
             counts[col_idx] = published.counts;
-            capped[col_idx] =
-                (self.cat_strategy == CategoryCountStrategy::Hybrid).then_some(published.capped);
+            capped[col_idx] = has_counts.then_some(!cat_map_is_exhaustive || published.capped);
         }
         Ok((counts, capped))
     }
@@ -3863,10 +3867,30 @@ fn union_counts(
     (merged, capped)
 }
 
+fn path_exists_file(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn validate_table_filename(table: &str) -> anyhow::Result<()> {
+    let mut comps = Path::new(table).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None)
+            if !table.contains('/') && !table.contains('\\') =>
+        {
+            Ok(())
+        }
+        _ => anyhow::bail!("invalid table name for stats filename: {table:?}"),
+    }
+}
+
 pub fn read_history_vocab(index_dir: &Path) -> anyhow::Result<Option<HistoryVocab>> {
     use diskgraph_index::versions::{VERSIONS_DIR, VOCAB_FILENAME};
     let path = index_dir.join(VERSIONS_DIR).join(VOCAB_FILENAME);
-    if !path.is_file() {
+    if !path_exists_file(&path)? {
         return Ok(None);
     }
     Ok(Some(serde_json::from_slice(&std::fs::read(&path)?)?))
@@ -3920,7 +3944,8 @@ pub(crate) fn add_vocab_to_table(
             }
             changed = true;
         }
-        merged.push((column.clone(), list, capped));
+        let exact_unique = flag == Some(false) && !capped;
+        merged.push((column.clone(), list, exact_unique));
     }
     Ok((changed, merged))
 }
@@ -3945,8 +3970,11 @@ pub(crate) fn add_history_vocab(
     vocab: &HistoryVocab,
 ) -> anyhow::Result<Vec<String>> {
     let root = index_dir.join("col_stats.json");
-    if vocab.is_empty() || !root.is_file() {
+    if vocab.is_empty() || !path_exists_file(&root)? {
         return Ok(Vec::new());
+    }
+    for table in vocab.keys() {
+        validate_table_filename(table)?;
     }
     let mut stats: StatsFile = serde_json::from_slice(&std::fs::read(&root)?)?;
     let mut read = vec!["col_stats.json".to_string()];
@@ -3955,50 +3983,71 @@ pub(crate) fn add_history_vocab(
     for (table, columns) in vocab {
         let (changed, merged) = add_vocab_to_table(&mut stats, table, columns, Some(3))?;
         root_changed |= changed;
-        tables.push((table, columns, merged));
+        let mut resolved = Vec::with_capacity(merged.len());
+        for (column, list, exact_unique) in merged {
+            let col_vocab = &columns[&column];
+            let dtype = &col_vocab.ingested_dtype;
+            let semantic_type = Some(col_vocab.semantic_type);
+            let col = ColumnStatsCollector::from_column_type(&semantic_type, dtype, None);
+            let Some((counts_key, kind)) = kumo_counts_key(&col, &column, Some(dtype)) else {
+                anyhow::bail!(
+                    "unsupported semantic_type {:?} for history vocab column {table}.{column}",
+                    col_vocab.semantic_type
+                );
+            };
+            let stype = kumo_stype_key(&col).to_string();
+            resolved.push((column, list, exact_unique, counts_key, kind, stype));
+        }
+        tables.push((table, resolved));
     }
-    if root_changed {
-        let bytes = serde_json::to_vec_pretty(&stats)?;
-        crate::write_durable_file(&root, &bytes, "col_stats.json")?;
-    }
-    for (table, columns, merged) in tables {
+
+    let mut pending_kumo: Vec<(std::path::PathBuf, String, Option<Vec<u8>>)> = Vec::new();
+    for (table, resolved) in tables {
         for (rel, limit) in kumo_files(table) {
             let path = index_dir.join(&rel);
-            if !path.is_file() {
+            if !path_exists_file(&path)? {
                 continue;
             }
             let bytes = std::fs::read(&path)?;
             let mut entries: StatsEntries = serde_json::from_slice(&bytes)?;
-            for (column, list, capped) in &merged {
-                let vocab = &columns[column];
-                let dtype = &vocab.ingested_dtype;
-                let semantic_type = Some(vocab.semantic_type);
-                let col = ColumnStatsCollector::from_column_type(&semantic_type, dtype, None);
-                let (counts_key, kind) = kumo_counts_key(&col, column, Some(dtype))
-                    .expect("a vocab column keeps category counts");
+            for (column, list, exact_unique, counts_key, kind, stype) in &resolved {
                 let mut array = Vec::new();
-                write_cat_array(&mut array, &list[..list.len().min(limit)], kind, None)?;
-                set_kumo_value(&mut entries, &counts_key, String::from_utf8(array)?)?;
-                if *capped {
-                    continue;
-                }
-                let stype = kumo_stype_key(&col);
+                write_cat_array(&mut array, &list[..list.len().min(limit)], *kind, None)?;
+                set_kumo_value(&mut entries, counts_key, String::from_utf8(array)?)?;
                 let unique_key = kumo_key(column, stype, "NUM_UNIQUE", false);
                 let fraction_key = kumo_key(column, stype, "UNIQUE_FRACTION", false);
                 let Some(rows) = json_field::<u64>(entries.get(&unique_key), "num_entries")? else {
                     continue;
                 };
-                let unique = (list.len() as u64).min(rows);
-                set_kumo_value(&mut entries, &unique_key, unique.to_string())?;
-                let fraction = serde_json::to_string(&kumo_safe_div(unique, rows))?;
-                set_kumo_value(&mut entries, &fraction_key, fraction)?;
+                let candidate = (list.len() as u64).min(rows);
+                let unique = if *exact_unique {
+                    Some(candidate)
+                } else {
+                    json_field::<u64>(entries.get(&unique_key), "value")?
+                        .filter(|&prev| candidate > prev)
+                        .map(|_| candidate)
+                };
+                if let Some(unique) = unique {
+                    set_kumo_value(&mut entries, &unique_key, unique.to_string())?;
+                    let fraction = serde_json::to_string(&kumo_safe_div(unique, rows))?;
+                    set_kumo_value(&mut entries, &fraction_key, fraction)?;
+                }
             }
             let new = serde_json::to_vec(&entries)?;
-            if new != bytes {
-                crate::write_durable_file(&path, &new, &rel)?;
-            }
-            read.push(rel);
+            let write_bytes = (new != bytes).then_some(new);
+            pending_kumo.push((path, rel, write_bytes));
         }
+    }
+
+    if root_changed {
+        let bytes = serde_json::to_vec_pretty(&stats)?;
+        crate::write_durable_file(&root, &bytes, "col_stats.json")?;
+    }
+    for (path, rel, write_bytes) in pending_kumo {
+        if let Some(new) = write_bytes {
+            crate::write_durable_file(&path, &new, &rel)?;
+        }
+        read.push(rel);
     }
     Ok(read)
 }
@@ -4059,6 +4108,107 @@ mod tests {
         add_history_vocab(dir.path(), &vocab).unwrap();
         let entries: StatsEntries = serde_json::from_slice(&std::fs::read(&full).unwrap()).unwrap();
         assert_eq!(entries[key]["value"].get(), "7");
+    }
+
+    #[test]
+    fn add_history_vocab_preserves_hll_when_capped_flag_missing_and_updates_when_exact() {
+        // Missing category_counts_capped must NOT overwrite a higher HLL NUM_UNIQUE.
+        let dir = tempfile::tempdir().unwrap();
+        let root = r#"{"t":{"c":{"category_counts":[["a",3]]}}}"#;
+        std::fs::write(dir.path().join("col_stats.json"), root).unwrap();
+        let full = dir.path().join(&kumo_files("t")[0].0);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        let key = "c__kumo.categorical__NUM_UNIQUE__False";
+        let kumo = format!(r#"{{"{key}":{{"value":50,"num_entries":100}}}}"#);
+        std::fs::write(&full, kumo).unwrap();
+        let columns = BTreeMap::from([("c".to_string(), history(&[("b", 1)], false))]);
+        let vocab = HistoryVocab::from([("t".to_string(), columns)]);
+        add_history_vocab(dir.path(), &vocab).unwrap();
+        let entries: StatsEntries = serde_json::from_slice(&std::fs::read(&full).unwrap()).unwrap();
+        assert_eq!(entries[key]["value"].get(), "50");
+
+        // Explicit category_counts_capped: false updates NUM_UNIQUE to the exact union length.
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = r#"{"t":{"c":{"category_counts":[["a",3]],"category_counts_capped":false}}}"#;
+        std::fs::write(dir2.path().join("col_stats.json"), root2).unwrap();
+        let full2 = dir2.path().join(&kumo_files("t")[0].0);
+        std::fs::create_dir_all(full2.parent().unwrap()).unwrap();
+        std::fs::write(&full2, format!(r#"{{"{key}":{{"value":1,"num_entries":100}}}}"#)).unwrap();
+        add_history_vocab(dir2.path(), &vocab).unwrap();
+        let entries2: StatsEntries =
+            serde_json::from_slice(&std::fs::read(&full2).unwrap()).unwrap();
+        assert_eq!(entries2[key]["value"].get(), "2");
+    }
+
+    #[test]
+    fn add_history_vocab_rejects_bad_table_name_and_unsupported_stype_before_mutating() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = r#"{"t":{"c":{"category_counts":[["a",3]],"category_counts_capped":false,"semantic_type":"numerical"}}}"#;
+        std::fs::write(dir.path().join("col_stats.json"), orig).unwrap();
+        let full = dir.path().join(&kumo_files("t")[0].0);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, "{}").unwrap();
+
+        // Traversal table name rejected without mutating col_stats.json.
+        let bad_tbl = HistoryVocab::from([(
+            "../evil".to_string(),
+            BTreeMap::from([("c".to_string(), history(&[("b", 1)], false))]),
+        )]);
+        assert!(add_history_vocab(dir.path(), &bad_tbl).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("col_stats.json")).unwrap(),
+            orig
+        );
+
+        // Unsupported semantic_type returns Err (does not panic) and leaves col_stats.json intact.
+        let bad_stype = HistoryVocab::from([(
+            "t".to_string(),
+            BTreeMap::from([(
+                "c".to_string(),
+                ColumnVocab {
+                    ingested_dtype: IngestedType::Float64,
+                    semantic_type: SemanticType::Numerical,
+                    counts: vec![("1".to_string(), 1)],
+                    capped: false,
+                },
+            )]),
+        )]);
+        assert!(add_history_vocab(dir.path(), &bad_stype).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("col_stats.json")).unwrap(),
+            orig
+        );
+    }
+
+    #[test]
+    fn graduation_marks_category_counts_capped_true() {
+        let cols = make_test_cols(&[Some(SemanticType::Categorical)]);
+        let stat_sets = [StatSet::from(Some(SemanticType::Categorical))];
+        let tc = Arc::new(TableCategoryCounts::new(
+            CategoryCountStrategy::Graduation,
+            &stat_sets,
+            false,
+        ));
+        let mut stats = FileColStats::new_with_stat_sets(&cols, &stat_sets, Arc::clone(&tc)).unwrap();
+        for _ in 0..5 {
+            stats.observe_string(0, "a");
+        }
+        stats.flush_categories();
+        let dir = tempfile::tempdir().unwrap();
+        let table = ColStatsTable {
+            name: "t".to_string(),
+            stats,
+            column_names: vec!["c0".to_string()],
+            ingested_types: vec![IngestedType::String],
+            table_cat: Some(tc),
+            text_sample_stats: None,
+            data_version: None,
+        };
+        write_col_stats(&local_target(&dir), vec![table]).unwrap();
+        let json: JsonValue =
+            serde_json::from_slice(&std::fs::read(dir.path().join("col_stats.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["t"]["c0"]["category_counts_capped"], serde_json::json!(true));
     }
 
     #[test]

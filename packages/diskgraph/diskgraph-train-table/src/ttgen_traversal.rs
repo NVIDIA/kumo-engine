@@ -308,7 +308,17 @@ pub(crate) fn traverse_fact_time_checked<F: FnMut(u64, u64, i64) -> TTGenResult<
         return Ok(true);
     }
     let edge = &path[0];
-    let in_sk_window = |sk: u64| match sort_key_window {
+    let candidate_sk_window = match sort_key_window {
+        Some((Some(lo), hi)) if edge.exact_fact_time_col_idx.is_some() => {
+            let widened_lo = edge
+                .encoder
+                .as_ref()
+                .and_then(|enc| enc.widen_lower_by_one_bucket(lo));
+            Some((widened_lo, hi))
+        }
+        other => other,
+    };
+    let in_sk_window = |sk: u64| match candidate_sk_window {
         Some((lo, hi)) => sk <= hi && lo.is_none_or(|l| sk > l),
         None => true,
     };
@@ -338,7 +348,7 @@ pub(crate) fn traverse_fact_time_checked<F: FnMut(u64, u64, i64) -> TTGenResult<
             let mut stopped = false;
             let mut cb_err: Option<TTGenError> = None;
             let has_sk = shard_ev.has_sort_key();
-            let max_sk = sort_key_window.map(|(_, hi)| hi);
+            let max_sk = candidate_sk_window.map(|(_, hi)| hi);
             // Pass limit = Some(1) and return Ok(true) ONLY to stop early (early-exit or error).
             shard_ev
                 .reverse_visit_overlapping_with_max_sk(
@@ -350,7 +360,7 @@ pub(crate) fn traverse_fact_time_checked<F: FnMut(u64, u64, i64) -> TTGenResult<
                     Some(1),
                     |dst_node, sk, t_start, t_end| {
                         if has_sk
-                            && sort_key_window
+                            && candidate_sk_window
                                 .is_some_and(|(lo, _)| lo.is_some_and(|l| sk <= l))
                         {
                             return Ok(true);
@@ -359,6 +369,9 @@ pub(crate) fn traverse_fact_time_checked<F: FnMut(u64, u64, i64) -> TTGenResult<
                             return Ok(false);
                         }
                         let fact_ts = decode_fact_ts(dst_node, sk);
+                        if !(win_lo.is_none_or(|l| fact_ts > l) && fact_ts <= win_hi) {
+                            return Ok(false);
+                        }
                         if !(t_start <= fact_ts && (t_end == i64::MAX || fact_ts < t_end)) {
                             return Ok(false);
                         }
@@ -400,11 +413,14 @@ pub(crate) fn traverse_fact_time_checked<F: FnMut(u64, u64, i64) -> TTGenResult<
         edge.relation_idx,
         &edge.layout,
         start,
-        sort_key_window,
+        candidate_sk_window,
         Some(win_hi),
     )?;
     for entry in entries {
         let fact_ts = decode_fact_ts(entry.dst_node, entry.sort_key);
+        if !(win_lo.is_none_or(|l| fact_ts > l) && fact_ts <= win_hi) {
+            continue;
+        }
         let keep_going = if path.len() == 1 {
             callback(entry.dst_node, entry.sort_key, fact_ts)?
         } else {
@@ -474,7 +490,20 @@ pub(crate) fn traverse_anytime_in_window_checked<
         return Ok(true);
     }
     let edge = &path[0];
-    let hop_window = if is_first_hop { sort_key_window } else { None };
+    let hop_window = if is_first_hop {
+        match sort_key_window {
+            Some((Some(lo), hi)) if edge.exact_fact_time_col_idx.is_some() => {
+                let widened_lo = edge
+                    .encoder
+                    .as_ref()
+                    .and_then(|enc| enc.widen_lower_by_one_bucket(lo));
+                Some((widened_lo, hi))
+            }
+            other => other,
+        }
+    } else {
+        None
+    };
     let in_sk_window = |sk: u64| match hop_window {
         Some((lo, hi)) => sk <= hi && lo.is_none_or(|l| sk > l),
         None => true,
@@ -518,7 +547,14 @@ pub(crate) fn traverse_anytime_in_window_checked<
                                 return Ok(false);
                             }
                             let eff_start = match fact_start_ts(dst_node, sk) {
-                                Some(fts) => t_start.max(fts),
+                                Some(fts) => {
+                                    if edge.exact_fact_time_col_idx.is_some()
+                                        && !(win_lo.is_none_or(|l| fts > l) && fts <= win_hi)
+                                    {
+                                        return Ok(false);
+                                    }
+                                    t_start.max(fts)
+                                }
                                 None => t_start,
                             };
                             let t_end_opt = (t_end != i64::MAX).then_some(t_end);
@@ -611,6 +647,11 @@ pub(crate) fn traverse_anytime_in_window_checked<
     for entry in entries {
         let (sub_lo, sub_hi) = match fact_start_ts(entry.dst_node, entry.sort_key) {
             Some(fts) => {
+                if edge.exact_fact_time_col_idx.is_some()
+                    && !(win_lo.is_none_or(|l| fts > l) && fts <= win_hi)
+                {
+                    continue;
+                }
                 let Some(iv) = intersect_window_with_interval(win_lo, win_hi, fts, None) else {
                     continue;
                 };
@@ -679,7 +720,7 @@ pub(crate) fn read_versioned_row_at<'a>(
     tau: Option<i64>,
     scratch: &'a mut Vec<u8>,
 ) -> TTGenResult<Option<&'a [u8]>> {
-    let base = node_row(table, node_id);
+    let base = node_row_checked(table, node_id)?;
     if !table.has_versions() {
         return Ok(base);
     }
@@ -730,6 +771,16 @@ pub fn read_column_value(
 /// A node's raw rowpack bytes, or `None` if it has none or cannot be read.
 pub fn node_row(table: &TableReader, node_id: u64) -> Option<&[u8]> {
     table.edges_for_node(node_id).ok()?.node_data().ok()?
+}
+
+/// Fallible counterpart to [`node_row`] that propagates index/reader errors
+/// instead of turning failed reads into `Ok(None)`.
+pub fn node_row_checked(table: &TableReader, node_id: u64) -> TTGenResult<Option<&[u8]>> {
+    let view = table
+        .edges_for_node(node_id)
+        .map_err(|e| TTGenError::SystemError(e.to_string()))?;
+    view.node_data()
+        .map_err(|e| TTGenError::SystemError(e.to_string()))
 }
 
 pub(crate) struct VersionedRow<'a> {

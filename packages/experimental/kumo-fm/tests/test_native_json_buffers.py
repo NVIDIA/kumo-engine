@@ -8,6 +8,7 @@ import struct
 
 import pyarrow as pa
 import pytest
+
 from kumo.fm.native_json import encode_rows
 
 

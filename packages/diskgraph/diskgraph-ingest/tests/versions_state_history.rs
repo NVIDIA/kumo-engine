@@ -3002,3 +3002,96 @@ fn direct_rust_invalid_snapshot_and_scd2_specs_return_err_without_panicking() ->
     .is_err());
     Ok(())
 }
+
+#[test]
+fn state_history_same_tick_collapse_counts_and_null_create_time_refusal() -> Result<()> {
+    // 1. Same-tick collapse: two SCD2 intervals starting at the same rounded tick (1000.1s and 1000.5s
+    // with Seconds clock) on the same entity must only count actually emitted changes, not raw pre-collapse ticks.
+    let cols = &[("id", "int64"), ("name", "string")];
+    let base = vec![("id", i64a(&[1])), ("name", stra(&["final"]))];
+    let fix = DualFixture::new(vec![(table_spec("users", "id", None, cols, vec![]), base)], 1)?;
+
+    // SCD2 with two sub-second-distinct intervals collapsing to the same Seconds tick (2024-01-02T00:00:00Z = 1704153600s)
+    // and one interval before that.
+    let scd_p = fix.dir.path().join("scd.parquet");
+    let vf = Arc::new(TimestampMillisecondArray::from(vec![
+        1_704_067_200_000i64, // 2024-01-01T00:00:00.000Z
+        1_704_153_600_100i64, // 2024-01-02T00:00:00.100Z -> rounds to 1704153600s
+        1_704_153_600_500i64, // 2024-01-02T00:00:00.500Z -> same rounded tick!
+    ])) as ArrayRef;
+    let vt = Arc::new(TimestampMillisecondArray::from(vec![
+        Some(1_704_153_600_100i64),
+        Some(1_704_153_600_500i64),
+        None,
+    ])) as ArrayRef;
+    write_parquet(
+        &scd_p,
+        vec![
+            ("id", i64a(&[1, 1, 1])),
+            ("name", stra(&["v0", "v1", "final"])),
+            ("valid_from", vf),
+            ("valid_to", vt),
+        ],
+    )?;
+    let spec = scd2_spec("users", &[&scd_p], "valid_from", "valid_to")?;
+    let report = build_versions(&fix.index, &spec)?;
+    assert_eq!(report.status, VersionsStatus::Ok);
+    assert_eq!(report.tables["users"].nodes, 1);
+    // Only 1 transition survives same-tick collapse (v0 -> final at 1704153600s).
+    assert_eq!(report.tables["users"].changes, 1);
+
+    // 2. Null create_time on a table declaring create_time must fail in state-history event-table mode.
+    let ct_cols = &[("id", "int64"), ("created_at", "timestamp"), ("name", "string")];
+    let null_ct_p = fix.dir.path().join("null_ct_base.parquet");
+    write_parquet(
+        &null_ct_p,
+        vec![
+            ("id", i64a(&[1, 2])),
+            ("created_at", Arc::new(TimestampSecondArray::from(vec![Some(1_704_067_200), None]))),
+            ("name", stra(&["a", "b"])),
+        ],
+    )?;
+    let mut cfg: GraphConfig = serde_json::from_value(json!({
+        "dataset_name": "null_ct_sh",
+        "timestamp_unit": "seconds",
+        "num_shards": 1,
+        "tables": [{
+            "name": "users",
+            "primary_key": "id",
+            "create_time": "created_at",
+            "columns": ct_cols.iter().map(|(n, t)| json!({"name": n, "ingested_dtype": t})).collect::<Vec<_>>(),
+            "source": {"type": "parquet", "paths": [null_ct_p.to_string_lossy()]},
+        }]
+    }))?;
+    // Ensure config parses cleanly
+    assert_eq!(cfg.tables[0].create_time.as_deref(), Some("created_at"));
+    let snap_p = fix.dir.path().join("snap_ct.parquet");
+    write_parquet(
+        &snap_p,
+        vec![
+            ("id", i64a(&[1, 2])),
+            ("created_at", Arc::new(TimestampSecondArray::from(vec![Some(1_704_067_200), None]))),
+            ("name", stra(&["a0", "b0"])),
+        ],
+    )?;
+    let snap_spec = dated_snap_spec("users", &[&snap_p], &["2024-01-02T00:00:00Z"])?;
+    let err = materialize_event_tables(
+        &cfg,
+        &snap_spec,
+        &fix.dir.path().join("ev_null_ct_sh"),
+        &EventTableOptions { partitions: Some(1), ..Default::default() },
+    )
+    .unwrap_err();
+    let refused = err.downcast::<VersionsGateError>()?.0;
+    assert_eq!(refused.status, VersionsStatus::Refused);
+    assert!(refused.refusals.contains_key(reasons::UNPARSABLE));
+    assert!(
+        refused.refusals[reasons::UNPARSABLE].samples[0]
+            .detail
+            .contains("create_time"),
+        "expected create_time refusal detail, got: {:?}",
+        refused.refusals[reasons::UNPARSABLE]
+    );
+    let _ = &mut cfg;
+    Ok(())
+}

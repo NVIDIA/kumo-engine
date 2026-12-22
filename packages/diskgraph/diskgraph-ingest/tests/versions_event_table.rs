@@ -383,9 +383,20 @@ fn per_table_shared_log_routing_isolates_unrelated_tables() -> Result<()> {
         tbl_json("users", "id", &[("id", "int64"), ("name", "string")], &users_p),
         tbl_json("items", "id", &[("id", "int64"), ("price", "float64")], &items_p),
     ])?;
-    let spec = HistorySpec::from_json(&json!({
+    let strict_spec = HistorySpec::from_json(&json!({
         "tables": {
             "users": {"audit_log": audit_log_json(&[&log_a], json!({"table": "tbl"}))},
+            "items": {"audit_log": audit_log_json(&[&log_b], json!({"table": "tbl"}))}
+        }
+    }).to_string())?;
+    assert_eq!(
+        assert_refused(&config, &strict_spec, &dir.path().join("out_strict"), &EventTableOptions::default(), reasons::UNKNOWN_TABLE),
+        1
+    );
+
+    let spec = HistorySpec::from_json(&json!({
+        "tables": {
+            "users": {"audit_log": audit_log_json(&[&log_a], json!({"table": "tbl", "ignore_unknown_tables": true}))},
             "items": {"audit_log": audit_log_json(&[&log_b], json!({"table": "tbl"}))}
         }
     }).to_string())?;
@@ -882,5 +893,112 @@ fn mutable_foreign_key_opt_in_migration_and_safety() -> Result<()> {
     assert_eq!(dir_time(&moved_self.forward), Some(("tickets", "created_at", "s")));
     assert_eq!(dir_time(&moved_self.reverse), Some(("tickets__events", "at", "s")));
     ingest_config(mat_self.config, &dir.path().join("idx_self"))?;
+    Ok(())
+}
+
+#[test]
+fn event_table_validates_suffix_partitions_null_create_time_dict_audit_and_multicat_dtype() -> Result<()> {
+    use arrow_array::DictionaryArray;
+    use diskgraph_ingest::graph_config::IngestedType;
+
+    let dir = TempDir::new()?;
+    let users_p = dir.path().join("users.parquet");
+    write_parquet(&users_p, vec![
+        ("id", i64a(&[1, 2])),
+        ("created_at", tsa(&[100, 200])),
+        ("tags", stra(&["a|b", "c"])),
+    ])?;
+
+    let audit_p = dir.path().join("dict_audit.parquet");
+    let tbl_col: DictionaryArray<Int32Type> = ["users", "users"].into_iter().collect();
+    let col_col: DictionaryArray<Int32Type> = ["tags", "tags"].into_iter().collect();
+    let old_col: DictionaryArray<Int32Type> = ["x|y", "z"].into_iter().collect();
+    let new_col: DictionaryArray<Int32Type> = ["a|b", "c"].into_iter().collect();
+    write_parquet(&audit_p, vec![
+        ("tbl", Arc::new(tbl_col) as ArrayRef),
+        ("key", i64a(&[1, 2])),
+        ("column_name", Arc::new(col_col) as ArrayRef),
+        ("old_value", Arc::new(old_col) as ArrayRef),
+        ("new_value", Arc::new(new_col) as ArrayRef),
+        ("changed_at", tsa(&[500, 600])),
+    ])?;
+
+    let mut users_spec = tbl_json(
+        "users",
+        "id",
+        &[("id", "int64"), ("created_at", "timestamp"), ("tags", "string")],
+        &users_p,
+    );
+    users_spec["create_time"] = json!("created_at");
+    users_spec["columns"][2]["multicategorical_delimiter"] = json!("|");
+    let cfg = graph_cfg("ev_checks", 1, vec![users_spec])?;
+    let spec = HistorySpec::from_json(&json!({
+        "tables": {
+            "users": {
+                "audit_log": {
+                    "paths": [audit_p.to_string_lossy()],
+                    "table": "tbl",
+                    "key": "key",
+                    "column": "column_name",
+                    "old_value": "old_value",
+                    "new_value": "new_value",
+                    "changed_at": "changed_at",
+                }
+            }
+        }
+    }).to_string())?;
+
+    // Empty / traversal table_suffix and excessive partitions rejected.
+    for bad_opts in [
+        EventTableOptions { table_suffix: "".to_string(), ..Default::default() },
+        EventTableOptions { table_suffix: "../evil".to_string(), ..Default::default() },
+        EventTableOptions { table_suffix: "a/b".to_string(), ..Default::default() },
+        EventTableOptions { partitions: Some(4097), ..Default::default() },
+    ] {
+        assert!(
+            materialize_event_tables(&cfg, &spec, &dir.path().join("bad_out"), &bad_opts).is_err(),
+            "expected error for {bad_opts:?}"
+        );
+    }
+
+    // Dictionary-encoded audit columns succeed and scalar+delimiter normalizes to StringArray.
+    let mat = materialize_event_tables(
+        &cfg,
+        &spec,
+        &dir.path().join("ok_dict"),
+        &EventTableOptions { partitions: Some(2), ..Default::default() },
+    )?;
+    let ev = find_tbl(&mat.config, "users__events");
+    let tags_col = ev.columns.iter().find(|c| c.name == "tags").unwrap();
+    assert_eq!(tags_col.ingested_dtype, IngestedType::StringArray);
+    assert!(tags_col.multicategorical_delimiter.is_none());
+
+    // Null create_time on a table declaring create_time must be refused, not emitted as epoch 0.
+    let bad_users_p = dir.path().join("bad_users.parquet");
+    let null_ts: ArrayRef = Arc::new(TimestampSecondArray::from(vec![Some(100), None]));
+    write_parquet(&bad_users_p, vec![
+        ("id", i64a(&[1, 2])),
+        ("created_at", null_ts),
+        ("tags", stra(&["a|b", "c"])),
+    ])?;
+    let mut bad_users_spec = tbl_json(
+        "users",
+        "id",
+        &[("id", "int64"), ("created_at", "timestamp"), ("tags", "string")],
+        &bad_users_p,
+    );
+    bad_users_spec["create_time"] = json!("created_at");
+    let bad_cfg = graph_cfg("ev_null_ct", 1, vec![bad_users_spec])?;
+    let err = materialize_event_tables(
+        &bad_cfg,
+        &spec,
+        &dir.path().join("null_ct_out"),
+        &EventTableOptions { partitions: Some(1), ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("create_time") || err.downcast_ref::<VersionsGateError>().is_some(),
+        "expected null create_time error/refusal, got: {err:#}"
+    );
     Ok(())
 }

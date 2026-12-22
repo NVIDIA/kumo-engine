@@ -57,22 +57,28 @@ Source primary keys must not be named `instance_id`, which FM reserves for
 occurrence IDs. Source features named `instance_id` cannot be projected either.
 Graph directions follow the declared relation endpoints: forward goes left to
 right, and reverse goes right to left. An omitted sampling strategy resolves
-through PyTorch's defaults: recent for timed destinations, uniform for timeless
-destinations. FM accepts only the resolved bounded recent case. Projected source
-columns and retained primary keys must not collide with a generated
-`__fm_edge_<relation>` column on the same child table. The `max_instances` budget
-bounds each split before expanding entities × times or validating explicit pairs.
+through PyTorch's defaults: `recent` for timed destinations, `uniform` for
+timeless destinations. For timed destinations, FM accepts only bounded `recent`
+sampling (`fanout > 0`). For timeless (`NON_TEMPORAL`) destinations, FM accepts
+bounded `uniform` sampling only for parent (FK→PK) lookups or CDC/versioned
+tables and mutable-FK relations; unversioned 1-to-many hops into timeless
+destinations and non-`uniform` strategies into timeless destinations fail
+explicitly. Projected source columns and retained primary keys must not collide
+with a generated `__fm_edge_<relation>` column on the same child table. The
+`max_instances` budget bounds each split before expanding entities × times or
+validating explicit pairs.
 
 FM derives payload types only for the selected graph tables and their requested
 features, primary/foreign keys and clocks. Other source columns and unrelated
 tables do not need FM-compatible types or keys. Requested `int32` and `float32`
 features widen to `int64` and `float64`; target evaluation keeps the source schema.
 For a relation alias or projection, pass `schema=api.DataSchema(...)`; PyTorch validates it against the
-stored graph. Supported plans use one neighborhood, bounded recent fanouts,
-scalar FM wire types, and `Aggregate(Rows(..., time=TimeWindow(start=0,
-stop=positive)))` or a `Compare` over that aggregate. Multiple graph layers run
-in one native sampling plan. Timeless destinations and uniform sampling fail
-explicitly. `prepare` accepts only `task="regression"` or
+stored graph. Supported plans use one neighborhood, bounded `recent` fanouts on
+timed destinations (and bounded `uniform` fanouts on parent lookups or versioned
+timeless destinations), scalar FM wire types, and either a future-window
+`Aggregate(Rows(..., time=TimeWindow(start=0, stop=positive)))` / `Compare`
+target or an `ExternalTarget`. Multiple graph layers run in one native sampling
+plan. `prepare` accepts only `task="regression"` or
 `task="binary_classification"`; the ambiguous `"classification"` alias is refused.
 Binary classification needs a two-entry raw-label-to-name map; regression accepts
 a numeric aggregate. Labels and graphs use separate materializations

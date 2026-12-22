@@ -155,6 +155,9 @@ impl Writer {
             Column::Date(a) => {
                 let days = a.value(row).checked_add(719_163).ok_or(EncodeError::Calendar)?;
                 let date = NaiveDate::from_num_days_from_ce_opt(days).ok_or(EncodeError::Calendar)?;
+                if !(1..=9999).contains(&date.year()) {
+                    return Err(EncodeError::Calendar);
+                }
                 write!(
                     self,
                     "\"{:04}-{:02}-{:02}\"",
@@ -166,6 +169,9 @@ impl Writer {
             Column::Timestamp(a) => {
                 let date = chrono::DateTime::from_timestamp_micros(a.value(row))
                     .ok_or(EncodeError::Calendar)?;
+                if !(1..=9999).contains(&date.year()) {
+                    return Err(EncodeError::Calendar);
+                }
                 write!(self, "\"{}Z\"", date.format("%Y-%m-%dT%H:%M:%S%.6f"))?;
             }
         }
@@ -262,4 +268,70 @@ pub fn encode_fm_rows<'py>(
         .detach(|| encode(&batches, limit))
         .map_err(|e| crate::DiskgraphConfigError::new_err(e.to_string()))?;
     Ok(PyBytes::new(py, &data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{Field, Schema};
+    use std::sync::Arc;
+
+    #[test]
+    fn calendar_range_rejects_years_outside_1_to_9999() {
+        // Year 0 (BCE) and Year 10000 for Date32:
+        let date_schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, false)]));
+        // 0000-12-31 is num_days_from_ce = 0 -> Date32 = -719_163
+        let year_zero = RecordBatch::try_new(
+            Arc::clone(&date_schema),
+            vec![Arc::new(Date32Array::from(vec![-719_163]))],
+        )
+        .unwrap();
+        assert!(matches!(encode(&[year_zero], 1024), Err(EncodeError::Calendar)));
+
+        // 10000-01-01 is days_from_ce(9999-12-31) + 1 = 3_652_060 -> Date32 = 3_652_060 - 719_163
+        let year_10000 = RecordBatch::try_new(
+            Arc::clone(&date_schema),
+            vec![Arc::new(Date32Array::from(vec![3_652_060 - 719_163]))],
+        )
+        .unwrap();
+        assert!(matches!(encode(&[year_10000], 1024), Err(EncodeError::Calendar)));
+
+        // Valid boundary dates 0001-01-01 and 9999-12-31 succeed:
+        let valid_dates = RecordBatch::try_new(
+            date_schema,
+            vec![Arc::new(Date32Array::from(vec![1 - 719_163, 3_652_059 - 719_163]))],
+        )
+        .unwrap();
+        let encoded = String::from_utf8(encode(&[valid_dates], 1024).unwrap()).unwrap();
+        assert_eq!(encoded, r#"[["0001-01-01"],["9999-12-31"]]"#);
+
+        // Timestamp(Microsecond, UTC) outside 1..=9999:
+        let ts_schema = Arc::new(Schema::new(vec![Field::new(
+            "t",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let ts_year_0 = chrono::NaiveDate::from_ymd_opt(0, 12, 31)
+            .unwrap()
+            .and_hms_opt(23, 59, 59)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let ts_year_10000 = chrono::NaiveDate::from_ymd_opt(10000, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        for bad_ts in [ts_year_0, ts_year_10000] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&ts_schema),
+                vec![Arc::new(
+                    TimestampMicrosecondArray::from(vec![bad_ts]).with_timezone("UTC"),
+                )],
+            )
+            .unwrap();
+            assert!(matches!(encode(&[batch], 1024), Err(EncodeError::Calendar)));
+        }
+    }
 }

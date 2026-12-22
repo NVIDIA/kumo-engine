@@ -115,27 +115,77 @@ fn cleanup_stale_version_temp_dirs(index_dir: &Path) {
     let Ok(entries) = fs::read_dir(index_dir) else {
         return;
     };
+    let mut old_dirs = Vec::new();
+    let mut temp_dirs = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with(".versions-audit-spill-")
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if name.starts_with(".versions-old-") {
+            old_dirs.push(path);
+        } else if name.starts_with(".versions-audit-spill-")
             || name.starts_with(".versions-state-spill-")
             || name.starts_with(".versions-new-")
-            || name.starts_with(".versions-old-")
             || name.starts_with(".edge-rev-spill-")
         {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Err(err) = fs::remove_dir_all(&path) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "failed to remove stale versions temp directory"
-                    );
+            temp_dirs.push(path);
+        }
+    }
+
+    old_dirs.sort();
+    let versions_dir = index_dir.join(VERSIONS_DIR);
+    if !versions_dir.exists() {
+        for old_dir in &old_dirs {
+            let candidate = old_dir.join(VERSIONS_DIR);
+            if candidate.is_dir() {
+                match fs::rename(&candidate, &versions_dir) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            from = %candidate.display(),
+                            to = %versions_dir.display(),
+                            "restored versions directory from interrupted publish backup"
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            from = %candidate.display(),
+                            to = %versions_dir.display(),
+                            error = %err,
+                            "failed to restore versions directory from backup; keeping backup"
+                        );
+                    }
                 }
             }
+        }
+    }
+
+    let versions_exists = versions_dir.exists();
+    for old_dir in old_dirs {
+        if !versions_exists && old_dir.join(VERSIONS_DIR).is_dir() {
+            continue;
+        }
+        if let Err(err) = fs::remove_dir_all(&old_dir) {
+            tracing::warn!(
+                path = %old_dir.display(),
+                error = %err,
+                "failed to remove stale versions backup directory"
+            );
+        }
+    }
+
+    for path in temp_dirs {
+        if let Err(err) = fs::remove_dir_all(&path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to remove stale versions temp directory"
+            );
         }
     }
 }
@@ -145,6 +195,7 @@ pub fn build_versions_with_options(
     spec: &HistorySpec,
     options: &VersionsOptions,
 ) -> Result<VersionsReport> {
+    spec.validate()?;
     cleanup_stale_version_temp_dirs(index_dir);
     let mem_budget_bytes = versions_mem_budget_bytes(options)?;
     let PreparedGate {
@@ -287,6 +338,7 @@ pub fn build_versions_with_options(
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
     let staging_dir = staging_dir.expect("staging_dir exists when no refusals occurred");
     let build_id = &report.base_index_build_id;
+    let has_table_versions = !table_metas.is_empty();
     let has_edge_versions = !edge_relations.is_empty();
     if has_edge_versions {
         let edge_manifest = EdgeVersionsManifest {
@@ -297,9 +349,6 @@ pub fn build_versions_with_options(
         };
         write_edge_manifest(&staging_dir.path().join(EDGE_VERSIONS_DIR), &edge_manifest)?;
     }
-    let mut rewritten = add_history_vocab(index_dir, &vocab)?;
-    rewritten.extend(add_history_vocab_to_cutoff_files(index_dir, &vocab)?);
-    relist_manifest_dir(index_dir, VERSIONS_DIR, &rewritten)?;
     let history_spec = serde_json::to_value(spec)?;
     let vocab_bytes = serde_json::to_vec(&vocab)?;
     publish_staged_versions(
@@ -311,6 +360,8 @@ pub fn build_versions_with_options(
         table_metas,
         &vocab_bytes,
     )?;
+    let mut rewritten = add_history_vocab(index_dir, &vocab)?;
+    rewritten.extend(add_history_vocab_to_cutoff_files(index_dir, &vocab)?);
     // Publish fail-closed v2 index metadata so older DiskGraph wheels that lack
     // temporal-history support refuse to open this index instead of silently
     // returning latest values.
@@ -318,9 +369,11 @@ pub fn build_versions_with_options(
     v2_metadata
         .required_features
         .retain(|f| f != FEATURE_VERSIONS_V2 && f != FEATURE_EDGE_VERSIONS_V1);
-    v2_metadata
-        .required_features
-        .push(FEATURE_VERSIONS_V2.to_string());
+    if has_table_versions {
+        v2_metadata
+            .required_features
+            .push(FEATURE_VERSIONS_V2.to_string());
+    }
     if has_edge_versions {
         v2_metadata
             .required_features
@@ -338,14 +391,9 @@ pub fn build_versions_with_options(
         &stub_bytes,
         INDEX_METADATA_FILENAME,
     )?;
-    relist_manifest_dir(
-        index_dir,
-        VERSIONS_DIR,
-        &[
-            INDEX_METADATA_FILENAME.to_string(),
-            INDEX_METADATA_V2_FILENAME.to_string(),
-        ],
-    )?;
+    rewritten.push(INDEX_METADATA_FILENAME.to_string());
+    rewritten.push(INDEX_METADATA_V2_FILENAME.to_string());
+    relist_manifest_dir(index_dir, VERSIONS_DIR, &rewritten)?;
     Ok(report)
 }
 
@@ -1649,6 +1697,9 @@ impl ColumnValueObserver for ParseFailures {
     fn observe_parse_failure(&mut self, col_idx: usize) {
         self.0.push(col_idx);
     }
+    fn observe_beyond_clock(&mut self, col_idx: usize) {
+        self.0.push(col_idx);
+    }
 }
 
 fn text(value: Option<&str>) -> ArrayRef {
@@ -1671,4 +1722,47 @@ fn float64_list(text: &str) -> Option<ArrayRef> {
     };
     let list = ListArray::from_iter_primitive::<Float64Type, _, _>([Some(values)]);
     Some(Arc::new(list))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_restores_versions_old_when_live_versions_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join(".versions-old-123").join(VERSIONS_DIR);
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("manifest.json"), b"{}").unwrap();
+
+        cleanup_stale_version_temp_dirs(dir.path());
+        assert!(dir.path().join(VERSIONS_DIR).join("manifest.json").is_file());
+        assert!(!dir.path().join(".versions-old-123").exists());
+    }
+
+    #[test]
+    fn cleanup_deletes_versions_old_when_live_versions_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join(VERSIONS_DIR);
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("manifest.json"), b"{\"live\":true}").unwrap();
+
+        let backup = dir.path().join(".versions-old-456").join(VERSIONS_DIR);
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("manifest.json"), b"{\"old\":true}").unwrap();
+
+        cleanup_stale_version_temp_dirs(dir.path());
+        assert_eq!(
+            std::fs::read(live.join("manifest.json")).unwrap(),
+            b"{\"live\":true}"
+        );
+        assert!(!dir.path().join(".versions-old-456").exists());
+    }
+
+    #[test]
+    fn parse_failures_records_beyond_clock() {
+        let mut failures = ParseFailures::default();
+        failures.observe_beyond_clock(3);
+        assert_eq!(failures.0, vec![3]);
+    }
 }

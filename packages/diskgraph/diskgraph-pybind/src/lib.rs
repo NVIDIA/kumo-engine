@@ -1884,15 +1884,14 @@ fn ingest_with_history(
                     "max_versions_per_node must be >= 1 or None",
                 ));
             }
-            diskgraph_ingest::versions::precheck_history(&config, &spec)
+            py.detach(|| diskgraph_ingest::versions::precheck_history(&config, &spec))
                 .map_err(map_anyhow_err)?;
             let stats: String = wrap_pyfunction!(ingest, py)?
                 .call((config_json, output_dir), kwargs)?
                 .extract()?;
-            diskgraph_ingest::versions::mark_index_pending_versions(std::path::Path::new(
-                output_dir,
-            ))
-            .map_err(map_anyhow_err)?;
+            let out_path = std::path::PathBuf::from(output_dir);
+            py.detach(|| diskgraph_ingest::versions::mark_index_pending_versions(&out_path))
+                .map_err(map_anyhow_err)?;
             let versions = build_versions(
                 py,
                 output_dir,
@@ -2319,11 +2318,14 @@ fn validated_index_resume_progress(output_dir: &str) -> PyResult<Option<Vec<Stri
 /// `{"tables":{}}`.
 #[pyfunction]
 fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
+    use diskgraph_core::errors::DiskgraphError;
     use diskgraph_index::edge_versions::{
         EdgeVersionDirection, EdgeVersionsManifest, EDGE_VERSIONS_DIR,
-        EDGE_VERSIONS_MANIFEST_FILENAME,
+        EDGE_VERSIONS_FORMAT_VERSION, EDGE_VERSIONS_MANIFEST_FILENAME,
     };
-    use diskgraph_index::versions::{VersionsManifest, VERSIONS_DIR, VERSIONS_MANIFEST_FILENAME};
+    use diskgraph_index::versions::{
+        VersionsManifest, VERSIONS_DIR, VERSIONS_FORMAT_VERSION, VERSIONS_MANIFEST_FILENAME,
+    };
     use std::collections::BTreeMap;
 
     #[derive(serde::Serialize, Default)]
@@ -2346,28 +2348,35 @@ fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
     let root = std::path::Path::new(index_dir);
     let mut tables: BTreeMap<String, TableInfo> = BTreeMap::new();
 
-    let mut required_features: Vec<String> = Vec::new();
-    let resolved_meta = diskgraph_core::metadata::resolve_metadata_path(
-        &root.join(diskgraph_core::metadata::INDEX_METADATA_FILENAME),
-    );
-    if let Ok(meta_bytes) = std::fs::read(&resolved_meta) {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&meta_bytes) {
-            if let Some(arr) = val.get("required_features").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        required_features.push(s.to_string());
-                    }
-                }
-            }
+    let meta_path = root.join(diskgraph_core::metadata::INDEX_METADATA_FILENAME);
+    let metadata = match diskgraph_core::metadata::read_index_metadata(&meta_path) {
+        Ok(meta) => Some(meta),
+        Err(DiskgraphError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(DiskgraphError::Io(err)) => {
+            return Err(DiskgraphSystemError::new_err(format!(
+                "failed to read {}: {err}",
+                meta_path.display()
+            )));
         }
-    }
-    let requires_versions = required_features
-        .iter()
-        .any(|f| f == diskgraph_core::metadata::FEATURE_VERSIONS_V2);
-    let requires_edge_versions = required_features
-        .iter()
-        .any(|f| f == diskgraph_core::metadata::FEATURE_EDGE_VERSIONS_V1);
+        Err(err) => {
+            return Err(DiskgraphDataError::new_err(format!(
+                "invalid index metadata at {}: {err}",
+                meta_path.display()
+            )));
+        }
+    };
+    let requires_versions = metadata.as_ref().is_some_and(|m| {
+        m.required_features
+            .iter()
+            .any(|f| f == diskgraph_core::metadata::FEATURE_VERSIONS_V2)
+    });
+    let requires_edge_versions = metadata.as_ref().is_some_and(|m| {
+        m.required_features
+            .iter()
+            .any(|f| f == diskgraph_core::metadata::FEATURE_EDGE_VERSIONS_V1)
+    });
 
+    let mut node_manifest_identity: Option<(String, diskgraph_core::time::TimeUnit)> = None;
     let versions_manifest_path = root.join(VERSIONS_DIR).join(VERSIONS_MANIFEST_FILENAME);
     match std::fs::read(&versions_manifest_path) {
         Ok(bytes) => {
@@ -2377,6 +2386,29 @@ fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
                     versions_manifest_path.display()
                 ))
             })?;
+            if manifest.format_version != VERSIONS_FORMAT_VERSION {
+                return Err(DiskgraphDataError::new_err(format!(
+                    "versions sidecar at {} has unsupported format_version {} (expected {VERSIONS_FORMAT_VERSION})",
+                    versions_manifest_path.display(),
+                    manifest.format_version
+                )));
+            }
+            if let Some(meta) = &metadata {
+                if meta.index_build_id.as_deref() != Some(manifest.base_index_build_id.as_str())
+                    || manifest.timestamp_unit != meta.timestamp_unit
+                {
+                    return Err(DiskgraphDataError::new_err(format!(
+                        "versions sidecar at {} (index build {:?}, clock {:?}) does not match index metadata (index build {:?}, clock {:?})",
+                        versions_manifest_path.display(),
+                        manifest.base_index_build_id,
+                        manifest.timestamp_unit,
+                        meta.index_build_id,
+                        meta.timestamp_unit
+                    )));
+                }
+            }
+            node_manifest_identity =
+                Some((manifest.base_index_build_id.clone(), manifest.timestamp_unit));
             let unit = manifest.timestamp_unit;
             for (name, meta) in manifest.tables {
                 let entry = tables.entry(name).or_default();
@@ -2424,6 +2456,40 @@ fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
                     edge_manifest_path.display()
                 ))
             })?;
+            if manifest.format_version != EDGE_VERSIONS_FORMAT_VERSION {
+                return Err(DiskgraphDataError::new_err(format!(
+                    "edge versions sidecar at {} has unsupported format_version {} (expected {EDGE_VERSIONS_FORMAT_VERSION})",
+                    edge_manifest_path.display(),
+                    manifest.format_version
+                )));
+            }
+            if let Some(meta) = &metadata {
+                if meta.index_build_id.as_deref() != Some(manifest.base_index_build_id.as_str())
+                    || manifest.timestamp_unit != meta.timestamp_unit
+                {
+                    return Err(DiskgraphDataError::new_err(format!(
+                        "edge versions sidecar at {} (index build {:?}, clock {:?}) does not match index metadata (index build {:?}, clock {:?})",
+                        edge_manifest_path.display(),
+                        manifest.base_index_build_id,
+                        manifest.timestamp_unit,
+                        meta.index_build_id,
+                        meta.timestamp_unit
+                    )));
+                }
+            } else if let Some((node_build, node_unit)) = &node_manifest_identity {
+                if manifest.base_index_build_id != *node_build
+                    || manifest.timestamp_unit != *node_unit
+                {
+                    return Err(DiskgraphDataError::new_err(format!(
+                        "edge versions sidecar at {} (index build {:?}, clock {:?}) disagrees with node versions sidecar (index build {:?}, clock {:?})",
+                        edge_manifest_path.display(),
+                        manifest.base_index_build_id,
+                        manifest.timestamp_unit,
+                        node_build,
+                        node_unit
+                    )));
+                }
+            }
             let unit = manifest.timestamp_unit;
             for (rel_name, meta) in manifest.relations {
                 if meta.direction != EdgeVersionDirection::Forward {
@@ -2703,5 +2769,44 @@ mod tests {
                 }
             })
         );
+
+        // Corrupt index_metadata.json must NOT be swallowed.
+        std::fs::write(dir.path().join("index_metadata.json"), b"{not json").unwrap();
+        assert!(versioned_tables_info(dir.path().to_str().unwrap()).is_err());
+
+        // Valid index_metadata.json whose build id mismatches manifests must be rejected.
+        let mismatched_meta = diskgraph_core::metadata::DatasetMetadata {
+            dataset_name: "test".into(),
+            index_build_id: Some("wrong-build".into()),
+            parent_index_build_id: None,
+            timestamp_unit: TimeUnit::Seconds,
+            required_features: vec![],
+            node_types: vec![],
+            edge_relations: vec![],
+        };
+        std::fs::write(
+            dir.path().join("index_metadata.json"),
+            serde_json::to_vec(&mismatched_meta).unwrap(),
+        )
+        .unwrap();
+        assert!(versioned_tables_info(dir.path().to_str().unwrap()).is_err());
+
+        // Matching metadata succeeds; mismatched timestamp_unit fails.
+        let mut ok_meta = mismatched_meta.clone();
+        ok_meta.index_build_id = Some("b1".into());
+        std::fs::write(
+            dir.path().join("index_metadata.json"),
+            serde_json::to_vec(&ok_meta).unwrap(),
+        )
+        .unwrap();
+        assert!(versioned_tables_info(dir.path().to_str().unwrap()).is_ok());
+
+        ok_meta.timestamp_unit = TimeUnit::Milliseconds;
+        std::fs::write(
+            dir.path().join("index_metadata.json"),
+            serde_json::to_vec(&ok_meta).unwrap(),
+        )
+        .unwrap();
+        assert!(versioned_tables_info(dir.path().to_str().unwrap()).is_err());
     }
 }

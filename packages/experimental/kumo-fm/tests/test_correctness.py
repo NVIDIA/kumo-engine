@@ -116,6 +116,7 @@ def test_self_relations_preserve_declared_edges(tmp_path, parent_first, to_child
 
     import pyarrow as pa
     import pyarrow.parquet as pq
+
     from kumo.pytorch import api
 
     path = tmp_path / "employees.parquet"
@@ -139,8 +140,12 @@ def test_self_relations_preserve_declared_edges(tmp_path, parent_first, to_child
         pass
     engine = api.DiskGraphEngine.from_snapshot(SimpleNamespace(index_path=producer.index, id="self"))
     with prepare(engine, sample=sample, features={"employees": []}, batch_size=1) as loader:
-        batch = loader.load(query=fm.Query(pairs=[(10 if to_children else 20, instant(10), i)
-                                                for i in (-7, 2**53 + 1)]))
+        batch = loader.load(
+            query=fm.Query(pairs=[
+                (10 if to_children else 20, instant(10), i)
+                for i in (-7, 2**53 + 1)
+            ])
+        )
     expected = [(10, None), (20, 10), (30, 10)] if to_children else [(10, None), (20, 10)]
     assert batch.tables("predict")["related_tables"]["employees"].to_pylist() == [
         {"instance_id": i, "id": key, "__fm_edge_management": parent}

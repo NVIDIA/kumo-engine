@@ -224,7 +224,26 @@ def verify_workload(cfg: dict[str, Any], table: str, aud_p: Path, ao_col: str | 
         v0_ao = int(pc.sum(pc.is_in(_col_to_str(base.column(ao_col)), value_set=ao).cast(pa.int64())).as_py() or 0)
         aud_ao = int(pc.sum(pc.is_in(pc.filter(aud.column("after"), pc.equal(aud.column("field"), ao_col)), value_set=ao).cast(pa.int64())).as_py() or 0)
     if n_aud == 0:
-        return {"passed": True, "n_entities": n_ent, "n_audit_changes": 0, "verify_s": round(time.perf_counter() - t0, 3)}
+        return {
+            "passed": base_state == "latest" or v0_ao == 0,
+            "base_state": base_state,
+            "n_entities": n_ent,
+            "n_audit_changes": 0,
+            "missing_pks": 0,
+            "create_time_violations": 0,
+            "duplicate_cell_time": 0,
+            "chain_mismatches": 0,
+            "base_mismatches": 0,
+            "v0_audit_only_hits": v0_ao,
+            "audit_after_hits": aud_ao,
+            "avg_mutations_target": avg_tgt,
+            "avg_mutations_realized": 0.0,
+            "mut_per_node_p50": 0.0,
+            "mut_per_node_p95": 0.0,
+            "mut_per_node_max": 0,
+            "unmutated_frac": 1.0 if n_ent > 0 else 0.0,
+            "verify_s": round(time.perf_counter() - t0, 3),
+        }
     bpks, apks = base.column(pk).combine_chunks(), aud.column("row_key").combine_chunks()
     if pa.types.is_integer(bpks.type):
         bp, ap = bpks.to_numpy(zero_copy_only=False), apks.to_numpy(zero_copy_only=False)
@@ -277,6 +296,8 @@ def main(argv: list[str] | None = None) -> int:
         config = _gen_synthetic_base(out_dir, table_name, args.synthetic_rows, args.synthetic_fact_mult, args.chunk_entities, args.seed)
     else:
         ds = Path(args.dataset_dir).resolve() if args.dataset_dir else Path(args.config).resolve().parent
+        if args.dataset_dir and out_dir == ds:
+            raise SystemExit(f"--out-dir ({out_dir}) must differ from --dataset-dir ({ds})")
         cfg_p = Path(args.config).resolve() if args.config else (ds / "base_config.json" if (ds / "base_config.json").exists() else ds / "config.json")
         config = json.loads(cfg_p.read_text(encoding="utf-8"))
         for t in config.get("tables", []):
@@ -287,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
     tspec = next(t for t in config["tables"] if t["name"] == table_name)
     pk_col, ct_col = tspec["primary_key"], tspec.get("create_time")
     all_mut = _discover_mutable_cols(tspec, {"region", "cohort_id"} if is_synth else None)
+    if not all_mut:
+        raise SystemExit(f"No mutable non-key columns found on table '{table_name}'")
     k_cols = max(1, min(len(all_mut), int(round(max(0.0, min(1.0, args.mut_col_frac)) * len(all_mut)))))
     sel_cols = all_mut[:k_cols]; sel_names = [c["name"] for c in sel_cols]
     ao_col = next((c["name"] for c in sel_cols if str(c.get("ingested_dtype", "")).lower() == "string"), None)

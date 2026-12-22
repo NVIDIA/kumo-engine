@@ -17,12 +17,10 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import torch
-from kumoapi.encoder import Datetime
-from torch_frame import TensorFrame
-
 from kumo_core.diskgraph.metadata import (
     DiskgraphSchema,
     load_diskgraph_schema,
+    read_index_metadata_dict,
     resolve_index_metadata_path,
 )
 from kumo_core.encoders.config import EncodersConfig
@@ -36,11 +34,14 @@ from kumo_core.features.stores.feature import (
 from kumo_core.sources.cpu import cpu_budget
 from kumo_core.training.config import shm_safe_num_workers
 from kumo_core.types.features import FeatureStoreData
+from kumoapi.encoder import Datetime
+from torch_frame import TensorFrame
 
 if TYPE_CHECKING:
     from diskgraph import SamplerEngine
 
 logger = logging.getLogger(__name__)
+
 
 def _datetime_series_to_ns(
     ser: pd.Series,
@@ -355,8 +356,8 @@ class DiskgraphFeatureStore(FeatureStore):
             unit = "seconds"
             meta_path = resolve_index_metadata_path(self._index_path)
             if meta_path.is_file():
-                with open(meta_path) as f:
-                    unit = str(json.load(f).get("timestamp_unit") or "seconds").lower()
+                meta = read_index_metadata_dict(self._index_path)
+                unit = str(meta.get("timestamp_unit") or "seconds").lower()
             ns = _INDEX_UNIT_TO_NS.get(unit)
             if ns is None:
                 raise ValueError(

@@ -8,10 +8,10 @@ from datetime import UTC, date, datetime, timedelta, timezone
 import pyarrow as pa
 import pytest
 from _correctness import instant, make_case, prepare, sample_for
-from kumo.fm._snapshot import _rows, _schema_view, _selected_graph
-from kumo.pytorch import api
 
 from kumo import fm
+from kumo.fm._snapshot import _rows, _schema_view, _selected_graph
+from kumo.pytorch import api
 
 
 @pytest.fixture
@@ -46,7 +46,9 @@ def test_population_rejects_invalid_inputs(population, split, exception, match):
 @pytest.mark.parametrize("value", ["1970-01-01T02:00:10+02:00", instant(10),
                                    instant(10).astimezone(timezone(timedelta(hours=-8)))])
 def test_offsets_normalize_to_utc(value):
-    assert _rows(fm.Query(pairs=[(1, value)]), "predict", "int64")[0]["anchor_time"] == instant(10)
+    anchor_time = _rows(fm.Query(pairs=[(1, value)]), "predict", "int64")[0]["anchor_time"]
+    assert anchor_time == instant(10)
+    assert anchor_time.utcoffset() == timedelta(0)
 
 
 def test_date_and_generator_population():
@@ -69,8 +71,10 @@ def test_invalid_batch_size(case, batch_size):
         prepare(case[0], batch_size=batch_size)
 
 
-@pytest.mark.parametrize("classes", [None, {}, {0: "no"}, {0: "same", 1: "same"},
-                                      {False: 0, True: "0"}, {0: "a", 1: "b", 2: "c"}])
+@pytest.mark.parametrize("classes", [
+    None, {}, {0: "no"}, {0: "same", 1: "same"},
+    {False: 0, True: "0"}, {0: "a", 1: "b", 2: "c"},
+])
 def test_invalid_class_maps(case, classes):
     with pytest.raises(ValueError, match="two-entry"):
         prepare(case[0], task="binary_classification", classes=classes)
@@ -81,8 +85,11 @@ def test_ambiguous_classification_alias_is_rejected(case):
         prepare(case[0], task="classification", classes={False: "no", True: "yes"})
 
 
-@pytest.mark.parametrize("features", [{"users": []}, {"users": [], "events": ["missing"]},
-                                       {"users": [], "events": ["text", "text"]}])
+@pytest.mark.parametrize("features", [
+    {"users": []},
+    {"users": [], "events": ["missing"]},
+    {"users": [], "events": ["text", "text"]},
+])
 def test_invalid_projections(case, features):
     with pytest.raises(ValueError, match="features|projection"):
         prepare(case[0], features=features)
@@ -114,9 +121,15 @@ def test_unprojected_unsupported_columns_do_not_block_fm(tmp_path, dtype):
 
 def test_generated_edge_feature_name_is_reserved(case):
     engine, _, _ = case
-    tables = tuple(api.TableSpec(t.name, t.primary_key,
-                                {**t.columns, "__fm_edge_activity": api.DType("int64")},
-                                time_column=t.time_column) for t in engine.schema.tables)
+    tables = tuple(
+        api.TableSpec(
+            t.name,
+            t.primary_key,
+            {**t.columns, "__fm_edge_activity": api.DType("int64")},
+            time_column=t.time_column,
+        )
+        for t in engine.schema.tables
+    )
     schema = api.DataSchema(tables, engine.schema.relations)
     with pytest.raises(ValueError, match="reserv|colli"):
         _selected_graph(schema, sample_for(),
@@ -140,6 +153,9 @@ def test_candidate_budget_is_independent_of_batch_size(case, batch_size):
     ([99], [1], [True], None, "Unexpected"),
     ([1, 1], [1, 2], [True, True], None, "duplicated"),
     ([1], [2], [True], {0: "no", 1: "yes"}, "outside declared classes"),
+    ([1], [float("nan")], [True], None, "finite numbers"),
+    ([1], [float("inf")], [True], None, "finite numbers"),
+    ([1], [float("-inf")], [True], None, "finite numbers"),
     ([], [], [], None, "Missing FM context labels"),
 ])
 def test_context_label_corruption_fails_closed(case, monkeypatch, ids, values, valid, classes, match):
@@ -176,3 +192,173 @@ def test_projected_narrow_scalars_widen_losslessly(tmp_path, dtype):
     assert table["amount"].type == (pa.int64() if pa.types.is_integer(dtype) else pa.float64())
     source = {e["id"]: e["amount"] for e in events}
     assert table["amount"].to_pylist() == [source[key] for key in table["id"].to_pylist()]
+
+
+def test_utcoffset_none_tzinfo_and_negative_ns_floor_parity():
+    from datetime import tzinfo
+
+    from kumo.fm._snapshot import _tick_to_datetime
+    from kumo.fm._types import (
+        coerce_anchor_timestamp,
+        coerce_anchor_timestamp_ns,
+        coerce_anchor_timestamps_arrow,
+        coerce_anchor_timestamps_ns_arrow,
+        timestamp,
+    )
+
+    class _NoOffsetTZ(tzinfo):
+        def utcoffset(self, dt):
+            return None
+
+        def tzname(self, dt):
+            return None
+
+        def dst(self, dt):
+            return None
+
+    ambiguous = datetime(2025, 1, 1, 12, 0, 0, tzinfo=_NoOffsetTZ())
+    with pytest.raises(ValueError, match="UTC offset"):
+        timestamp(ambiguous)
+    assert coerce_anchor_timestamp(ambiguous) == datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
+    assert coerce_anchor_timestamp_ns(ambiguous) == coerce_anchor_timestamp_ns(
+        datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
+    )
+
+    # Negative nanosecond scalars MUST floor to microseconds (matching Arrow and _tick_to_datetime).
+    for ns_val, expected_us in ((-1, -1), (-999, -1), (-1000, -1), (-1001, -2), (999, 0), (1000, 1)):
+        expected_dt = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=expected_us)
+        for tz in (None, "UTC", "America/New_York"):
+            scalar = pa.scalar(ns_val, type=pa.timestamp("ns", tz=tz))
+            arr = pa.array([ns_val], type=pa.timestamp("ns", tz=tz))
+            assert coerce_anchor_timestamp(scalar) == expected_dt
+            assert coerce_anchor_timestamps_arrow(arr).to_pylist() == [expected_dt]
+            assert _tick_to_datetime(ns_val, "nanoseconds") == expected_dt
+            assert coerce_anchor_timestamp_ns(scalar) == ns_val
+            assert coerce_anchor_timestamps_ns_arrow(arr) == [ns_val]
+
+
+def test_external_class_membership_rejects_narrowing_and_accepts_large_string(case):
+    from kumo.fm._snapshot import (
+        _class_keys,
+        _external_labels_array,
+        _external_labels_from_arrow,
+        _validate_external_target,
+    )
+
+    # 1. float64 -> float32 rounding (1.0 + 2**-30 rounds to 1.0f32) rejected BEFORE narrowing!
+    f32_classes = {0.0: "no", 1.0: "yes"}
+    seeds_f32 = [{"instance_id": 1, "label": 1.0 + 2**-30}]
+    with pytest.raises(ValueError, match="outside declared classes"):
+        _external_labels_array(
+            seeds_f32, target="y", dtype=pa.float32(), task="binary_classification", classes=f32_classes
+        )
+    with pytest.raises(ValueError, match="outside declared classes"):
+        _external_labels_from_arrow(
+            pa.array([1.0 + 2**-30], type=pa.float64()),
+            pa.array([1], type=pa.int64()),
+            target="y",
+            dtype=pa.float32(),
+            task="binary_classification",
+            classes=f32_classes,
+        )
+
+    # 2. int -> float64 lossy rounding (2**53 + 1 rounds to float(2**53)) rejected BEFORE narrowing!
+    big_classes = {0.0: "no", float(2**53): "yes"}
+    with pytest.raises(ValueError, match="outside declared classes"):
+        _external_labels_array(
+            [{"instance_id": 1, "label": 2**53 + 1}],
+            target="y",
+            dtype=pa.float64(),
+            task="binary_classification",
+            classes=big_classes,
+        )
+    with pytest.raises(ValueError, match="outside declared classes"):
+        _external_labels_from_arrow(
+            pa.array([2**53 + 1], type=pa.int64()),
+            pa.array([1], type=pa.int64()),
+            target="y",
+            dtype=pa.float64(),
+            task="binary_classification",
+            classes=big_classes,
+        )
+    # Exact 2**53 is accepted in both Python and Arrow paths.
+    assert _external_labels_array(
+        [{"instance_id": 1, "label": 2**53}],
+        target="y",
+        dtype=pa.float64(),
+        task="binary_classification",
+        classes=big_classes,
+    ).to_pylist() == ["yes"]
+    assert _external_labels_from_arrow(
+        pa.array([2**53], type=pa.int64()),
+        pa.array([1], type=pa.int64()),
+        target="y",
+        dtype=pa.float64(),
+        task="binary_classification",
+        classes=big_classes,
+    ).to_pylist() == ["yes"]
+
+    # 3. pa.large_string() accepted alongside pa.string() in _class_keys and _validate_external_target.
+    str_classes = {"neg": "no", "pos": "yes"}
+    assert _class_keys(pa.large_string(), str_classes) == (["neg", "pos"], ["no", "yes"])
+
+    class _LargeStrSpec:
+        class dtype:
+            @staticmethod
+            def to_arrow():
+                return pa.large_string()
+
+    assert _validate_external_target(_LargeStrSpec(), "binary_classification", str_classes) == pa.large_string()
+    assert _external_labels_array(
+        [{"instance_id": 1, "label": "pos"}, {"instance_id": 2, "label": "neg"}],
+        target="y",
+        dtype=pa.large_string(),
+        task="binary_classification",
+        classes=str_classes,
+    ).to_pylist() == ["yes", "no"]
+    assert _external_labels_from_arrow(
+        pa.array(["pos", "neg"], type=pa.large_string()),
+        pa.array([1, 2], type=pa.int64()),
+        target="y",
+        dtype=pa.large_string(),
+        task="binary_classification",
+        classes=str_classes,
+    ).to_pylist() == ["yes", "no"]
+
+
+def test_mutable_class_names_frozen_at_prepare(case):
+    class _MutableLabel:
+        def __init__(self, text):
+            self.text = text
+
+        def __str__(self):
+            return self.text
+
+    engine, keys, _ = case
+    neg, pos = _MutableLabel("no"), _MutableLabel("yes")
+    classes = {False: neg, True: pos}
+    ext_sample = api.SampleSpec(
+        entity=api.EntitySpec("users"),
+        targets={"churn": api.ExternalTarget(api.DType("bool"))},
+        neighborhoods=sample_for().neighborhoods,
+    )
+    with fm.prepare(
+        engine=engine,
+        sample=ext_sample,
+        target="churn",
+        task="binary_classification",
+        classes=classes,
+        features={"users": [], "events": ["at", "amount"]},
+    ) as loader:
+        neg.text = "mutated_no"
+        pos.text = "mutated_yes"
+        classes[False] = "replaced"
+        batch = loader.load(
+            context=fm.Context(
+                pairs=[(keys[0], instant(10), 1), (keys[1], instant(10), 2)],
+                labels=[False, True],
+            ),
+            query=fm.Query(pairs=[(keys[0], instant(30), 3)]),
+        )
+    assert batch.metadata["task"]["target"]["classes"] == ["no", "yes"]
+    assert batch.tables("context")["instance_table"]["__fm_target"].to_pylist() == ["no", "yes"]

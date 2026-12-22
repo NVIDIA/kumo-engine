@@ -17,9 +17,9 @@ from _correctness import (
     prepare,
 )
 from _fixture import LARGE, build_index, when
-from kumo.pytorch import api
 
 from kumo import fm
+from kumo.pytorch import api
 
 pytestmark = pytest.mark.dev
 
@@ -73,10 +73,16 @@ def test_four_hop_many_occurrences_and_reopened_loaders(tmp_path):
     before = hashes(index)
     names = ("order_user", "payment_order", "audit_payment", "note_audit")
     target = api.Aggregate(api.Rows(path=(names[0],), time=api.TimeWindow("at", start=0, stop=7*86400)), "count")
-    sample = api.SampleSpec(entity=api.EntitySpec("users"), targets={"future": target},
-                            neighborhoods={"history": api.NeighborhoodSpec(tuple(
-                                api.GraphLayer((api.GraphSample(name, fanout=2, direction="reverse",
-                                                               strategy="recent"),)) for name in names))})
+    sample = api.SampleSpec(
+        entity=api.EntitySpec("users"),
+        targets={"future": target},
+        neighborhoods={"history": api.NeighborhoodSpec(tuple(
+            api.GraphLayer((
+                api.GraphSample(name, fanout=2, direction="reverse", strategy="recent"),
+            ))
+            for name in names
+        ))},
+    )
     count = size("FM_DEV_OCCURRENCES", 512)
     context = fm.Context(pairs=[(LARGE if i % 2 == 0 else -5, when(10), i) for i in range(count)])
     query = fm.Query(pairs=[(LARGE if i % 2 == 0 else -5, when(25), i) for i in range(count)])

@@ -48,20 +48,32 @@ from kumoapi.typing import Stype
 from torch_frame import TensorFrame
 
 
-def _v2_stub(*, timestamp_unit: str = "seconds") -> dict:
+def _v2_stub(
+    *,
+    timestamp_unit: str = "milliseconds",
+    index_build_id: str = "build-v2",
+    required_features: list[str] | None = None,
+) -> dict:
     return {
         "format_version": 2,
         "metadata_file": "index_metadata.v2.json",
-        "index_build_id": "build-v2",
+        "index_build_id": index_build_id,
         "timestamp_unit": timestamp_unit,
-        "required_features": ["versions/v2"],
+        "required_features": (
+            ["versions/v2"] if required_features is None else required_features
+        ),
         "error": "Requires temporal-history DiskGraph wheel.",
     }
 
 
-def _full_metadata(*, timestamp_unit: str = "milliseconds") -> dict:
-    return {
-        "index_build_id": "build-v2",
+def _full_metadata(
+    *,
+    timestamp_unit: str = "milliseconds",
+    index_build_id: str = "build-v2",
+    required_features: list[str] | None = None,
+) -> dict:
+    meta: dict = {
+        "index_build_id": index_build_id,
         "timestamp_unit": timestamp_unit,
         "node_types": [
             {
@@ -87,6 +99,9 @@ def _full_metadata(*, timestamp_unit: str = "milliseconds") -> dict:
             },
         ],
     }
+    if required_features is not None:
+        meta["required_features"] = required_features
+    return meta
 
 
 # ---------------------------------------------------------------------------
@@ -99,9 +114,16 @@ def test_read_index_metadata_dict_prefers_v2_and_falls_back_to_v1(
 ) -> None:
     v2_dir = tmp_path / "versioned"
     v2_dir.mkdir()
-    (v2_dir / "index_metadata.json").write_text(json.dumps(_v2_stub()))
+    (v2_dir / "index_metadata.json").write_text(
+        json.dumps(_v2_stub(timestamp_unit="milliseconds"))
+    )
     (v2_dir / "index_metadata.v2.json").write_text(
-        json.dumps(_full_metadata(timestamp_unit="milliseconds"))
+        json.dumps(
+            _full_metadata(
+                timestamp_unit="milliseconds",
+                required_features=["versions/v2"],
+            )
+        )
     )
 
     assert resolve_index_metadata_path(v2_dir) == v2_dir / "index_metadata.v2.json"
@@ -122,12 +144,92 @@ def test_read_index_metadata_dict_prefers_v2_and_falls_back_to_v1(
     assert v1_meta["timestamp_unit"] == "seconds"
 
 
+def test_v2_metadata_resolution_fails_closed_on_inconsistent_or_orphan_files(
+    tmp_path: Path,
+) -> None:
+    # 1. v2 stub without companion index_metadata.v2.json
+    missing_v2 = tmp_path / "missing_v2"
+    missing_v2.mkdir()
+    (missing_v2 / "index_metadata.json").write_text(json.dumps(_v2_stub()))
+    with pytest.raises(ValueError, match="missing companion"):
+        resolve_index_metadata_path(missing_v2)
+    with pytest.raises(ValueError, match="missing companion"):
+        read_index_metadata_dict(missing_v2)
+
+    # 2. Orphan index_metadata.v2.json without index_metadata.json
+    orphan_only = tmp_path / "orphan_only"
+    orphan_only.mkdir()
+    (orphan_only / "index_metadata.v2.json").write_text(
+        json.dumps(_full_metadata(required_features=["versions/v2"]))
+    )
+    with pytest.raises(ValueError, match="Orphan"):
+        resolve_index_metadata_path(orphan_only)
+    with pytest.raises(ValueError, match="Orphan"):
+        read_index_metadata_dict(orphan_only)
+
+    # 3. Orphan index_metadata.v2.json paired with a non-stub v1 index_metadata.json
+    orphan_v1 = tmp_path / "orphan_v1"
+    orphan_v1.mkdir()
+    (orphan_v1 / "index_metadata.json").write_text(json.dumps(_full_metadata()))
+    (orphan_v1 / "index_metadata.v2.json").write_text(
+        json.dumps(_full_metadata(required_features=["versions/v2"]))
+    )
+    with pytest.raises(ValueError, match="Orphan"):
+        resolve_index_metadata_path(orphan_v1)
+
+    # 4. Malformed v2 stub (wrong metadata_file)
+    bad_stub = tmp_path / "bad_stub"
+    bad_stub.mkdir()
+    stub = _v2_stub()
+    stub["metadata_file"] = "other.json"
+    (bad_stub / "index_metadata.json").write_text(json.dumps(stub))
+    (bad_stub / "index_metadata.v2.json").write_text(
+        json.dumps(_full_metadata(required_features=["versions/v2"]))
+    )
+    with pytest.raises(ValueError, match="Malformed v2 metadata stub"):
+        resolve_index_metadata_path(bad_stub)
+
+    # 5. Field mismatches on index_build_id, timestamp_unit, required_features
+    for field_name, stub_kw, v2_kw in (
+        (
+            "timestamp_unit",
+            {"timestamp_unit": "seconds"},
+            {"timestamp_unit": "milliseconds", "required_features": ["versions/v2"]},
+        ),
+        (
+            "index_build_id",
+            {"index_build_id": "build-a"},
+            {"index_build_id": "build-b", "required_features": ["versions/v2"]},
+        ),
+        (
+            "required_features",
+            {"required_features": ["versions/v2"]},
+            {"required_features": ["versions/v2", "edge_versions/v1"]},
+        ),
+    ):
+        mismatch = tmp_path / f"mismatch_{field_name}"
+        mismatch.mkdir()
+        (mismatch / "index_metadata.json").write_text(json.dumps(_v2_stub(**stub_kw)))
+        (mismatch / "index_metadata.v2.json").write_text(
+            json.dumps(_full_metadata(**v2_kw))
+        )
+        with pytest.raises(ValueError, match=field_name):
+            resolve_index_metadata_path(mismatch)
+        with pytest.raises(ValueError, match=field_name):
+            read_index_metadata_dict(mismatch)
+
+
 def test_kumo_core_metadata_readers_use_v2_over_stub(tmp_path: Path) -> None:
     (tmp_path / "index_metadata.json").write_text(
-        json.dumps(_v2_stub(timestamp_unit="seconds"))
+        json.dumps(_v2_stub(timestamp_unit="milliseconds"))
     )
     (tmp_path / "index_metadata.v2.json").write_text(
-        json.dumps(_full_metadata(timestamp_unit="milliseconds"))
+        json.dumps(
+            _full_metadata(
+                timestamp_unit="milliseconds",
+                required_features=["versions/v2"],
+            )
+        )
     )
 
     # metadata.load_diskgraph_schema
@@ -158,7 +260,10 @@ def test_kumo_core_metadata_readers_use_v2_over_stub(tmp_path: Path) -> None:
 
     # snapshot.validate_cached_source_times inspects v2 node_types, not the stub.
     validate_cached_source_times(str(tmp_path))
-    bad_v2 = _full_metadata()
+    bad_v2 = _full_metadata(
+        timestamp_unit="milliseconds",
+        required_features=["versions/v2"],
+    )
     bad_v2["node_types"][0]["shards"] = []
     (tmp_path / "index_metadata.v2.json").write_text(json.dumps(bad_v2))
     with pytest.raises(DiskgraphSnapshotError, match="has no usable rows"):
@@ -305,7 +410,8 @@ def test_shallow_rhs_val_test_anchor_uses_stage_min_when_versioned(
     assert len(caplog.records) == 2
     assert len(val_warnings) == 1
     assert len(test_warnings) == 1
-    assert "TWO_TOWER" in val_warnings[0].getMessage()
+    assert "TWO_TOWER" not in val_warnings[0].getMessage()
+    assert "single-anchor" in val_warnings[0].getMessage()
     assert "300" in val_warnings[0].getMessage()
 
 
@@ -415,7 +521,9 @@ def test_eval_suite_diversity_anchors_at_stage_min_when_rhs_versioned(
 
     class _RecordingFeatureStore(DiskgraphFeatureStore):
         def __init__(self, index_path: str) -> None:
-            from kumo_core.features.stores.feature import FeatureStoreTableSchema
+            from kumo_core.features.stores.feature import (
+                FeatureStoreTableSchema,
+            )
 
             super().__init__(
                 index_path,
@@ -470,3 +578,176 @@ def test_eval_suite_diversity_anchors_at_stage_min_when_rhs_versioned(
         store_unver.init_metrics(["diversity[cat]@5"], module)  # type: ignore[arg-type]
     assert seen_anchors == [200, 500, 900]
     assert not caplog.records
+
+
+def test_valid_rhs_node_idx_anchors_at_stage_min_when_versioned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kumo_core.diskgraph.lightning_data import DiskgraphValidRHS
+    from kumo_core.train.base_link_module import BaseLinkLightningModule
+
+    info_payload = json.dumps({"tables": {"items": {"changed_columns": ["price"]}}})
+    monkeypatch.setitem(
+        sys.modules,
+        "diskgraph",
+        SimpleNamespace(versioned_tables_info=lambda _p: info_payload),
+    )
+
+    # Item 0 created at t=100 (<= 300), item 1 created at t=400 (between min=300 and max=500).
+    valid_rhs = DiskgraphValidRHS(
+        num_rhs_nodes=2,
+        unix_start_offset=0,
+        unix_end_offset=0,
+        create_time=torch.tensor([100, 400], dtype=torch.long),
+    )
+
+    # 1. ShallowRHS on_evaluation_start uses _rhs_feature_anchor_ns(stage) == 300
+    #    for BOTH valid_rhs_node_idx AND feature_store anchoring.
+    harness = _ShallowAnchorHarness(
+        index_path="/fake/index",
+        stage_time_dict={TrainingStage.VAL: (300, 500)},
+    )
+    torch.nn.Module.__init__(harness)
+    harness._device = torch.device("cpu")
+    harness._dm.lp_train_table = valid_rhs
+    harness._trainer = SimpleNamespace(datamodule=harness._dm)
+    harness.canonical_rhs_node_idx = None
+    harness.rhs_emb_mode = SimpleNamespace(use_rhs_feature=True)
+    fetched_anchors: list[int | None] = []
+
+    class _AnchorStore:
+        def __init__(self) -> None:
+            self._index_path = "/fake/index"
+            self._cur: int | None = None
+
+        def at_anchor(self, anchor):
+            import contextlib
+
+            @contextlib.contextmanager
+            def _ctx():
+                prev = self._cur
+                self._cur = anchor
+                try:
+                    yield
+                finally:
+                    self._cur = prev
+
+            return _ctx()
+
+    anchor_store = _AnchorStore()
+    harness._dm.feature_store = anchor_store
+    harness.rhs_embedding = SimpleNamespace(
+        filter=lambda idx: None,
+        fetch_feats=lambda fs, name: fetched_anchors.append(fs._cur),
+        get_mips_index=lambda: "mips",
+    )
+    # Bypass BaseLinkLightningModule.on_evaluation_start metrics reset.
+    monkeypatch.setattr(
+        BaseLinkLightningModule, "on_evaluation_start", lambda self, stage: None
+    )
+    monkeypatch.setattr(
+        type(harness), "device", property(lambda self: self._device)
+    )
+    monkeypatch.setattr(
+        type(harness),
+        "lp_train_table",
+        property(lambda self: self._dm.lp_train_table),
+    )
+
+    harness.on_evaluation_start(TrainingStage.VAL)
+    assert harness.valid_rhs_node_idx.tolist() == [0]
+    assert fetched_anchors == [300]
+
+    # 2. BaseLinkLightningModule._rhs_valid_at_stage_time (Two-Tower) uses
+    #    dm._rhs_eval_seed_time(stage) == 300 so node 1 is also excluded.
+    dm = object.__new__(DiskgraphLightningDataModule)
+    dm.task_manifest = SimpleNamespace(
+        graph_runtime_metadata={"graph_index_path": "/fake/index"},
+        target_node_type="items",
+    )
+    dm._rhs_node_type = "items"
+    dm._stage_time_dict = {TrainingStage.VAL: (300, 500)}
+    dm._lp_train_table = valid_rhs
+    dm._lp_train_table_built = True
+
+    from kumo_core.train.link_gnn_module import LinkGNNLightningModule
+
+    two_tower = object.__new__(LinkGNNLightningModule)
+    torch.nn.Module.__init__(two_tower)
+    two_tower.task_type = TaskType.TEMPORAL_LINK_PREDICTION
+    two_tower.canonical_rhs_node_idx = None
+    two_tower._trainer = SimpleNamespace(datamodule=dm)
+    monkeypatch.setattr(
+        LinkGNNLightningModule, "datamodule", property(lambda self: dm)
+    )
+    monkeypatch.setattr(
+        LinkGNNLightningModule,
+        "lp_train_table",
+        property(lambda self: dm.lp_train_table),
+    )
+    monkeypatch.setattr(
+        LinkGNNLightningModule,
+        "device",
+        property(lambda self: torch.device("cpu")),
+    )
+
+    valid_tt = two_tower._rhs_valid_at_stage_time(TrainingStage.VAL)
+    assert valid_tt is not None and valid_tt.tolist() == [0]
+
+
+def test_subgraph_collector_fetches_versioned_rhs_per_distinct_seed_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pandas as pd
+    from kumo_core.explain.subgraph_collector import _fetch_rhs_df
+
+    # Store returns price = node_id * 1000 + anchor_ns so each (node, ts) is unique.
+    seen_calls: list[tuple[int | None, list[int]]] = []
+
+    class _PerAnchorStore(DiskgraphFeatureStore):
+        def __init__(self) -> None:
+            from kumo_core.features.stores.feature import (
+                FeatureStoreTableSchema,
+            )
+
+            super().__init__(
+                "/fake/index",
+                {"items": FeatureStoreTableSchema(mapper_dict={}, pkey_name="id")},
+                {"items": 10},
+                ["users", "items"],
+            )
+
+        def get_tensor_mapper(self, table_name, col_name):
+            return SimpleNamespace(
+                backward=lambda tensor: pd.Series(tensor.tolist())
+            )
+
+        def _get_tensor(self, attr):
+            anchor = self.current_anchor_ns()
+            idx = attr.index
+            seen_calls.append((anchor, idx.tolist()))
+            vals = torch.tensor(
+                [[int(n) * 1000 + int(anchor or 0)] for n in idx.tolist()],
+                dtype=torch.long,
+            )
+            return TensorFrame(
+                feat_dict={Stype.numerical: vals},
+                col_names_dict={Stype.numerical: ["price"]},
+            )
+
+    fs = _PerAnchorStore()
+    # Mixed order of timestamps: row 0 -> (node 2, t=200), row 1 -> (node 1, t=100),
+    # row 2 -> (node 2, t=100), row 3 -> (node 1, t=200).
+    node_idx = torch.tensor([2, 1, 2, 1], dtype=torch.long)
+    per_row_times = torch.tensor([200, 100, 100, 200], dtype=torch.long)
+
+    df = _fetch_rhs_df(
+        fs,
+        "items",
+        node_idx,
+        anchor_ns=100,
+        per_row_times=per_row_times,
+        is_versioned=True,
+    )
+    assert df["price"].tolist() == [2200, 1100, 2100, 1200]
+    assert seen_calls == [(100, [1, 2]), (200, [1, 2])]

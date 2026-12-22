@@ -298,6 +298,11 @@ class DiskGraphEngine(
     random_seed: int | None = 0,
     num_shards: int = 1,
     encoder_cutoffs: Sequence[str | int | datetime | date | None] = (),
+    history: Mapping[str, Any] | str | PathLike[str] | None = None,
+    history_mode: str = 'versions',
+    allow_mutable_fkeys: bool = False,
+    max_versions_per_node: int | None = 50,
+    mem_budget_mb: int | None = None,
 )
 ```
 
@@ -343,6 +348,42 @@ describe the engine's storage; they are not constructor selectors.
 - `random_seed`: native uniform-neighbor sampling seed; defaults to zero. `None` uses fresh randomness. A fixed seed repeats selections for the same index and sampling plan across epochs. This is independent of the seed used by `Task.batches` for anchor shuffling. Rebuilding an index can change selections because native sampling uses physical node IDs.
 - `num_shards`: index shards.
 - `encoder_cutoffs`: `encoder_cutoff` values whose column statistics an ingest computes.
+- `history`: optional temporal history specification (mapping or path to a JSON file) declaring per-table `'audit_log'`, `'snapshots'` (dated `'times'` or stacked `'snapshot_time'`), or `'scd2'` (`'valid_from'` / `'valid_to'`) sources, or a top-level unified `'audit_log'`. All referenced Parquet paths must be local.
+- `history_mode`: materialization mode for temporal history during dataset ingest; only `"versions"` (in-place attribute and edge version sidecars) is supported on dataset ingestion. Pre-built `"event_table"` snapshots can be opened via `from_snapshot()`.
+- `allow_mutable_fkeys`: whether temporal history may mutate foreign-key columns, building temporal edge-version sidecars alongside attribute versions.
+- `max_versions_per_node`: maximum historical versions allowed per node before ingest refuses, or `None` for unbounded. Defaults to `50`.
+- `mem_budget_mb`: optional memory budget in MiB for temporal history ingestion.
+
+#### `DiskGraphEngine.has_history`
+
+*property*
+
+Whether this engine serves temporal history (versioned attributes or mutable FKs).
+
+#### `DiskGraphEngine.versioned_tables`
+
+*property*
+
+Table names with temporal attribute version sidecars.
+
+#### `DiskGraphEngine.versioned_relations`
+
+*property*
+
+Physical relation names with temporal edge version sidecars.
+
+#### `DiskGraphEngine.has_versioned_relation`
+
+```python
+DiskGraphEngine.has_versioned_relation(
+    relation: str,
+    direction: str = 'forward',
+    *,
+    schema: DataSchema | None = None,
+) -> bool
+```
+
+Whether a logical or physical relation has temporal edge version sidecars.
 
 #### `DiskGraphEngine.from_snapshot`
 
@@ -390,7 +431,7 @@ DiskGraphEngine.check_sources(
 ) -> tuple[ValidationIssue, ...]
 ```
 
-Refuse sources other than local Parquet, before any data is read.
+Require local Parquet data; additionally accept in-memory anchor rows.
 
 `sources` maps table names to their sources; an empty name means the
 source at `path` itself, such as an anchor table's.
@@ -403,7 +444,7 @@ source at `path` itself, such as an anchor table's.
 DiskGraphEngine.check_anchors(table: AnchorTable) -> tuple[ValidationIssue, ...]
 ```
 
-Issues with a Parquet anchor table's binding, without reading its rows.
+Check local Parquet or in-memory anchors before task allocation.
 
 ### `available_engines`
 

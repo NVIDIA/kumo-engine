@@ -1086,3 +1086,98 @@ fn edge_versions_discrete_tick_boundary_and_sentinel_filtering() {
     .unwrap();
     assert_eq!(r_bounded, vec![20]);
 }
+
+#[test]
+fn reverse_shard_records_time_bounds_and_rejects_empty_entry_on_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let rev_dir = dir.path().join("rev_bounds");
+    let mut rw = ReverseShardWriter::create(&rev_dir, 0, 2, false).unwrap();
+    rw.push(&ReverseEdgeEntry {
+        local: 0,
+        open: vec![ReverseEdgeInterval {
+            src_id: 1,
+            t_start: i64::MIN,
+            t_end: i64::MAX,
+            sort_key: 0,
+        }],
+        closed: vec![ReverseEdgeInterval {
+            src_id: 2,
+            t_start: 100,
+            t_end: 250,
+            sort_key: 0,
+        }],
+    })
+    .unwrap();
+    rw.push(&ReverseEdgeEntry {
+        local: 1,
+        open: vec![ReverseEdgeInterval {
+            src_id: 3,
+            t_start: 50,
+            t_end: i64::MAX,
+            sort_key: 0,
+        }],
+        closed: vec![],
+    })
+    .unwrap();
+    let meta = rw.finish().unwrap();
+    assert_eq!(meta.min_changed_at, Some(50));
+    assert_eq!(meta.max_changed_at, Some(250));
+
+    // Corrupt reverse entry with open_count == 0 && closed_count == 0 must fail closed.
+    let corrupt_dir = dir.path().join("rev_corrupt");
+    let mut cw = ReverseShardWriter::create(&corrupt_dir, 0, 1, false).unwrap();
+    cw.push(&ReverseEdgeEntry {
+        local: 0,
+        open: vec![ReverseEdgeInterval {
+            src_id: 1,
+            t_start: 10,
+            t_end: i64::MAX,
+            sort_key: 0,
+        }],
+        closed: vec![],
+    })
+    .unwrap();
+    let cmeta = cw.finish().unwrap();
+    std::fs::write(corrupt_dir.join("entries.bin"), [0u8; 8]).unwrap();
+    let offsets: Vec<u8> = [0u64, 8u64].iter().flat_map(|o| o.to_le_bytes()).collect();
+    std::fs::write(corrupt_dir.join("offsets.bin"), offsets).unwrap();
+    let cr = ShardEdgeVersions::open(&corrupt_dir, &cmeta, EdgeVersionDirection::Reverse, false)
+        .unwrap();
+    assert!(cr
+        .reverse_visit_at(0, 100, None, None, |_, _| Ok(true))
+        .is_err());
+}
+
+#[test]
+fn edge_versions_load_filtered_enforces_required_and_non_empty_relations() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = DatasetMetadata {
+        dataset_name: "test".into(),
+        index_build_id: Some("b1".into()),
+        parent_index_build_id: None,
+        timestamp_unit: TimeUnit::Seconds,
+        required_features: vec![],
+        node_types: vec![],
+        edge_relations: vec![],
+    };
+
+    // Missing manifest: optional -> empty, required -> Err.
+    assert!(EdgeVersions::load_filtered(dir.path(), &meta, None, false)
+        .unwrap()
+        .is_empty());
+    assert!(EdgeVersions::load_filtered(dir.path(), &meta, None, true).is_err());
+
+    // Empty relations manifest: optional -> empty, required -> Err.
+    let edges_root = dir.path().join("versions").join("_edges");
+    let em = EdgeVersionsManifest {
+        format_version: EDGE_VERSIONS_FORMAT_VERSION,
+        base_index_build_id: "b1".into(),
+        timestamp_unit: TimeUnit::Seconds,
+        relations: BTreeMap::new(),
+    };
+    write_edge_manifest(&edges_root, &em).unwrap();
+    assert!(EdgeVersions::load_filtered(dir.path(), &meta, None, false)
+        .unwrap()
+        .is_empty());
+    assert!(EdgeVersions::load_filtered(dir.path(), &meta, None, true).is_err());
+}

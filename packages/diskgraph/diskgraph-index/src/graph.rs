@@ -16,9 +16,9 @@ use crate::streaming::EdgeShardInput;
 use crate::versions::{ShardVersions, TableVersions};
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::{
-    resolve_metadata_path, DatasetMetadata, EdgeRelationMetadata, NodeDataCompression,
-    NodeShardMetadata, NodeTypeMetadata, PrimaryKeyMap, FEATURE_EDGE_VERSIONS_V1,
-    FEATURE_VERSIONS_V2, INDEX_METADATA_V2_FILENAME, SUPPORTED_REQUIRED_FEATURES,
+    read_index_metadata as read_core_index_metadata, DatasetMetadata, EdgeRelationMetadata,
+    NodeDataCompression, NodeShardMetadata, NodeTypeMetadata, PrimaryKeyMap,
+    FEATURE_EDGE_VERSIONS_V1, FEATURE_VERSIONS_V2, SUPPORTED_REQUIRED_FEATURES,
 };
 use diskgraph_core::time::{convert_trunc, TimeUnit};
 use diskgraph_core::tt_builder::Value;
@@ -45,29 +45,7 @@ fn invalid_extension(message: impl Into<String>) -> anyhow::Error {
 }
 
 fn read_index_metadata(path: &Path) -> Result<DatasetMetadata> {
-    let resolved = resolve_metadata_path(path);
-    let bytes = fs::read(&resolved)
-        .with_context(|| format!("read {}", resolved.display()))?;
-    match serde_json::from_slice::<DatasetMetadata>(&bytes) {
-        Ok(metadata) => Ok(metadata),
-        Err(err) => {
-            if let Ok(stub) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if let Some(reqs) = stub.get("required_features").and_then(|v| v.as_array()) {
-                    let features: Vec<String> = reqs
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect();
-                    return Err(anyhow!(
-                        "index metadata at {} requires features {:?} via {} which is missing or unreadable: {err}",
-                        resolved.display(),
-                        features,
-                        INDEX_METADATA_V2_FILENAME,
-                    ));
-                }
-            }
-            Err(err).with_context(|| format!("parse {}", resolved.display()))
-        }
-    }
+    read_core_index_metadata(path).with_context(|| format!("read {}", path.display()))
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1115,41 +1093,21 @@ impl GraphIndexReader {
                 SUPPORTED_REQUIRED_FEATURES
             );
         }
-        if load_versions {
-            if metadata
-                .required_features
-                .iter()
-                .any(|f| f == FEATURE_VERSIONS_V2)
-            {
-                let manifest = root.join("versions").join("manifest.json");
-                ensure!(
-                    manifest.is_file(),
-                    "index requires feature '{}' but {} is missing; refusing to serve latest-only values",
-                    FEATURE_VERSIONS_V2,
-                    manifest.display()
-                );
-            }
-            if metadata
-                .required_features
-                .iter()
-                .any(|f| f == FEATURE_EDGE_VERSIONS_V1)
-            {
-                let manifest = root.join("versions").join("_edges").join("manifest.json");
-                ensure!(
-                    manifest.is_file(),
-                    "index requires feature '{}' but {} is missing; refusing to serve latest-only edges",
-                    FEATURE_EDGE_VERSIONS_V1,
-                    manifest.display()
-                );
-            }
-        }
+        let requires_versions = metadata
+            .required_features
+            .iter()
+            .any(|f| f == FEATURE_VERSIONS_V2);
+        let requires_edge_versions = metadata
+            .required_features
+            .iter()
+            .any(|f| f == FEATURE_EDGE_VERSIONS_V1);
         let mut versions = if load_versions {
-            TableVersions::load_all(root, &metadata)?
+            TableVersions::load_filtered(root, &metadata, only_tables, requires_versions)?
         } else {
             HashMap::new()
         };
         let edge_versions: HashMap<String, Arc<RelationEdgeVersions>> = if load_versions {
-            EdgeVersions::load_filtered(root, &metadata, only_tables)?
+            EdgeVersions::load_filtered(root, &metadata, only_tables, requires_edge_versions)?
                 .into_iter()
                 .map(|(name, rel)| (name, Arc::new(rel)))
                 .collect()

@@ -18,7 +18,7 @@ import tempfile
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import UTC
+from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -88,11 +88,21 @@ def _memory_arrow_table(table: AnchorTable) -> Any:
     import pyarrow as pa
 
     # Explicitly project every row so later-only, unbound keys cannot change inference.
-    columns = tuple(table.columns)
+    columns = tuple(dict.fromkeys(table.columns))
+    rows = table.source.rows
     try:
-        return pa.Table.from_pylist(
-            [{name: row[name] for name in columns} for row in table.source.rows]
-        )
+        arrays: dict[str, Any] = {}
+        for name in columns:
+            values = [row[name] for row in rows]
+            array = pa.array(values)
+            if (
+                pa.types.is_timestamp(array.type)
+                and array.type.unit != "ns"
+                and any(isinstance(v, datetime) and getattr(v, "nanosecond", 0) for v in values)
+            ):
+                array = pa.array(values, type=pa.timestamp("ns", tz=array.type.tz))
+            arrays[name] = array
+        return pa.Table.from_pydict(arrays)
     except (ValueError, TypeError) as error:
         raise ValueError(
             f"in-memory anchors require consistent Arrow-compatible column types: {error}"
@@ -114,6 +124,7 @@ def check_native_anchors(table: AnchorTable) -> tuple[ValidationIssue, ...]:
         )
     try:
         _check_memory_rows(table)
+        _memory_arrow_table(table)
     except (ValueError, TypeError) as error:
         return (
             ValidationIssue(
@@ -544,6 +555,7 @@ class NativeAnchors:
     def bind_token_lengths(self, assembler, contract, statistics):
         """Reuse #307's constant costs and optional recipe-bound per-node files."""
         from kumo.pytorch.column_stats import (
+            _required_columns,
             _stored_column,
             read_token_lengths,
             token_length_columns,
@@ -562,6 +574,19 @@ class NativeAnchors:
                 stored = _stored_column(contract.sample, contract.schema, variant)
                 if stored is not None and variant[0] in {"events", "current_events"}:
                     selected.setdefault(stored[0], set()).add(stored[1])
+        versioned_columns = getattr(self._source, "_versioned_changed_columns", None) or {}
+        if versioned_columns:
+            required_cols = _required_columns(contract, name)
+            for tbl in sorted(selected.keys() | required_cols.keys()):
+                referenced = sorted(
+                    (selected.get(tbl, set()) | set(required_cols.get(tbl, ())))
+                    & versioned_columns.get(tbl, frozenset())
+                )
+                if referenced:
+                    raise ValueError(
+                        f"native token length planning does not support versioned changed columns "
+                        f"{referenced!r} on table {tbl!r}; batch by sample count alone"
+                    )
         cutoff = statistics.get("cutoff")
         ticks = (
             None
@@ -1384,16 +1409,24 @@ class NativeAnchors:
             }
 
         def assemble(requests: Sequence[SampleRequest], runtime: Any, final: bool):
-            with runtime_features(source, runtime):
-                for batch in assembler.batches(
+            iterator = iter(
+                assembler.batches(
                     requests,
                     batch_size=batch_size,
                     epoch=epoch,
                     seed=seed,
                     drop_last=drop_last if final else False,
                     output_format=output_format,
-                ):
-                    yield _surface_padding(batch)
+                )
+            )
+            while True:
+                with runtime_features(source, runtime):
+                    try:
+                        batch = next(iterator)
+                    except StopIteration:
+                        return
+                    padded = _surface_padding(batch)
+                yield padded
 
         named = {}
         if len(neighborhoods) > 1:

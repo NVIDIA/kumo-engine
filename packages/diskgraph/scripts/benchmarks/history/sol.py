@@ -124,7 +124,7 @@ def compare_measured_vs_sol(measured: dict[str, Any], sol: dict[str, Any]) -> di
     for mode in ("baseline", "versions", "event_table_ff"):
         if mode not in mdata: continue
         me = mdata[mode] or {}
-        b, iso, cold = me.get("build") or {}, me.get("iso_history") or {}, me.get("cold_sampling") or me.get("sampling") or {}
+        b, iso, cold = me.get("build") or {}, me.get("iso_history") or {}, me.get("cold_sampling") or {}
         st, bd, sp = sol["storage_sol"][mode], sol["build_sol"].get(mode, {}), sol["sampling_sol"][mode]
         m_idx = b.get("index_ssd_mb") if b.get("index_ssd_mb") is not None else b.get("index_size_mb")
         m_hs = iso.get("wall_s") if iso.get("wall_s") is not None else (b.get("build_versions_s") if mode == "versions" else b.get("materialize_s"))

@@ -925,9 +925,16 @@ def test_snapshot_history_argument_validation_and_file_fingerprinting(tmp_path):
     audit_file.write_bytes(b'v2-modified')
     entries2, unknown2 = _fingerprint_history_files(spec)
     assert not unknown2 and entries2 != entries1
+    # Same byte length and identical mtime still invalidate via SHA-256 content digest.
+    st = audit_file.stat()
+    audit_file.write_bytes(b'v3-MODIFIED')
+    import os
+    os.utime(audit_file, ns=(st.st_atime_ns, st.st_mtime_ns))
+    entries3, unknown3 = _fingerprint_history_files(spec)
+    assert not unknown3 and entries3 != entries2
     for kind in ('scd2', 'snapshots'):
         kind_spec = {'tables': {'t': {kind: {'paths': [str(audit_file)]}}}}
-        assert _fingerprint_history_files(kind_spec) == (entries2, False)
+        assert _fingerprint_history_files(kind_spec) == (entries3, False)
 
     remote_spec = {'audit_log': {'paths': ['s3://bucket/audit.parquet']}}
     _, unknown_remote = _fingerprint_history_files(remote_spec)
@@ -1088,12 +1095,15 @@ def test_snapshot_accepts_valid_max_versions_and_mem_budget_and_forwards(monkeyp
     ]
 
 
-def test_compute_cluster_snapshot_forwards_max_versions_and_mem_budget(monkeypatch):
+def test_compute_cluster_snapshot_forwards_max_versions_and_mem_budget(
+        tmp_path, monkeypatch):
     from kumo.engine import _compute_cluster as cluster_module
 
     table = _s3_tables()[0]
     graph = Graph({'t': table})
-    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+    audit = tmp_path / 'a.parquet'
+    audit.write_bytes(b'audit-v1')
+    history = {'tables': {'t': {'audit_log': {'paths': [str(audit)]}}}}
 
     runtime = object.__new__(cluster_module.ComputeCluster)
     runtime._closed = False
@@ -1111,7 +1121,9 @@ def test_compute_cluster_snapshot_forwards_max_versions_and_mem_budget(monkeypat
         return fn(producer, handle_runtime)
 
     runtime._coalesce = fake_coalesce
-    monkeypatch.setattr(cluster_module, '_ray', lambda: SimpleNamespace(get=lambda x: x))
+    monkeypatch.setattr(
+        cluster_module, 'get_ray', lambda: SimpleNamespace(get=lambda x: x)
+    )
 
     runtime.snapshot(
         graph,
@@ -1124,8 +1136,53 @@ def test_compute_cluster_snapshot_forwards_max_versions_and_mem_budget(monkeypat
         mem_budget_mb=256,
     )
 
-    assert recorded['key'][-1] is None
+    key1 = recorded['key']
+    assert isinstance(key1, tuple)
+    assert key1[-2:] == (None, 256)
     assert recorded['remote_args'][-2:] == (None, 256)
+
+    # Changing mem_budget_mb changes the coalesce key.
+    recorded.clear()
+    runtime.snapshot(
+        graph,
+        'seconds',
+        True,
+        history=history,
+        history_mode='versions',
+        allow_mutable_fkeys=True,
+        max_versions_per_node=None,
+        mem_budget_mb=512,
+    )
+    key2 = recorded['key']
+    assert key2 != key1 and key2[-1] == 512
+
+    # Modifying history file content (same length) changes the coalesce key.
+    audit.write_bytes(b'audit-v2')
+    recorded.clear()
+    runtime.snapshot(
+        graph,
+        'seconds',
+        True,
+        history=history,
+        history_mode='versions',
+        allow_mutable_fkeys=True,
+        max_versions_per_node=None,
+        mem_budget_mb=256,
+    )
+    key3 = recorded['key']
+    assert isinstance(key3, tuple) and key3 != key1
+
+    # Remote / unknown history paths disable coalescing (key is None).
+    recorded.clear()
+    runtime.snapshot(
+        graph,
+        'seconds',
+        True,
+        history={'audit_log': {'paths': ['s3://bucket/a.parquet']}},
+        history_mode='versions',
+        mem_budget_mb=256,
+    )
+    assert recorded['key'] is None
 
     with pytest.raises(ValueError, match='max_versions_per_node must be'):
         runtime.snapshot(graph, 'seconds', True, history=history, max_versions_per_node=0)

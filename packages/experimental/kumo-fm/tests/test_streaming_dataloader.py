@@ -14,19 +14,24 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from _cdc_fixture import (
+    _at,
+    _build_cdc_snapshot,
+    _find_relation,
+    _optional_sdm,
+)
 from _correctness import instant, make_case, prepare, sample_for
-from test_cdc_history import _build_cdc_snapshot, _find_relation
 from test_native_json import assert_payload_matches_tables
 
 from kumo import fm, settings
 from kumo.pytorch import api
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/local_sdm"))
-from adapter import arrow_to_sdm, arrow_to_sdm_context, arrow_to_sdm_query  # noqa: E402
-
-
-def _at(second: int) -> datetime:
-    return datetime.fromtimestamp(second, tz=timezone.utc)
+from adapter import (  # noqa: E402
+    arrow_to_sdm,
+    arrow_to_sdm_context,
+    arrow_to_sdm_query,
+)
 
 
 def _concat_predict_chunks(chunks: list[fm.PayloadBatch]) -> tuple[pa.Table, dict[str, pa.Table]]:
@@ -520,7 +525,6 @@ def test_training_table_and_prediction_table_end_to_end_on_cdc_snapshot(tmp_path
     leakage in predict batches, multi-part staged files, and sdm adapter compatibility.
     """
     kumo = pytest.importorskip("kumo.engine")
-    sdm = pytest.importorskip("sdm")
     from kumoapi.model_plan import TrainingTableGenerationPlan
     from kumoapi.train import TrainingTableSpec
 
@@ -645,16 +649,18 @@ def test_training_table_and_prediction_table_end_to_end_on_cdc_snapshot(tmp_path
                 (2, "closed", 30, None),
             ]
 
-            # 4. Verify adapter.py decoupled arrow_to_sdm_context + arrow_to_sdm_query with real sdm!
-            sdm_ctx = arrow_to_sdm_context(ctx_batch)
-            assert isinstance(sdm_ctx["related_context_tables"], sdm.RelatedTables)
-            assert "__fm_target" not in sdm_ctx["x_context"].stypes
-            assert sdm_ctx["y_context"].to_arrow()["__fm_target"].to_pylist() == [1.0, 2.0, 1.0]
+            # 4. Verify adapter.py decoupled arrow_to_sdm_context + arrow_to_sdm_query when sdm is installed.
+            sdm = _optional_sdm()
+            if sdm is not None:
+                sdm_ctx = arrow_to_sdm_context(ctx_batch)
+                assert isinstance(sdm_ctx["related_context_tables"], sdm.RelatedTables)
+                assert "__fm_target" not in sdm_ctx["x_context"].stypes
+                assert sdm_ctx["y_context"].to_arrow()["__fm_target"].to_pylist() == [1.0, 2.0, 1.0]
 
-            for chunk in cpt_chunks:
-                sdm_q = arrow_to_sdm_query(chunk)
-                assert isinstance(sdm_q["related_query_tables"], sdm.RelatedTables)
-                assert "__fm_target" not in sdm_q["x_query"].stypes
+                for chunk in cpt_chunks:
+                    sdm_q = arrow_to_sdm_query(chunk)
+                    assert isinstance(sdm_q["related_query_tables"], sdm.RelatedTables)
+                    assert "__fm_target" not in sdm_q["x_query"].stypes
 
         # --- (B) PQL: generate_training_table + generate_prediction_table ---
         pql_tt = pq_query.generate_training_table(
@@ -757,6 +763,7 @@ def test_training_table_and_prediction_table_end_to_end_on_cdc_snapshot(tmp_path
             )
         )
         fake_tt = SimpleNamespace(
+            query="PREDICT COUNT(incidents.*, 0, 5, minutes) FOR EACH change_request.cr_id",
             staging_dir=multipart_dir,
             train_table_path=multipart_dir / "tt.parquet",
             required_stages=("train",),
@@ -849,7 +856,8 @@ def test_validate_unique_sample_ids_external_sort_spill_and_guards(tmp_path):
         unique_anchor, chunk_size=3, _max_open_runs=2, _merge_block_size=2
     )
 
-    # 2. Cross-run & cross-part duplicate caught during external merge (NOT within one chunk!).
+    # 2. Cross-run & cross-part duplicate caught during BOTH _check_sorted_int64_runs_unique
+    #    and _merge_sorted_int64_runs_to_file (duplicate inside first merge group [run 0, run 1]).
     dup_dir = tmp_path / "dup_parts"
     dup_dir.mkdir()
     pq.write_table(
@@ -866,7 +874,7 @@ def test_validate_unique_sample_ids_external_sort_spill_and_guards(tmp_path):
         pa.table(
             {
                 "uid": pa.array([6, 7, 8, 9], pa.int64()),
-                "raw_sid": pa.array([40, 60, 50, 70], pa.int64()),
+                "raw_sid": pa.array([50, 60, 40, 70], pa.int64()),
                 "split": pa.array(["test", "test", "test", "test"], pa.string()),
             }
         ),
@@ -878,6 +886,9 @@ def test_validate_unique_sample_ids_external_sort_spill_and_guards(tmp_path):
         sample_id="sid",
         split="split",
     )
+    # With chunk_size=3: run 0=[20, 50, 100], run 1=[10, 30, 50], run 2=[40, 60, 70].
+    # _max_open_runs=64 hits _check_sorted_int64_runs_unique; _max_open_runs=2 hits
+    # _merge_sorted_int64_runs_to_file on the first merge group [run 0, run 1]!
     with pytest.raises(ValueError, match="Duplicate occurrence ID within a split"):
         _validate_unique_sample_ids(dup_anchor, chunk_size=3, _merge_block_size=2)
     with pytest.raises(ValueError, match="Duplicate occurrence ID within a split"):
@@ -986,6 +997,474 @@ def test_validate_unique_sample_ids_external_sort_spill_and_guards(tmp_path):
         api.Parquet(str(e2e_dup_dir)), entity_id="uid", sample_id="sid", as_of_time="at"
     )
     with prepare(engine, sample=sample_for(), batch_size=2) as loader:
+        stream = loader.iter_query(e2e_anchor, batch_size=2)
         with pytest.raises(ValueError, match="Duplicate occurrence ID within a split"):
-            list(loader.iter_query(e2e_anchor, batch_size=2))
+            next(stream)
 
+
+def test_submicrosecond_nanosecond_cutoff_leakage_guards(tmp_path):
+    """Exact nanosecond boundary checks MUST reject sub-microsecond leakage before flooring to us."""
+    engine, keys, _ = make_case(tmp_path, string_keys=False)
+    cutoff_sec = 20
+    cutoff_dt = instant(cutoff_sec)
+    cutoff_ns = cutoff_sec * 1_000_000_000
+
+    ext_sample = api.SampleSpec(
+        entity=api.EntitySpec("users"),
+        targets={"churn": api.ExternalTarget(api.DType("bool"))},
+        neighborhoods=sample_for().neighborhoods,
+    )
+    with fm.prepare(
+        engine=engine,
+        sample=ext_sample,
+        target="churn",
+        task="binary_classification",
+        classes={False: "stay", True: "leave"},
+        features={"users": [], "events": ["at", "amount"]},
+    ) as ext_loader:
+        # 1. anchor_time = cutoff + 500ns (same floored microsecond as cutoff!) -> MUST fail.
+        p1 = tmp_path / "ns_anchor_leak.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "uid": pa.array([keys[0]], pa.int64()),
+                    "at": pa.array([cutoff_ns + 500], pa.timestamp("ns", tz="UTC")),
+                    "y": pa.array([True], pa.bool_()),
+                }
+            ),
+            p1,
+        )
+        a1 = api.AnchorTable(
+            api.Parquet(str(p1)), entity_id="uid", as_of_time="at", targets={"churn": "y"}
+        )
+        with pytest.raises(ValueError, match="anchor_time is not observable"):
+            ext_loader.load_context(a1, cutoff=cutoff_dt)
+
+        # 2. label_known_at = cutoff + 1ns -> MUST fail.
+        p2 = tmp_path / "ns_known_leak.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "uid": pa.array([keys[0]], pa.int64()),
+                    "at": pa.array([10 * 1_000_000_000], pa.timestamp("ns", tz="UTC")),
+                    "label_known_at": pa.array([cutoff_ns + 1], pa.timestamp("ns", tz="UTC")),
+                    "y": pa.array([True], pa.bool_()),
+                }
+            ),
+            p2,
+        )
+        a2 = api.AnchorTable(
+            api.Parquet(str(p2)),
+            entity_id="uid",
+            as_of_time="at",
+            targets={"churn": "y"},
+            metadata=("label_known_at",),
+        )
+        with pytest.raises(ValueError, match="label_known_at is not observable"):
+            ext_loader.load_context(a2, cutoff=cutoff_dt)
+
+        # 3. label_known_at precedes anchor_time by 300ns within the SAME microsecond -> MUST fail.
+        p3 = tmp_path / "ns_known_precedes.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "uid": pa.array([keys[0]], pa.int64()),
+                    "at": pa.array([10 * 1_000_000_000 + 500], pa.timestamp("ns", tz="UTC")),
+                    "label_known_at": pa.array(
+                        [10 * 1_000_000_000 + 200], pa.timestamp("ns", tz="UTC")
+                    ),
+                    "y": pa.array([True], pa.bool_()),
+                }
+            ),
+            p3,
+        )
+        a3 = api.AnchorTable(
+            api.Parquet(str(p3)),
+            entity_id="uid",
+            as_of_time="at",
+            targets={"churn": "y"},
+            metadata=("label_known_at",),
+        )
+        with pytest.raises(ValueError, match="label_known_at cannot precede anchor_time"):
+            ext_loader.load_context(a3, cutoff=cutoff_dt)
+
+    # 4. Computed target (horizon=10s): anchor = 10s + 1ns -> anchor + 10s = 20s + 1ns > cutoff (20s)!
+    p4 = tmp_path / "ns_horizon_leak.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "uid": pa.array([keys[0]], pa.int64()),
+                "at": pa.array([10 * 1_000_000_000 + 1], pa.timestamp("ns", tz="UTC")),
+            }
+        ),
+        p4,
+    )
+    a4 = api.AnchorTable(api.Parquet(str(p4)), entity_id="uid", as_of_time="at")
+    with prepare(engine, sample=sample_for(), batch_size=2) as comp_loader:
+        with pytest.raises(ValueError, match="label window is not observable"):
+            comp_loader.load_context(a4, cutoff=cutoff_dt)
+
+
+def test_inmemory_rows_as_of_time_split_validation_and_query_stream_cleanup(tmp_path):
+    """Covers InMemoryRows as_of_time='split', computed-target AnchorTable.targets rejection,
+    InMemoryRows error normalization, uint64 overflow -> ValueError, iter_query fail-fast budget,
+    and _QueryStream context manager cleanup.
+    """
+    from kumo.fm._snapshot import _validate_unique_sample_ids
+
+    engine, keys, _ = make_case(tmp_path, string_keys=False)
+
+    # 1. InMemoryRows with as_of_time="split" preserves actual anchor timestamp (NOT EPOCH).
+    split_time_anchor = api.AnchorTable(
+        api.InMemoryRows(
+            [
+                {"uid": keys[0], "split": instant(30)},
+                {"uid": keys[1], "split": instant(31)},
+            ]
+        ),
+        entity_id="uid",
+        as_of_time="split",
+    )
+    with prepare(engine, sample=sample_for(), batch_size=2) as loader:
+        with loader.iter_query(split_time_anchor, batch_size=2) as stream:
+            chunks = list(stream)
+        assert len(chunks) == 1
+        assert chunks[0].tables("predict")["instance_table"]["__fm_anchor"].to_pylist() == [
+            instant(30),
+            instant(31),
+        ]
+
+        # 2. Computed target rejects ANY AnchorTable.targets even when key != target_name.
+        bad_targets = api.AnchorTable(
+            api.InMemoryRows([{"uid": keys[0], "at": instant(10), "y": 1.0}]),
+            entity_id="uid",
+            as_of_time="at",
+            targets={"unrelated_name": "y"},
+        )
+        with pytest.raises(ValueError, match="cannot be mixed with caller-supplied AnchorTable.targets"):
+            loader.load_context(bad_targets, cutoff=instant(30))
+
+        # 3. InMemoryRows validation in _read_anchor_context: non-mapping, missing col, bad scalar, budget.
+        with pytest.raises(ValueError, match="entries must be mappings"):
+            loader.load_context(
+                api.AnchorTable(api.InMemoryRows(["not-a-dict"]), entity_id="uid", as_of_time="at"),
+                cutoff=instant(30),
+            )
+        with pytest.raises(ValueError, match="missing columns"):
+            loader.load_context(
+                api.AnchorTable(api.InMemoryRows([{"uid": keys[0]}]), entity_id="uid", as_of_time="at"),
+                cutoff=instant(30),
+            )
+        with pytest.raises(ValueError, match="Invalid AnchorTable InMemoryRows values"):
+            loader.load_context(
+                api.AnchorTable(
+                    api.InMemoryRows([{"uid": object(), "at": instant(10)}]),
+                    entity_id="uid",
+                    as_of_time="at",
+                ),
+                cutoff=instant(30),
+            )
+
+        # 4. uint64 overflow in sample_id and entity_id raises ValueError (not ArrowInvalid).
+        u64_sid_path = tmp_path / "u64_sid.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "uid": pa.array([keys[0]], pa.int64()),
+                    "sid": pa.array([2**63], pa.uint64()),
+                    "at": pa.array([instant(10)], pa.timestamp("us", tz="UTC")),
+                }
+            ),
+            u64_sid_path,
+        )
+        with pytest.raises(ValueError, match="int64 sample_id"):
+            loader.load_context(
+                api.AnchorTable(
+                    api.Parquet(str(u64_sid_path)), entity_id="uid", sample_id="sid", as_of_time="at"
+                ),
+                cutoff=instant(30),
+            )
+
+        u64_uid_path = tmp_path / "u64_uid.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "uid": pa.array([2**63], pa.uint64()),
+                    "at": pa.array([instant(10)], pa.timestamp("us", tz="UTC")),
+                }
+            ),
+            u64_uid_path,
+        )
+        with pytest.raises(ValueError, match="does not match int64"):
+            loader.load_context(
+                api.AnchorTable(api.Parquet(str(u64_uid_path)), entity_id="uid", as_of_time="at"),
+                cutoff=instant(30),
+            )
+
+    # 5. InMemoryRows _validate_unique_sample_ids raises ValueError on non-mapping / missing col.
+    with pytest.raises(ValueError, match="entries must be mappings"):
+        _validate_unique_sample_ids(
+            api.AnchorTable(api.InMemoryRows(["bad"]), entity_id="uid", sample_id="sid")
+        )
+    with pytest.raises(ValueError, match="missing column 'sid'"):
+        _validate_unique_sample_ids(
+            api.AnchorTable(api.InMemoryRows([{"uid": 1}]), entity_id="uid", sample_id="sid")
+        )
+
+    # 6. iter_query fails fast on oversized chunk (min(total_count, chunk_size) > max_instances)
+    #    BEFORE sampling any batch, and supports `with loader.iter_query(...) as stream:`.
+    query = fm.Query(pairs=[(keys[i % len(keys)], instant(30), i) for i in range(6)])
+    with prepare(engine, sample=sample_for(), batch_size=2, budgets={"max_instances": 3}) as loader:
+        batches_called = 0
+        task_exits = 0
+        orig_materialize = loader._graphs.materialize
+
+        class _SpyTask:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                nonlocal task_exits
+                task_exits += 1
+                return self._inner.__exit__(*args)
+
+            def count(self, **kwargs):
+                return self._inner.count(**kwargs)
+
+            def batches(self, **kwargs):
+                nonlocal batches_called
+                batches_called += 1
+                return self._inner.batches(**kwargs)
+
+        loader._graphs.materialize = lambda *a, **kw: _SpyTask(orig_materialize(*a, **kw))
+
+        # Oversized chunk_size=4 with 6 total rows fails BEFORE calling task.batches()!
+        with pytest.raises(ValueError, match="instance budget"):
+            next(loader.iter_query(query, batch_size=4))
+        assert batches_called == 0
+        assert task_exits == 1
+
+        # Context manager closes materialized task deterministically on early exit.
+        with loader.iter_query(query, batch_size=2) as stream:
+            first = next(stream)
+            assert len(first.tables("predict")["instance_table"]) == 2
+            assert task_exits == 1
+        assert task_exits == 2
+
+
+def test_timeless_external_target_pre_1970_known_at_and_split_time(tmp_path):
+    """Timeless graph with ExternalTarget:
+    - pre-1970 label_known_at without as_of_time is NOT falsely rejected against EPOCH;
+    - InMemoryRows with as_of_time='split' preserves actual anchor_time instead of EPOCH.
+    """
+    kumo = pytest.importorskip("kumo.engine")
+    from kumoapi.typing import Stype
+
+    previous = settings.scratch_dir()
+    kumo.configure(scratch_dir=tmp_path / "root")
+    try:
+        src = tmp_path / "src"
+        src.mkdir()
+        pq.write_table(
+            pa.table({"group_id": pa.array([10], pa.int64()), "name": pa.array(["g"], pa.string())}),
+            src / "groups.parquet",
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "cr_id": pa.array([1, 2], pa.int64()),
+                    "group_id": pa.array([10, 10], pa.int64()),
+                    "state": pa.array(["open", "closed"], pa.string()),
+                }
+            ),
+            src / "crs.parquet",
+        )
+        conn = kumo.FileConnector(root_dir=str(src))
+        graph = kumo.Graph(
+            tables={
+                "groups": kumo.Table.from_source_table(conn["groups.parquet"], primary_key="group_id"),
+                "crs": kumo.Table.from_source_table(
+                    conn["crs.parquet"], primary_key="cr_id"
+                ).with_column("group_id", stype=Stype.ID),
+            },
+            edges=[kumo.Edge(src_table="crs", fkey="group_id", dst_table="groups")],
+        )
+        engine = api.DiskGraphEngine.from_snapshot(graph.snapshot(), num_threads=2)
+        group_rel = _find_relation(engine.schema, "crs", "groups")
+        sample = api.SampleSpec(
+            entity=api.EntitySpec("crs"),
+            targets={"risk": api.ExternalTarget(api.DType("float64"))},
+            neighborhoods={
+                "nb": api.NeighborhoodSpec(
+                    (api.GraphLayer((api.GraphSample(group_rel, direction="forward", fanout=1, strategy=None),)),)
+                )
+            },
+        )
+        pre_1970 = datetime(1969, 6, 1, tzinfo=timezone.utc)
+        pre_1970_cutoff = datetime(1969, 12, 31, tzinfo=timezone.utc)
+        too_early_cutoff = datetime(1969, 5, 1, tzinfo=timezone.utc)
+
+        timeless_ctx = api.AnchorTable(
+            api.InMemoryRows(
+                [
+                    {"cr_id": 1, "y": 1.0, "label_known_at": pre_1970},
+                    {"cr_id": 2, "y": 2.0, "label_known_at": pre_1970},
+                ]
+            ),
+            entity_id="cr_id",
+            targets={"risk": "y"},
+            metadata=("label_known_at",),
+        )
+        with fm.prepare(
+            engine=engine,
+            sample=sample,
+            target="risk",
+            task="regression",
+            features={"crs": ["state"], "groups": ["name"]},
+        ) as loader:
+            assert loader._graph_needs_time is False
+            batch = loader.load_context(timeless_ctx, cutoff=pre_1970_cutoff)
+            assert batch.tables("context")["instance_table"]["__fm_target"].to_pylist() == [1.0, 2.0]
+            with pytest.raises(ValueError, match="label_known_at is not observable"):
+                loader.load_context(timeless_ctx, cutoff=too_early_cutoff)
+
+            # InMemoryRows with as_of_time="split" on a timeless graph (include_time=False)!
+            t_query = datetime(2025, 3, 15, tzinfo=timezone.utc)
+            split_q = api.AnchorTable(
+                api.InMemoryRows([{"cr_id": 1, "split": t_query}]),
+                entity_id="cr_id",
+                as_of_time="split",
+            )
+            q_chunks = list(loader.iter_query(split_q, batch_size=1))
+            assert q_chunks[0].tables("predict")["instance_table"]["__fm_anchor"].to_pylist() == [t_query]
+    finally:
+        kumo.configure(scratch_dir=previous)
+
+
+def test_training_table_future_horizon_leakage_and_unknown_boundary(tmp_path):
+    """ExternalTarget loading a TrainingTable MUST enforce the PQL query's future horizon
+    (anchor + horizon <= cutoff) and refuse TrainingTables whose observation boundary cannot
+    be determined unless an explicit 'label_known_at' column is present.
+    """
+    kumo = pytest.importorskip("kumo.engine")
+    from kumoapi.train import TrainingTableSpec
+
+    previous = settings.scratch_dir()
+    kumo.configure(scratch_dir=tmp_path / "root")
+    try:
+        snapshot, engine = _build_cdc_snapshot(tmp_path, cr_temporal=True, include_incidents=True)
+        nb = fm.default_neighborhood(engine.schema, "change_request", hops=1, fanout=4, engine=engine)
+        ext_sample = api.SampleSpec(
+            entity=api.EntitySpec("change_request"),
+            targets={"future_inc": api.ExternalTarget(api.DType("float64"))},
+            neighborhoods={"history": nb},
+        )
+        features = {
+            "change_request": ["state", "priority"],
+            "groups": ["name"],
+            "parents": ["label"],
+            "incidents": ["occurred_at"],
+        }
+
+        # PQL query has a 5-minute (300s) future horizon.
+        pq_query = kumo.PredictiveQuery(
+            graph=snapshot,
+            query="PREDICT COUNT(incidents.*, 0, 5, minutes) FOR EACH change_request.cr_id",
+        )
+        custom_dir = tmp_path / "custom"
+        custom_dir.mkdir()
+        pq.write_table(
+            pa.table(
+                {
+                    "ENTITY1": pa.array([1, 2], pa.int64()),
+                    "TIMESTAMP": pa.array([800, 1_200], pa.timestamp("s")),
+                    "TARGET1": pa.array([1.0, 2.0], pa.float64()),
+                    "SPLIT": pa.array([0, 0], pa.int64()),
+                }
+            ),
+            custom_dir / "ctt.parquet",
+        )
+        conn = kumo.FileConnector(root_dir=str(custom_dir))
+        ctt = kumo.TrainingTable.from_source_table(
+            conn["ctt.parquet"],
+            TrainingTableSpec(split_col="SPLIT"),
+            pq=pq_query,
+            snapshot=snapshot,
+        )
+
+        # Undetermined TrainingTable stub (no query, no label_known_at).
+        unknown_dir = tmp_path / "unknown_tt"
+        unknown_dir.mkdir()
+        pq.write_table(
+            pa.table(
+                {
+                    "ENTITY1": pa.array([1], pa.int64()),
+                    "TIMESTAMP": pa.array([800], pa.timestamp("s")),
+                    "TARGET1": pa.array([1.0], pa.float64()),
+                }
+            ),
+            unknown_dir / "part-0.parquet",
+        )
+        (unknown_dir / "tt_ingest_spec.json").write_text(
+            json.dumps({"tt_id": "unk", "split_stages": [{"key": "train", "parts": ["part-0.parquet"]}]})
+        )
+        unknown_tt = SimpleNamespace(
+            staging_dir=unknown_dir,
+            train_table_path=unknown_dir / "tt.parquet",
+            required_stages=("train",),
+            generation_plan=None,
+        )
+
+        # Undetermined TrainingTable WITH explicit label_known_at column.
+        known_dir = tmp_path / "known_tt"
+        known_dir.mkdir()
+        pq.write_table(
+            pa.table(
+                {
+                    "ENTITY1": pa.array([1], pa.int64()),
+                    "TIMESTAMP": pa.array([800], pa.timestamp("s")),
+                    "TARGET1": pa.array([1.0], pa.float64()),
+                    "label_known_at": pa.array([1_100], pa.timestamp("s")),
+                }
+            ),
+            known_dir / "part-0.parquet",
+        )
+        (known_dir / "tt_ingest_spec.json").write_text(
+            json.dumps({"tt_id": "kn", "split_stages": [{"key": "train", "parts": ["part-0.parquet"]}]})
+        )
+        known_tt = SimpleNamespace(
+            staging_dir=known_dir,
+            train_table_path=known_dir / "tt.parquet",
+            required_stages=("train",),
+            generation_plan=None,
+        )
+
+        with fm.prepare(
+            engine=engine,
+            sample=ext_sample,
+            target="future_inc",
+            task="regression",
+            features=features,
+            batch_size=2,
+        ) as loader:
+            # Max anchor = 1200, horizon = 300s -> cutoff=1500 succeeds; cutoff=1499 leaks & fails!
+            ok = loader.load_context(ctt, cutoff=_at(1_500), split="train")
+            assert ok.tables("context")["instance_table"]["__fm_target"].to_pylist() == [1.0, 2.0]
+            with pytest.raises(ValueError, match="label window is not observable"):
+                loader.load_context(ctt, cutoff=_at(1_499), split="train")
+
+            # Undetermined TrainingTable without label_known_at MUST fail closed.
+            with pytest.raises(ValueError, match="Cannot determine label observation boundary"):
+                loader.load_context(unknown_tt, cutoff=_at(2_000), split="train")
+
+            # Undetermined TrainingTable WITH explicit label_known_at enforces label_known_at <= cutoff.
+            ok_known = loader.load_context(known_tt, cutoff=_at(1_100), split="train")
+            assert ok_known.tables("context")["instance_table"]["__fm_target"].to_pylist() == [1.0]
+            with pytest.raises(ValueError, match="label_known_at is not observable"):
+                loader.load_context(known_tt, cutoff=_at(1_099), split="train")
+    finally:
+        kumo.configure(scratch_dir=previous)

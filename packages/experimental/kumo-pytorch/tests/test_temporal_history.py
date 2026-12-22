@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +21,7 @@ import pytest
 from kumo.pytorch import api
 from kumo.pytorch.index_binding import open_index
 from kumo.pytorch.materialization import (
+    _compile_diskgraph_config,
     _history_payload,
     ensure_diskgraph_index,
     read_index_metadata,
@@ -694,6 +697,7 @@ def test_preview_and_request_batches_return_exact_pit_attributes(tmp_path):
     graph_preview = api.preview(graph_spec, dataset, engine, requests)
     graph = graph_preview.batch.inputs["graph"]
     cr_owners = graph["nodes"]["change_request"]["batch"].tolist()
+    encoded_states = _raw_values(graph["nodes"]["change_request"]["features"]["state"])
     priorities = _raw_values(graph["nodes"]["change_request"]["features"]["priority"])
     agroups = _raw_values(graph["nodes"]["change_request"]["features"]["assignment_group"])
     group_owners = graph["nodes"]["groups"]["batch"].tolist()
@@ -701,13 +705,16 @@ def test_preview_and_request_batches_return_exact_pit_attributes(tmp_path):
     edge_index = graph["edges"]["assigned_to"]["index"]
 
     by_sid = {}
+    state_by_sid = {}
     sample_ids = list(graph_preview.batch.metadata["sample_ids"])
     groups_by_owner: dict[int, list[str]] = {i: [] for i in range(len(sample_ids))}
     for src_idx, dst_idx in zip(edge_index[0].tolist(), edge_index[1].tolist(), strict=True):
         assert cr_owners[src_idx] == group_owners[dst_idx]
         groups_by_owner[cr_owners[src_idx]].append(group_names[dst_idx])
     for idx, owner in enumerate(cr_owners):
-        by_sid[sample_ids[owner]] = (
+        sid = sample_ids[owner]
+        state_by_sid[sid] = encoded_states[idx]
+        by_sid[sid] = (
             priorities[idx],
             agroups[idx],
             sorted(groups_by_owner[owner]),
@@ -720,6 +727,17 @@ def test_preview_and_request_batches_return_exact_pit_attributes(tmp_path):
         "cr1_t1200": ("high", 20, ["Group B"]),
         "cr2_t2000": ("low", 30, ["Group C"]),
     }
+    # Changed column 'state' is fitted from PIT values, not base-row stats ('closed' only):
+    # early ('open'), mid ('in_progress'), and late ('closed') must get 3 distinct known IDs.
+    assert state_by_sid["cr1_t800"] == state_by_sid["cr2_t1000"]
+    assert state_by_sid["cr1_t2500"] == state_by_sid["cr2_t2000"]
+    distinct_states = {
+        state_by_sid["cr1_t800"],
+        state_by_sid["cr1_t1200"],
+        state_by_sid["cr1_t2500"],
+    }
+    assert len(distinct_states) == 3
+    assert all(code > 0 for code in distinct_states)
 
     # Verify request_batches() with Raw graph fields returns exact PIT state/priority/group.
     raw_graph_spec = _graph_contract(
@@ -1351,4 +1369,979 @@ def test_feature_arrays_empty_node_ids_and_anchor_times_length_validation(tmp_pa
             source._feature_arrays("change_request", [0, 1], ("state",), anchor_times=[1_000])
         with pytest.raises(ValueError, match="anchor_times length"):
             source._feature_arrays("groups", [0, 1], ("name",), anchor_times=[1_000])
+
+
+# ---------------------------------------------------------------------------
+# 8. Dated snapshots (times & snapshot_time + ignore_columns) and SCD2
+#    in both versions mode (DiskGraphEngine) and event_table mode (from_snapshot)
+#    plus _history_payload() validation & os.PathLike handling
+# ---------------------------------------------------------------------------
+
+
+class _StrPathLike:
+    """Custom os.PathLike returning str to test generic PathLike support."""
+
+    def __init__(self, value: str | Path) -> None:
+        self._value = str(value)
+
+    def __fspath__(self) -> str:
+        return self._value
+
+
+class _BytesPathLike:
+    """Custom os.PathLike returning bytes (must be rejected cleanly)."""
+
+    def __init__(self, value: bytes) -> None:
+        self._value = value
+
+    def __fspath__(self) -> bytes:
+        return self._value
+
+
+def _cr_state_table(
+    states: list[str],
+    priorities: list[str],
+    assignment_groups: list[int],
+    *,
+    ids: list[int] | None = None,
+    created_at: list[int] | None = None,
+) -> pa.Table:
+    row_ids = [1, 2] if ids is None else ids
+    created = [500] * len(row_ids) if created_at is None else created_at
+    return pa.table(
+        {
+            "id": pa.array(row_ids, pa.int64()),
+            "state": pa.array(states, pa.string()),
+            "priority": pa.array(priorities, pa.string()),
+            "assignment_group": pa.array(assignment_groups, pa.int64()),
+            "created_at": pa.array(created, pa.timestamp("s")),
+        }
+    )
+
+
+def _build_state_history_fixture(
+    root: Path,
+    kind: str,
+    *,
+    use_pathlike: bool = False,
+) -> tuple[api.DataSchema, api.Dataset, dict]:
+    """Create change_request + groups dataset with snapshots or scd2 history.
+
+    Timeline for change_request id=1 (created at t=500):
+      - [600, 1000): state="open", priority="low", assignment_group=10 ("Group A")
+      - [1000, 2000): state="in_progress", priority="high", assignment_group=20 ("Group B")
+      - [2000, +inf): state="closed", priority="high", assignment_group=20 ("Group B")
+
+    Timeline for change_request id=2 (created at t=500):
+      - [600, 1500): state="open", priority="medium", assignment_group=10 ("Group A")
+      - [1500, +inf): state="closed", priority="low", assignment_group=30 ("Group C")
+    """
+    schema, dataset, _, _ = _build_change_request_fixture(root, cr_temporal=True)
+    sources = root / "sources"
+
+    snap_specs = [
+        (600, _cr_state_table(["open", "open"], ["low", "medium"], [10, 10])),
+        (1_000, _cr_state_table(["in_progress", "open"], ["high", "medium"], [20, 10])),
+        (1_500, _cr_state_table(["in_progress", "closed"], ["high", "low"], [20, 30])),
+        (2_000, _cr_state_table(["closed", "closed"], ["high", "low"], [20, 30])),
+    ]
+
+    if kind == "snapshots_times":
+        snap_paths: list[Path] = []
+        times: list[str] = []
+        for idx, (ts, tbl) in enumerate(snap_specs):
+            path = sources / f"cr_snap_{idx}.parquet"
+            pq.write_table(
+                tbl.append_column("batch_tag", pa.array([f"b{idx}"] * len(tbl), pa.string())),
+                path,
+            )
+            snap_paths.append(path)
+            times.append(datetime.fromtimestamp(ts, tz=UTC).isoformat())
+        raw_paths = [_StrPathLike(p) if use_pathlike else str(p) for p in snap_paths]
+        table_history: dict = {
+            "snapshots": {
+                "paths": raw_paths,
+                "times": times,
+                "ignore_columns": ["batch_tag"],
+            }
+        }
+    elif kind == "snapshots_column":
+        stacked_dir = sources / "cr_stacked_snaps"
+        stacked_dir.mkdir(parents=True, exist_ok=True)
+        for part_idx, chunk in enumerate((snap_specs[:2], snap_specs[2:])):
+            part_tbl = pa.concat_tables(
+                [
+                    tbl.append_column(
+                        "snapshot_ts", pa.array([ts] * len(tbl), pa.timestamp("s"))
+                    ).append_column("etl_run", pa.array([part_idx + 1] * len(tbl), pa.int64()))
+                    for ts, tbl in chunk
+                ]
+            )
+            pq.write_table(part_tbl, stacked_dir / f"part-{part_idx}.parquet")
+        dir_ref = _StrPathLike(stacked_dir) if use_pathlike else str(stacked_dir)
+        table_history = {
+            "snapshots": {
+                "paths": [dir_ref],
+                "snapshot_time": "snapshot_ts",
+                "ignore_columns": ["etl_run"],
+            }
+        }
+    elif kind == "scd2":
+        scd2_dir = sources / "cr_scd2"
+        scd2_dir.mkdir(parents=True, exist_ok=True)
+        part0 = _cr_state_table(
+            ["open", "in_progress", "closed"],
+            ["low", "high", "high"],
+            [10, 20, 20],
+            ids=[1, 1, 1],
+        )
+        part0 = (
+            part0.append_column("valid_from", pa.array([600, 1_000, 2_000], pa.timestamp("s")))
+            .append_column("valid_to", pa.array([1_000, 2_000, None], pa.timestamp("s")))
+            .append_column("is_current", pa.array([False, False, True], pa.bool_()))
+        )
+        part1 = _cr_state_table(
+            ["open", "closed"],
+            ["medium", "low"],
+            [10, 30],
+            ids=[2, 2],
+        )
+        part1 = (
+            part1.append_column("valid_from", pa.array([600, 1_500], pa.timestamp("s")))
+            .append_column("valid_to", pa.array([1_500, None], pa.timestamp("s")))
+            .append_column("is_current", pa.array([False, True], pa.bool_()))
+        )
+        pq.write_table(part0, scd2_dir / "part-0.parquet")
+        pq.write_table(part1, scd2_dir / "part-1.parquet")
+        dir_ref = _StrPathLike(scd2_dir) if use_pathlike else str(scd2_dir)
+        table_history = {
+            "scd2": {
+                "paths": [dir_ref],
+                "valid_from": "valid_from",
+                "valid_to": "valid_to",
+                "ignore_columns": ["is_current"],
+            }
+        }
+    else:
+        raise AssertionError(f"unexpected fixture kind: {kind!r}")
+
+    return schema, dataset, {"tables": {"change_request": table_history}}
+
+
+def _event_table_graph_contract(ev_schema: api.DataSchema) -> api.DataLoaderSpec:
+    return api.DataLoaderSpec(
+        ev_schema,
+        api.SampleSpec(
+            entity=api.EntitySpec("change_request"),
+            neighborhoods={
+                "nbhd": api.NeighborhoodSpec(
+                    (
+                        api.GraphLayer(
+                            (
+                                api.GraphSample(
+                                    "change_request__events_id_to_change_request_id",
+                                    fanout=1,
+                                    direction="reverse",
+                                    strategy="recent",
+                                ),
+                            )
+                        ),
+                        api.GraphLayer(
+                            (
+                                api.GraphSample(
+                                    "change_request__events_assignment_group_to_groups_id",
+                                    fanout=1,
+                                    direction="forward",
+                                    strategy="uniform",
+                                ),
+                            )
+                        ),
+                    )
+                )
+            },
+        ),
+        api.BatchSpec(
+            inputs={
+                "graph": api.Input(
+                    api.NeighborhoodSource("nbhd"),
+                    api.Graph(
+                        node_fields={
+                            "change_request__events": api.Fields(
+                                (
+                                    api.Encode("state", api.Raw()),
+                                    api.Encode("priority", api.Raw()),
+                                    api.Encode("assignment_group", api.Raw()),
+                                )
+                            ),
+                            "groups": api.Fields((api.Encode("name", api.Raw()),)),
+                        }
+                    ),
+                    None,
+                )
+            },
+            batching=api.Batching(max_samples=5),
+        ),
+    )
+
+
+def _extract_columnar_event_table_cr_and_groups(
+    batch,
+) -> dict[str, tuple[str, str, int, list[str]]]:
+    """Map sample_id -> (state, priority, assignment_group, sorted group names) for event_table."""
+    graph = batch.inputs["graph"]
+    sample_ids = list(batch.metadata["sample_ids"])
+    ev = graph.nodes["change_request__events"]
+    groups = graph.nodes["groups"]
+    edge = graph.edges["change_request__events_assignment_group_to_groups_id"]
+
+    ev_owners = ev.owners.to_pylist()
+    states = ev.features["state"].to_pylist()
+    priorities = ev.features["priority"].to_pylist()
+    agroups = ev.features["assignment_group"].to_pylist()
+
+    group_owners = groups.owners.to_pylist()
+    group_names = groups.features["name"].to_pylist()
+
+    ev_by_owner: dict[int, tuple[str, str, int]] = {}
+    for idx, owner in enumerate(ev_owners):
+        ev_by_owner[owner] = (states[idx], priorities[idx], agroups[idx])
+
+    groups_by_owner: dict[int, list[str]] = {i: [] for i in range(len(sample_ids))}
+    for src_idx, dst_idx in zip(
+        edge.index["source"].to_pylist(),
+        edge.index["destination"].to_pylist(),
+        strict=True,
+    ):
+        assert ev_owners[src_idx] == group_owners[dst_idx]
+        groups_by_owner[ev_owners[src_idx]].append(group_names[dst_idx])
+
+    return {
+        sample_ids[owner]: (*ev_by_owner[owner], sorted(groups_by_owner[owner]))
+        for owner in range(len(sample_ids))
+    }
+
+
+def _pit_anchor_table(path: Path) -> api.AnchorTable:
+    pq.write_table(
+        pa.table(
+            {
+                "cr_id": pa.array([1, 1, 1, 2, 2], pa.int64()),
+                "as_of": pa.array([800, 1_200, 2_500, 1_000, 2_000], pa.timestamp("s")),
+                "sample_id": pa.array(
+                    ["cr1_before", "cr1_mid", "cr1_after", "cr2_before", "cr2_after"]
+                ),
+            }
+        ),
+        path,
+    )
+    return api.AnchorTable(
+        api.Parquet(str(path)),
+        entity_id="cr_id",
+        as_of_time="as_of",
+        sample_id="sample_id",
+    )
+
+
+_EXPECTED_PIT_STATE = {
+    "cr1_before": ("open", "low", 10, ["Group A"]),
+    "cr1_mid": ("in_progress", "high", 20, ["Group B"]),
+    "cr1_after": ("closed", "high", 20, ["Group B"]),
+    "cr2_before": ("open", "medium", 10, ["Group A"]),
+    "cr2_after": ("closed", "low", 30, ["Group C"]),
+}
+
+
+@pytest.mark.parametrize("kind", ["snapshots_times", "snapshots_column", "scd2"])
+@pytest.mark.parametrize("output_format", ["columnar", "inspectable"])
+def test_state_history_versions_mode_pit_features_and_mutable_fkeys(
+    tmp_path, kind, output_format
+):
+    schema, dataset, history = _build_state_history_fixture(tmp_path, kind, use_pathlike=True)
+    contract = _graph_contract(
+        schema, root_table="change_request", direction="forward", max_samples=5
+    )
+    anchors = _pit_anchor_table(tmp_path / "anchors.parquet")
+
+    # Refuses mutable FKs unless allow_mutable_fkeys=True.
+    refused_engine = api.DiskGraphEngine(
+        num_threads=1,
+        history=history,
+        allow_mutable_fkeys=False,
+    )
+    with pytest.raises(diskgraph.DiskgraphDataError, match="foreign-key change"):
+        with api.prepare(contract, dataset, refused_engine):
+            pass
+
+    engine = api.DiskGraphEngine(
+        num_threads=1,
+        history=history,
+        allow_mutable_fkeys=True,
+    )
+    assert engine.has_history is True
+
+    with api.prepare(contract, dataset, engine) as plan:
+        assert plan._source.has_history is True
+        assert "change_request" in engine.versioned_tables
+        assert engine.has_versioned_relation("assigned_to", "forward") is True
+        assert engine.has_versioned_relation("assigned_to", "reverse") is True
+        with plan.materialize(anchors) as task:
+            batches = list(task.batches(output_format=output_format))
+            assert len(batches) == 1
+            observed = (
+                _extract_columnar_cr_and_groups(batches[0])
+                if output_format == "columnar"
+                else _extract_inspectable_cr_and_groups(batches[0])
+            )
+    assert observed == _EXPECTED_PIT_STATE
+
+    # Reverse traversal from NON_TEMPORAL lookup table sees PIT membership via edge versions.
+    rev_contract = _graph_contract(schema, root_table="groups", direction="reverse", fanout=10)
+    group_anchor_path = tmp_path / "group_anchors.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "group_id": pa.array([10, 10, 20, 30], pa.int64()),
+                "as_of": pa.array([800, 1_200, 1_200, 2_000], pa.timestamp("s")),
+                "sample_id": pa.array(["g10_early", "g10_mid", "g20_mid", "g30_late"]),
+            }
+        ),
+        group_anchor_path,
+    )
+    group_anchors = api.AnchorTable(
+        api.Parquet(str(group_anchor_path)),
+        entity_id="group_id",
+        as_of_time="as_of",
+        sample_id="sample_id",
+    )
+    with api.prepare(rev_contract, dataset, engine) as rev_plan:
+        with rev_plan.materialize(group_anchors) as rev_task:
+            batch = next(iter(rev_task.batches(output_format="columnar")))
+            sample_ids = list(batch.metadata["sample_ids"])
+            cr = batch.inputs["graph"].nodes["change_request"]
+            members: dict[str, set[tuple[int, str]]] = {sid: set() for sid in sample_ids}
+            for cr_id, owner, state in zip(
+                cr.ids.to_pylist(),
+                cr.owners.to_pylist(),
+                cr.features["state"].to_pylist(),
+                strict=True,
+            ):
+                members[sample_ids[owner]].add((cr_id, state))
+    assert members == {
+        "g10_early": {(1, "open"), (2, "open")},
+        "g10_mid": {(2, "open")},
+        "g20_mid": {(1, "in_progress")},
+        "g30_late": {(2, "closed")},
+    }
+
+
+@pytest.mark.parametrize(
+    "kind,expected_time_col",
+    [
+        ("snapshots_times", "changed_at"),
+        ("snapshots_column", "snapshot_ts"),
+        ("scd2", "valid_from"),
+    ],
+)
+def test_state_history_event_table_mode_via_from_snapshot_pit_and_mutable_fkeys(
+    tmp_path, kind, expected_time_col
+):
+    schema, dataset, history = _build_state_history_fixture(tmp_path, kind, use_pathlike=True)
+    normalized_history, _ = _history_payload(
+        history,
+        history_mode="versions",
+        allow_mutable_fkeys=True,
+        max_versions_per_node=50,
+    )
+    config, _, _ = _compile_diskgraph_config(
+        schema, dataset, num_shards=1, dataset_name="default"
+    )
+    config_json = json.dumps(config, sort_keys=True, separators=(",", ":"))
+    history_json = json.dumps(normalized_history, sort_keys=True, separators=(",", ":"))
+
+    # Refuses mutable FKs in event_table mode unless allow_mutable_fkeys=True.
+    refused_index = tmp_path / "indexes" / diskgraph.new_index_build_id()
+    with pytest.raises(diskgraph.DiskgraphDataError, match="foreign-key change"):
+        diskgraph.ingest_with_history(
+            config_json,
+            history_json,
+            str(refused_index),
+            mode="event_table",
+            allow_mutable_fkeys=False,
+            col_stats=False,
+            cat_count_strategy="none",
+        )
+
+    ev_id = diskgraph.new_index_build_id()
+    ev_index = tmp_path / "indexes" / ev_id
+    diskgraph.ingest_with_history(
+        config_json,
+        history_json,
+        str(ev_index),
+        mode="event_table",
+        allow_mutable_fkeys=True,
+        col_stats=False,
+        cat_count_strategy="none",
+        success_marker_content="{}",
+        index_build_id=ev_id,
+    )
+
+    # Remove sources to prove from_snapshot serves PIT purely from the event_table snapshot.
+    shutil.rmtree(tmp_path / "sources")
+
+    reopened = api.DiskGraphEngine.from_snapshot(_snapshot(ev_index), num_threads=1)
+    tables_by_name = {t.name: t for t in reopened.schema.tables}
+    assert "change_request__events" in tables_by_name
+    assert tables_by_name["change_request__events"].time_column == expected_time_col
+
+    contract = _event_table_graph_contract(reopened.schema)
+    anchors = _pit_anchor_table(tmp_path / "ev_anchors.parquet")
+    with api.prepare(contract=contract, engine=reopened) as plan:
+        with plan.materialize(anchors) as task:
+            batches = list(task.batches(output_format="columnar"))
+            assert len(batches) == 1
+            assert _extract_columnar_event_table_cr_and_groups(batches[0]) == _EXPECTED_PIT_STATE
+
+
+def test_history_payload_validation_kinds_snapshots_times_and_pathlike(tmp_path):
+    part_dir = tmp_path / "parts"
+    part_dir.mkdir()
+    p0 = part_dir / "part-0.parquet"
+    p1 = part_dir / "part-1.parquet"
+    pq.write_table(pa.table({"id": [1]}), p0)
+    pq.write_table(pa.table({"id": [2]}), p1)
+    t0 = "2026-01-01T00:00:00+00:00"
+    t1 = "2026-02-01T00:00:00+00:00"
+
+    def _run(spec):
+        return _history_payload(
+            spec,
+            history_mode="versions",
+            allow_mutable_fkeys=False,
+            max_versions_per_node=50,
+        )
+
+    # (a) Reject missing kind under tables.<name>.
+    with pytest.raises(
+        ValueError,
+        match="needs exactly one of 'audit_log', 'snapshots', or 'scd2'",
+    ):
+        _run({"tables": {"change_request": {}}})
+
+    # (b) Reject multiple kinds under tables.<name>.
+    audit_entry = {"paths": [str(p0)], **AUDIT_ROLES}
+    snap_entry = {"paths": [str(p0)], "times": [t0]}
+    scd2_entry = {"paths": [str(p0)], "valid_from": "vf", "valid_to": "vt"}
+    for multi in (
+        {"audit_log": audit_entry, "snapshots": snap_entry},
+        {"audit_log": audit_entry, "scd2": scd2_entry},
+        {"snapshots": snap_entry, "scd2": scd2_entry},
+        {"audit_log": audit_entry, "snapshots": snap_entry, "scd2": scd2_entry},
+    ):
+        with pytest.raises(
+            ValueError,
+            match="needs exactly one of 'audit_log', 'snapshots', or 'scd2'",
+        ):
+            _run({"tables": {"change_request": multi}})
+
+    # (c) Reject directory or multi-file glob when snapshots uses 1:1 'times'.
+    with pytest.raises(ValueError, match="exactly one Parquet file per path"):
+        _run(
+            {
+                "tables": {
+                    "change_request": {
+                        "snapshots": {"paths": [str(part_dir)], "times": [t0]},
+                    }
+                }
+            }
+        )
+    with pytest.raises(ValueError, match="exactly one Parquet file per path"):
+        _run(
+            {
+                "tables": {
+                    "change_request": {
+                        "snapshots": {"paths": [str(part_dir / "part-*.parquet")], "times": [t0]},
+                    }
+                }
+            }
+        )
+
+    # (d) Multi-file directory & glob expansion still works for audit_log, scd2, and
+    #     snapshots with snapshot_time.
+    for kind, body in (
+        ("audit_log", {"paths": [str(part_dir)], **AUDIT_ROLES}),
+        (
+            "scd2",
+            {"paths": [str(part_dir / "part-*.parquet")], "valid_from": "vf", "valid_to": "vt"},
+        ),
+        ("snapshots", {"paths": [str(part_dir)], "snapshot_time": "snap_ts"}),
+    ):
+        norm, payload = _run({"tables": {"change_request": {kind: body}}})
+        assert norm["tables"]["change_request"][kind]["paths"] == [
+            str(p0.resolve()),
+            str(p1.resolve()),
+        ]
+        assert len(payload["files"][f"tables.change_request.{kind}"]) == 2
+
+    # (e) os.PathLike objects work cleanly in paths and as the history JSON file path;
+    #     bytes-returning PathLike is rejected with TypeError.
+    norm_pl, _ = _run(
+        {
+            "tables": {
+                "change_request": {
+                    "snapshots": {
+                        "paths": [_StrPathLike(p0), _StrPathLike(p1)],
+                        "times": [t0, t1],
+                    }
+                }
+            }
+        }
+    )
+    resolved_snap_paths = norm_pl["tables"]["change_request"]["snapshots"]["paths"]
+    assert resolved_snap_paths == [
+        str(p0.resolve()),
+        str(p1.resolve()),
+    ]
+    assert all(isinstance(p, str) for p in resolved_snap_paths)
+
+    history_json = tmp_path / "scd2_history.json"
+    history_json.write_text(
+        json.dumps(
+            {
+                "tables": {
+                    "change_request": {
+                        "scd2": {
+                            "paths": [os.path.join("parts", "part-0.parquet")],
+                            "valid_from": "vf",
+                            "valid_to": "vt",
+                        }
+                    }
+                }
+            }
+        )
+    )
+    norm_file, _ = _run(_StrPathLike(history_json))
+    assert norm_file["tables"]["change_request"]["scd2"]["paths"] == [str(p0.resolve())]
+
+    with pytest.raises(TypeError, match="resolve to str paths"):
+        _run(
+            {
+                "tables": {
+                    "change_request": {
+                        "scd2": {
+                            "paths": [_BytesPathLike(os.fsencode(p0))],
+                            "valid_from": "vf",
+                            "valid_to": "vt",
+                        }
+                    }
+                }
+            }
+        )
+    with pytest.raises(TypeError, match="mapping or a path to a JSON file"):
+        _run(_BytesPathLike(os.fsencode(history_json)))
+    with pytest.raises(TypeError, match="mapping or a path to a JSON file"):
+        api.DiskGraphEngine(history=_BytesPathLike(os.fsencode(history_json)))
+
+
+# ---------------------------------------------------------------------------
+# 9. Review follow-up regressions: runtime cutoff verification, as_of_time=None
+#    refusal & mixed types, base-stats / token_lengths guards, uniform strategy
+#    on timed vs timeless versioned targets, sidecar manifest & history path checks
+# ---------------------------------------------------------------------------
+
+
+def test_feature_arrays_verifies_runtime_prefetched_cutoffs_before_reuse(tmp_path):
+    schema, dataset, history, _ = _build_change_request_fixture(tmp_path, cr_temporal=True)
+    contract = _graph_contract(schema, root_table="change_request", direction="forward")
+    engine = api.DiskGraphEngine(
+        num_threads=1,
+        history=history,
+        allow_mutable_fkeys=True,
+    )
+    with api.prepare(contract, dataset, engine) as plan:
+        source = plan._source
+        node_ids = source._root_ids("change_request", [api.SampleRequest("s1", 1, 800)])
+        stale_batch = pa.RecordBatch.from_pydict({"state": ["stale_value"]})
+        fake_runtime = SimpleNamespace(
+            task=SimpleNamespace(seed_timestamps=pa.array([2_500], type=pa.int64())),
+            raw_features={"change_request": SimpleNamespace(record_batches=[stale_batch])},
+            graphs={
+                "main": SimpleNamespace(
+                    node_ids={"change_request": pa.array(node_ids, type=pa.uint64())},
+                    batch_dict={"change_request": pa.array([0], type=pa.uint64())},
+                )
+            },
+        )
+        saved = getattr(source, "_runtime_batch", None)
+        source._runtime_batch = fake_runtime
+        try:
+            # Mismatched cutoff (requested 800 vs prefetched 2500) must NOT reuse stale_batch.
+            mismatched = source._feature_arrays(
+                "change_request", node_ids, ("state",), anchor_times=[800]
+            )
+            assert mismatched["state"].to_pylist() == ["open"]
+
+            # Missing anchor_times on a versioned table must NOT reuse prefetched raw_features;
+            # it falls through to DiskGraph where reading a changed column without anchor_time
+            # fails closed.
+            with pytest.raises(diskgraph.DiskgraphConfigError, match="no anchor time"):
+                source._feature_arrays("change_request", node_ids, ("state",))
+
+            # Matching cutoff (requested 2500 == prefetched 2500) reuses prefetched raw_features.
+            matched = source._feature_arrays(
+                "change_request", node_ids, ("state",), anchor_times=[2_500]
+            )
+            assert matched["state"].to_pylist() == ["stale_value"]
+        finally:
+            source._runtime_batch = saved
+
+
+def test_as_of_time_none_refused_on_history_engine_and_mixed_as_of_time_types(tmp_path):
+    from datetime import date
+
+    schema, dataset, history, _ = _build_change_request_fixture(tmp_path, cr_temporal=True)
+    # Include a Vocabulary encoder on an unchanged table ('groups.name') so _pinned_from_stats()
+    # runs and computes max(cutoff_nanos(request.as_of_time)) across mixed request timestamp types.
+    contract = api.DataLoaderSpec(
+        schema,
+        api.SampleSpec(
+            entity=api.EntitySpec("change_request"),
+            neighborhoods={
+                "nbhd": api.NeighborhoodSpec(
+                    (api.GraphLayer((api.GraphSample("assigned_to", fanout=4),)),)
+                )
+            },
+        ),
+        api.BatchSpec(
+            inputs={
+                "graph": api.Input(
+                    api.NeighborhoodSource("nbhd"),
+                    api.Graph(
+                        node_fields={
+                            "change_request": api.Fields((api.Encode("state", api.Vocabulary()),)),
+                            "groups": api.Fields((api.Encode("name", api.Vocabulary()),)),
+                        }
+                    ),
+                    None,
+                )
+            },
+            batching=api.Batching(max_samples=4),
+        ),
+    )
+    engine = api.DiskGraphEngine(
+        num_threads=1,
+        history=history,
+        allow_mutable_fkeys=True,
+    )
+    with api.prepare(contract, dataset, engine) as plan:
+        # DiskGraphSource._cutoff(None) fails closed when has_history is True.
+        with pytest.raises(ValueError, match="as_of_time is required"):
+            plan._source._cutoff(None)
+
+        # SampleRequest with as_of_time=None is refused at materialize() and request_batches().
+        with pytest.raises(ValueError, match="as_of_time is required"):
+            plan.materialize([api.SampleRequest("none_req", 1, None)])
+
+        valid_requests = [
+            api.SampleRequest("int_early", 1, 800),
+            api.SampleRequest("dt_mid", 1, datetime(1970, 1, 1, 0, 20, 0, tzinfo=UTC)),
+            api.SampleRequest("date_late", 2, date(1970, 1, 2)),
+        ]
+        # Mixed int / datetime / date as_of_time values normalize cleanly without TypeError.
+        with plan.materialize(valid_requests) as task:
+            with pytest.raises(ValueError, match="as_of_time is required"):
+                list(task.request_batches([api.SampleRequest("none_req", 1, None)]))
+            batch = next(iter(task.request_batches(valid_requests, output_format="inspectable")))
+            assert set(batch.metadata["sample_ids"]) == {"int_early", "dt_mid", "date_late"}
+
+
+def test_changed_columns_not_pinned_from_base_stats_and_refused_for_token_lengths(tmp_path):
+    from kumo.pytorch.column_stats import TableColumnEncoder
+
+    schema, dataset, history, _ = _build_change_request_fixture(tmp_path, cr_temporal=True)
+    contract = api.DataLoaderSpec(
+        schema,
+        api.SampleSpec(
+            entity=api.EntitySpec("change_request"),
+            neighborhoods={
+                "nbhd": api.NeighborhoodSpec(
+                    (api.GraphLayer((api.GraphSample("assigned_to", fanout=4),)),)
+                )
+            },
+        ),
+        api.BatchSpec(
+            inputs={
+                "graph": api.Input(
+                    api.NeighborhoodSource("nbhd"),
+                    api.Graph(
+                        node_fields={
+                            "change_request": api.Fields((api.Encode("state", api.Vocabulary()),)),
+                            "groups": api.Fields((api.Encode("name", api.Vocabulary()),)),
+                        }
+                    ),
+                    None,
+                )
+            },
+            batching=api.Batching(max_samples=4),
+        ),
+    )
+    engine = api.DiskGraphEngine(
+        num_threads=1,
+        history=history,
+        allow_mutable_fkeys=True,
+    )
+    requests = [
+        api.SampleRequest("cr1_early", 1, 800),
+        api.SampleRequest("cr1_mid", 1, 1_200),
+        api.SampleRequest("cr1_late", 1, 2_500),
+    ]
+    with api.prepare(contract, dataset, engine) as plan:
+        source = plan._source
+        assert "state" in source._versioned_changed_columns["change_request"]
+
+        # Direct column_stats skips changed columns; direct column_text refuses them.
+        stats = source.column_stats([("change_request", "state", "categorical")], None)
+        assert stats.columns == {}
+        text_encoder = TableColumnEncoder(
+            api.Text(vocabulary_size=32),
+            api.DType("string"),
+            (("change_request", "state"),),
+        )
+        with pytest.raises(ValueError, match="versioned changed columns"):
+            source.column_text(text_encoder, None)
+
+        # Direct token_lengths refuses changed columns on versioned tables.
+        with pytest.raises(ValueError, match="versioned changed columns"):
+            source.token_lengths("change_request", [("state", "{}", 0)], [], None)
+        with pytest.raises(ValueError, match="versioned changed columns"):
+            source.token_lengths("change_request", [], ["state"], None)
+
+        # Plan._pinned_from_stats pins unchanged 'groups.name' but NOT changed
+        # 'change_request.state'.
+        with plan.materialize(requests) as task:
+            encoders = task.fitted_state._input_state.encoders
+            state_enc = encoders[
+                json.dumps(
+                    ["inputs", "graph", "graph", "change_request", "state"],
+                    separators=(",", ":"),
+                )
+            ]
+            assert {value for value, _ in state_enc.entries} == {"open", "in_progress", "closed"}
+            group_enc = encoders[
+                json.dumps(
+                    ["inputs", "graph", "graph", "groups", "name"],
+                    separators=(",", ":"),
+                )
+            ]
+            # Unchanged groups.name was pinned from base stats and includes Group C too.
+            assert {"Group A", "Group B", "Group C"} <= {value for value, _ in group_enc.entries}
+
+    # Event-source length_input referencing a changed column of a versioned table is refused.
+    len_contract = api.DataLoaderSpec(
+        schema,
+        api.SampleSpec(
+            entity=api.EntitySpec("groups"),
+            events={
+                "changes": api.EventSpec(
+                    api.Rows(("assigned_to",)),
+                    fields={"state": api.Field(column="state")},
+                )
+            },
+        ),
+        api.BatchSpec(
+            inputs={
+                "history": api.Input(
+                    api.EventSource(("changes",)),
+                    api.Fields(
+                        (api.Encode("state", api.Vocabulary(), id_space="tokens"),),
+                        row=api.Tokens(),
+                        history=api.Flatten(max_tokens=16),
+                    ),
+                    api.Packed(),
+                )
+            },
+            id_spaces={"tokens": api.IdSpace(specials={"pad": "<pad>"})},
+            batching=api.Batching(max_samples=2, max_tokens=16, length_input="history"),
+        ),
+    )
+    with api.prepare(len_contract, dataset, engine) as len_plan:
+        with pytest.raises(ValueError, match="versioned changed columns"):
+            len_plan.materialize([api.SampleRequest("g10", 10, 1_200)])
+
+
+def test_uniform_strategy_on_timed_vs_timeless_versioned_targets(tmp_path):
+    # (a) Timed versioned target ('change_request' with created_at): explicit strategy="uniform"
+    #     must fail closed instead of silently rewriting to causal temporal_most_recent.
+    timed_schema, timed_dataset, timed_history, _ = _build_change_request_fixture(
+        tmp_path / "timed", cr_temporal=True
+    )
+    timed_uniform_contract = api.DataLoaderSpec(
+        timed_schema,
+        api.SampleSpec(
+            entity=api.EntitySpec("groups"),
+            neighborhoods={
+                "nbhd": api.NeighborhoodSpec(
+                    (
+                        api.GraphLayer(
+                            (
+                                api.GraphSample(
+                                    "assigned_to",
+                                    fanout=4,
+                                    direction="reverse",
+                                    strategy="uniform",
+                                ),
+                            )
+                        ),
+                    )
+                )
+            },
+        ),
+        api.BatchSpec(
+            inputs={
+                "graph": api.Input(
+                    api.NeighborhoodSource("nbhd"),
+                    api.Graph(
+                        node_fields={
+                            "change_request": api.Fields((api.Encode("state", api.Raw()),)),
+                            "groups": api.Fields((api.Encode("name", api.Raw()),)),
+                        }
+                    ),
+                    None,
+                )
+            },
+            batching=api.Batching(max_samples=4),
+        ),
+    )
+    timed_engine = api.DiskGraphEngine(
+        num_threads=1,
+        history=timed_history,
+        allow_mutable_fkeys=True,
+    )
+    with api.prepare(timed_uniform_contract, timed_dataset, timed_engine) as plan:
+        with pytest.raises(ValueError, match="strategy='uniform' on timed versioned"):
+            plan._source._sampling_plan(plan.contract.sample.neighborhoods["nbhd"])
+        with pytest.raises(ValueError, match="strategy='uniform' on timed versioned"):
+            with plan.materialize([api.SampleRequest("g10", 10, 1_200)]) as task:
+                list(task.request_batches([api.SampleRequest("g10", 10, 1_200)]))
+
+    # (b) Timeless versioned target ('change_request' with NON_TEMPORAL): strategy="uniform"
+    #     legitimately rewrites to ('temporal_most_recent', 'uniform_fallback') and works.
+    timeless_schema, timeless_dataset, timeless_history, _ = _build_change_request_fixture(
+        tmp_path / "timeless", cr_temporal=False
+    )
+    timeless_uniform_contract = _graph_contract(
+        timeless_schema, root_table="groups", direction="reverse", fanout=4
+    )
+    timeless_engine = api.DiskGraphEngine(
+        num_threads=1,
+        history=timeless_history,
+        allow_mutable_fkeys=True,
+    )
+    with api.prepare(timeless_uniform_contract, timeless_dataset, timeless_engine) as plan:
+        sp, _ = plan._source._sampling_plan(plan.contract.sample.neighborhoods["nbhd"])
+        assert "TemporalMostRecent" in repr(sp)
+        assert "UniformFallback" in repr(sp)
+
+
+def test_sidecar_manifest_verification_and_history_path_validation(tmp_path, monkeypatch):
+    schema, dataset, history, audit_path = _build_change_request_fixture(tmp_path, cr_temporal=True)
+    contract = _graph_contract(schema, root_table="change_request", direction="forward")
+    engine = api.DiskGraphEngine(
+        num_threads=1,
+        history=history,
+        allow_mutable_fkeys=True,
+    )
+    with api.prepare(contract, dataset, engine):
+        pass
+    base = engine.index
+    _ensure_v2_metadata_layout(base)
+
+    # Sidecar manifest checks for both versions/manifest.json and versions/_edges/manifest.json.
+    for case_name, rel_path, key, bad_val, match in (
+        (
+            "ver_bad_build",
+            "versions/manifest.json",
+            "base_index_build_id",
+            "wrong-id",
+            r"build_id|index build",
+        ),
+        (
+            "ver_bad_unit",
+            "versions/manifest.json",
+            "timestamp_unit",
+            "milliseconds",
+            r"timestamp_unit|clock",
+        ),
+        (
+            "ver_empty",
+            "versions/manifest.json",
+            "tables",
+            {},
+            r"declares no tables|no tables",
+        ),
+        (
+            "edge_bad_build",
+            "versions/_edges/manifest.json",
+            "base_index_build_id",
+            "wrong-id",
+            r"build_id|index build",
+        ),
+        (
+            "edge_bad_unit",
+            "versions/_edges/manifest.json",
+            "timestamp_unit",
+            "milliseconds",
+            r"timestamp_unit|clock",
+        ),
+        (
+            "edge_empty",
+            "versions/_edges/manifest.json",
+            "relations",
+            {},
+            r"declares no relations|no relations",
+        ),
+    ):
+        copy_dir = tmp_path / "indexes" / case_name
+        shutil.copytree(base, copy_dir)
+        manifest_path = copy_dir / rel_path
+        payload = json.loads(manifest_path.read_text())
+        payload[key] = bad_val
+        manifest_path.write_text(json.dumps(payload))
+        with pytest.raises((ValueError, diskgraph.DiskgraphDataError), match=match):
+            read_versioned_info(copy_dir)
+
+    # Remote history JSON URI is rejected with DG-REMOTE-PARQUET.
+    with pytest.raises(ValueError, match="DG-REMOTE-PARQUET"):
+        _history_payload(
+            "s3://bucket/history.json",
+            history_mode="versions",
+            allow_mutable_fkeys=False,
+            max_versions_per_node=50,
+        )
+
+    # Tilde expansion via .expanduser().resolve() resolves ~/history.json cleanly.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tilde_file = tmp_path / "tilde_history.json"
+    tilde_file.write_text(
+        json.dumps(
+            {
+                "tables": {
+                    "change_request": {
+                        "audit_log": {
+                            "paths": [str(audit_path)],
+                            **AUDIT_ROLES,
+                        }
+                    }
+                }
+            }
+        )
+    )
+    normalized, _ = _history_payload(
+        "~/tilde_history.json",
+        history_mode="versions",
+        allow_mutable_fkeys=False,
+        max_versions_per_node=50,
+    )
+    assert normalized["tables"]["change_request"]["audit_log"]["paths"] == [
+        str(audit_path.resolve())
+    ]
 

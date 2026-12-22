@@ -209,7 +209,7 @@ def expect_error(
 def read_tt_df(tt_path: Path) -> pd.DataFrame:
     df = ds.dataset(str(tt_path), format="parquet").to_table().to_pandas()
     if "TIMESTAMP" in df.columns:
-        df["TIMESTAMP_SEC"] = pd.to_datetime(df["TIMESTAMP"], utc=True).astype("int64") // 10**9
+        df["TIMESTAMP_SEC"] = pd.to_datetime(df["TIMESTAMP"], utc=True).dt.as_unit("ns").astype("int64") // 10**9
     return df
 
 
@@ -218,6 +218,7 @@ def slice_anchor(df: pd.DataFrame, anchor_sec: int) -> Dict[Any, Any]:
     assert not sub.empty, (
         f"No rows for anchor {anchor_sec}; available={sorted(df['TIMESTAMP_SEC'].unique())}"
     )
+    assert sub["ENTITY1"].is_unique, f"Duplicate ENTITY1 rows at anchor {anchor_sec}"
     return dict(zip(sub["ENTITY1"].tolist(), sub["TARGET1"].tolist()))
 
 
@@ -816,6 +817,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # V2: Entity state target (carry-forward)
         q_v2 = "PREDICT tickets.priority FOR EACH tickets.ticket_id WHERE tickets.status = 'open'"
         df_v2 = read_tt_df(ke.PredictiveQuery(ver_snap, q_v2).generate_training_table(ver_snap).train_table_path)
+        assert df_v2["ENTITY1"].is_unique, "Duplicate ENTITY1 rows in V2 training table"
         got_v2 = dict(zip(df_v2["ENTITY1"].tolist(), df_v2["TARGET1"].tolist()))
         expected_v2 = {
             tid: fixture.state_at(tid, init["created_at"])["priority"]

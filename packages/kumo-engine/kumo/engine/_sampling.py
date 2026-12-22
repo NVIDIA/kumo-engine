@@ -21,6 +21,10 @@ from filelock import FileLock
 from kumo_core.diskgraph.batch_contract import BatchRequest
 from kumo_core.diskgraph.batch_encoder import RuntimeBatchEncoder
 from kumo_core.diskgraph.lightning_data import DiskgraphLightningDataModule
+from kumo_core.diskgraph.metadata import (
+    read_index_metadata_dict,
+    resolve_index_metadata_path,
+)
 from kumo_core.diskgraph.ray_sampling import (
     HeteroBatchPayload,
     RayBackendConfig,
@@ -75,9 +79,7 @@ def prediction_runtime(
     runtime = json.loads(Path(materialized.runtime_manifest_path).read_text())
     extension = Path(runtime["stages"]["predict"]["index_path"])
     native = json.loads((extension / "diskgraph_manifest.json").read_text())
-    graph_metadata = json.loads(
-        (snapshot.index_path / "index_metadata.json").read_text()
-    )
+    graph_metadata = read_index_metadata_dict(snapshot.index_path)
     spec = read_spec(str(table.staging_dir))
     spec["split_stages"] = [
         {"key": stage, "parts": details["parts"]}
@@ -171,7 +173,7 @@ def _sampler_for_table(restored: TrainingTable, spec: _SamplingSpec) -> _Sampler
     native = json.loads(
         (restored._ingested_path / "diskgraph_manifest.json").read_text()
     )
-    snapshot = Path(native["graph_index_path"]) / "index_metadata.json"
+    snapshot = resolve_index_metadata_path(native["graph_index_path"])
     return _SamplerReplica(
         ReplicaConfig(
             str(path),

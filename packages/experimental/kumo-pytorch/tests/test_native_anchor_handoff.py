@@ -1095,7 +1095,65 @@ def test_in_memory_anchor_type_conversion_failure_allocates_no_task(native_task)
         as_of_time="cutoff",
         sample_id="sid",
     )
-    assert not api.check(plan.contract, plan.dataset, plan.engine, anchors=anchors)
-    with pytest.raises(ValueError, match="consistent Arrow-compatible column types"):
+    issues = api.check(plan.contract, plan.dataset, plan.engine, anchors=anchors)
+    assert any(
+        issue.path == "anchors.source.rows"
+        and "consistent Arrow-compatible column types" in issue.message
+        for issue in issues
+    )
+    with pytest.raises(api.ValidationError, match="consistent Arrow-compatible column types"):
         plan.materialize(anchors)
     assert set(task_root.iterdir()) == before
+
+
+def test_in_memory_anchor_preserves_sub_microsecond_nanoseconds(native_task):
+    pd = pytest.importorskip("pandas")
+    from kumo.pytorch.engines.native_anchors import _memory_arrow_table
+
+    plan, _, _ = native_task
+    ts_utc = pd.Timestamp("2026-01-01T00:00:25.123456789Z")
+    ts_utc_2 = pd.Timestamp("2026-01-01T00:00:26.000000007Z")
+    ts_naive = pd.Timestamp("2026-01-01 00:00:25.987654321")
+
+    anchors = api.AnchorTable(
+        api.InMemoryRows(
+            [
+                {"entity": "u1", "cutoff": ts_utc, "sid": "s1", "naive_ts": ts_naive},
+                {"entity": "u2", "cutoff": ts_utc_2, "sid": "s2", "naive_ts": None},
+            ]
+        ),
+        entity_id="entity",
+        as_of_time="cutoff",
+        sample_id="sid",
+        metadata=("naive_ts",),
+    )
+    arrow_table = _memory_arrow_table(anchors)
+    assert arrow_table.schema.field("cutoff").type == pa.timestamp("ns", tz="UTC")
+    assert arrow_table.column("cutoff")[0].value == ts_utc.value
+    assert arrow_table.column("cutoff")[1].value == ts_utc_2.value
+    assert arrow_table.schema.field("naive_ts").type == pa.timestamp("ns")
+    assert arrow_table.column("naive_ts")[0].value == ts_naive.value
+
+    with plan.materialize(anchors, fit_split=None) as task:
+        fetched = task._anchors.fetch(api.ALL_ANCHORS, [0, 1])
+        assert isinstance(fetched[0].as_of_time, pa.TimestampScalar)
+        assert fetched[0].as_of_time.value == ts_utc.value
+        assert isinstance(fetched[1].as_of_time, pa.TimestampScalar)
+        assert fetched[1].as_of_time.value == ts_utc_2.value
+
+
+def test_native_fallback_assemble_clears_runtime_batch_across_yield(native_task):
+    _, task, _ = native_task
+    source = task._assembler._source
+    # Inspectable output with non-batchable path (or mixed splits) exercises assemble() directly.
+    iterator = task.batches(
+        split=frozenset({"train", "valid"}),
+        shuffle=False,
+        output_format="inspectable",
+    )
+    first_batch = next(iterator)
+    assert first_batch is not None
+    assert getattr(source, "_runtime_batch", None) is None
+    list(iterator)
+    assert getattr(source, "_runtime_batch", None) is None
+

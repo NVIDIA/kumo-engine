@@ -381,7 +381,10 @@ class Plan:
         else:
             requests = tuple(anchors)
             declares_splits = any(request.split is not None for request in requests)
-            task_anchors = RequestAnchors(requests)
+            task_anchors = RequestAnchors(
+                requests,
+                require_as_of_time=bool(getattr(self.engine, "has_history", False)),
+            )
             anchors_fingerprint = _fingerprint(requests)
         try:
             selection = split_selection(fit_split)
@@ -422,6 +425,9 @@ class Plan:
                 else reused.get("inputs"),
                 "targets": record if target_encoders is None else reused.get("targets"),
             }
+            token_lengths = getattr(source, "token_lengths", None)
+            if token_lengths is not None and self.contract.batch.batching.length_input is not None:
+                _check_versioned_length_input(source, self.contract)
             assembler = fit_plan(
                 self.contract.sample,
                 self.contract.batch,
@@ -435,7 +441,6 @@ class Plan:
                 inference=inference,
                 pinned=pinned,
             )
-            token_lengths = getattr(source, "token_lengths", None)
             if token_lengths is not None and self.contract.batch.batching.length_input is not None:
                 previous = (fit.get("inputs") or {}).get("statistics") or {}
                 length_cutoff = statistics.get("cutoff", previous.get("cutoff"))
@@ -500,11 +505,15 @@ class Plan:
             expected = describe_selection(chosen)
             if materialized.feature_stats["fit_split"] != expected:
                 raise ValueError("materialized statistics belong to a different fit split")
+        versioned_columns = getattr(source, "_versioned_changed_columns", None) or {}
         encoders = {
             identity: encoder
             for identity, encoder in candidates.items()
             if identity not in exclude
             if (column_text if isinstance(encoder.config, Text) else column_stats) is not None
+            if not any(
+                column in versioned_columns.get(table, ()) for table, column in encoder.columns
+            )
         }
         if not encoders or not fitting:
             return {}, {}
@@ -512,10 +521,14 @@ class Plan:
         if self.contract.requires_anchor_time or getattr(self.engine, "has_history", False):
             # Anchor tasks that record their latest time spare building every fitting request.
             latest_time = getattr(anchors, "latest_time", None)
-            latest = cutoff_nanos(
-                latest_time(chosen)
+            latest = (
+                cutoff_nanos(latest_time(chosen))
                 if latest_time is not None
-                else max(request.as_of_time for chunk in _chunks(fitting) for request in chunk)
+                else max(
+                    cutoff_nanos(request.as_of_time)
+                    for chunk in _chunks(fitting)
+                    for request in chunk
+                )
             )
         if cutoff is LATEST_ANCHOR:
             cutoff = latest
@@ -804,6 +817,40 @@ def _source_issues(
 ) -> tuple[ValidationIssue, ...]:
     check_sources = getattr(engine, "check_sources", None)
     return () if check_sources is None else tuple(check_sources(sources, path))
+
+
+def _check_versioned_length_input(source: SampleSource, contract: DataLoaderSpec) -> None:
+    versioned_columns = getattr(source, "_versioned_changed_columns", None) or {}
+    if not versioned_columns:
+        return
+    name = contract.batch.batching.length_input
+    if name is None:
+        return
+    from kumo.pytorch.column_stats import _required_columns, _stored_column
+    from kumo.pytorch.contract.batch import Fields
+    from kumo.pytorch.contract.batch.validation import resolved_fields
+
+    referenced: dict[str, set[str]] = {}
+    representation = contract.batch.inputs[name].representation
+    if isinstance(representation, Fields):
+        for use in representation.fields:
+            for variant, _, _ in resolved_fields(contract, name, use.field):
+                stored = _stored_column(contract.sample, contract.schema, variant)
+                if stored is not None:
+                    table, column = stored
+                    if column in versioned_columns.get(table, ()):
+                        referenced.setdefault(table, set()).add(column)
+    for table, columns in _required_columns(contract, name).items():
+        for column in columns:
+            if column in versioned_columns.get(table, ()):
+                referenced.setdefault(table, set()).add(column)
+    if referenced:
+        table = sorted(referenced)[0]
+        columns_list = sorted(referenced[table])
+        raise ValueError(
+            f"native token length planning does not support versioned changed columns "
+            f"{columns_list!r} on table {table!r}; batch by sample count alone"
+        )
 
 
 def _iso(nanos: int) -> str:

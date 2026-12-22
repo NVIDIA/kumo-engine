@@ -123,6 +123,7 @@ pub fn read_and_gate_with_options(
     spec: &HistorySpec,
     options: &VersionsOptions,
 ) -> Result<GatedHistory> {
+    spec.validate()?;
     let PreparedGate {
         config,
         metadata,
@@ -189,6 +190,7 @@ pub(super) fn prepare_gate(
     spec: &HistorySpec,
     options: &VersionsOptions,
 ) -> Result<PreparedGate> {
+    spec.validate()?;
     ensure!(
         options.mem_budget_mb != Some(0),
         "mem_budget_mb must be >= 1"
@@ -347,6 +349,7 @@ pub(super) fn prepare_gate(
 }
 
 pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> {
+    spec.validate()?;
     if spec.audit_log.is_some() {
         let has_eligible = config
             .tables

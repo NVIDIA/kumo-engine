@@ -445,12 +445,12 @@ pub(super) fn decode_base_cell_value(
                         _ => Ok(CellValue::Utf8(s.to_string())),
                     }
                 }
-                other => Ok(value_ref_to_cell_value(other, clock)),
+                other => value_ref_to_cell_value(other, clock),
             }
         }
         _ => {
             let vref = decoder.decode_column_value(base_bytes, col_idx, scratch)?;
-            Ok(value_ref_to_cell_value(vref, clock))
+            value_ref_to_cell_value(vref, clock)
         }
     }
 }

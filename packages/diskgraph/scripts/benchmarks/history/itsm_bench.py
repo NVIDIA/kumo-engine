@@ -441,10 +441,37 @@ def _worker_train(args: argparse.Namespace) -> None:
 
     cr_tbl = pq.read_table(data_dir / "tables" / "change_request.parquet", columns=["sys_id", "start_date", "close_code"])
     total_needed = min(cr_tbl.num_rows, args.steps_per_epoch * args.batch_size)
-    seed_nids = np.asarray(eng.lookup_node_ids("change_request", cr_tbl["sys_id"].slice(0, total_needed).combine_chunks()), dtype=np.int64)
+    cr_ids_arr = cr_tbl["sys_id"].slice(0, total_needed).combine_chunks()
+    seed_nids = np.asarray(eng.lookup_node_ids("change_request", cr_ids_arr), dtype=np.int64)
     seed_ts = _to_seconds(cr_tbl["start_date"].slice(0, total_needed))
-    # Binary CFP target: 1.0 if close_code indicates issue/failure, else 0.0
+    # Binary CFP target: 1.0 if close_code indicates issue/failure, else 0.0.
+    # For --base-state initial, close_code is null in base rows and recorded in sys_audit.
     cc = cr_tbl["close_code"].slice(0, total_needed).to_pylist()
+    if args.base_state == "initial":
+        import pyarrow.compute as pc
+
+        aud = pq.read_table(
+            data_dir / "sys_audit.parquet",
+            columns=["tablename", "documentid", "fieldname", "newvalue", "sys_created_on"],
+        )
+        cc_aud = aud.filter(
+            pc.and_(
+                pc.equal(aud["tablename"], "change_request"),
+                pc.equal(aud["fieldname"], "close_code"),
+            )
+        )
+        latest_cc: dict[str, tuple[int, str | None]] = {}
+        cc_docs = cc_aud["documentid"].to_pylist()
+        cc_vals = cc_aud["newvalue"].to_pylist()
+        cc_ts = _to_seconds(cc_aud["sys_created_on"]).tolist()
+        for doc_id, val, ts in zip(cc_docs, cc_vals, cc_ts):
+            prev = latest_cc.get(doc_id)
+            if prev is None or ts >= prev[0]:
+                latest_cc[doc_id] = (ts, val)
+        cc = [
+            latest_cc[doc_id][1] if doc_id in latest_cc else base_val
+            for doc_id, base_val in zip(cr_ids_arr.to_pylist(), cc)
+        ]
     labels = np.array([1.0 if (v is not None and v != "Successful") else 0.0 for v in cc], dtype=np.float32)
 
     hidden = 64
@@ -489,6 +516,7 @@ def _worker_train(args: argparse.Namespace) -> None:
 
     model = CFPHeteroGNN().to(device)
     opt: torch.optim.Optimizer | None = None
+    registered_encoders: set[str] = set()
     loss_fn = nn.BCEWithLogitsLoss()
     n_steps = total_needed // args.batch_size
     rng = np.random.default_rng(123)
@@ -529,6 +557,8 @@ def _worker_train(args: argparse.Namespace) -> None:
             for nt, b_list in batches.items():
                 tbl = pa.Table.from_batches(b_list)
                 nodes_tot += tbl.num_rows
+                if "close_code" in tbl.column_names:
+                    tbl = tbl.drop(["close_code"])
                 nm, cm = featurize_arrow_table(tbl, vocab_size=vocab_size)
                 feats_gpu[nt] = (
                     torch.from_numpy(nm).to(device, non_blocking=use_cuda),
@@ -540,10 +570,16 @@ def _worker_train(args: argparse.Namespace) -> None:
             t_data = time.perf_counter() - t_st0
             data_s_tot += t_data
 
-            # Ensure lazy encoders initialized before creating optimizer
+            # Ensure lazy encoders initialized and registered with optimizer
             logits = model(feats_gpu, len(s_nids))
             if opt is None:
                 opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+                registered_encoders = set(model.encoders.keys())
+            else:
+                new_encs = set(model.encoders.keys()) - registered_encoders
+                for enc_nt in sorted(new_encs):
+                    opt.add_param_group({"params": list(model.encoders[enc_nt].parameters())})
+                    registered_encoders.add(enc_nt)
             opt.zero_grad(set_to_none=True)
             loss = loss_fn(logits, y_t[: logits.shape[0]])
             loss.backward()
@@ -646,6 +682,16 @@ def main() -> None:
             ],
             check=True,
         )
+    else:
+        meta_path = args.data_dir / "dataset_meta.json"
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta_bs = meta.get("base_state")
+            if meta_bs != args.base_state:
+                raise SystemExit(
+                    f"Existing dataset at {args.data_dir} has base_state={meta_bs!r}, "
+                    f"which does not match --base-state {args.base_state!r}; pass --force-gen or matching --base-state"
+                )
 
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     for m in modes:
@@ -671,6 +717,12 @@ def main() -> None:
             continue
 
         mode_dir = args.work_dir / mode
+        resolved_data = args.data_dir.resolve()
+        resolved_mode = mode_dir.resolve()
+        if resolved_data == resolved_mode or resolved_mode in resolved_data.parents:
+            raise SystemExit(
+                f"Refusing to delete {resolved_mode} because --data-dir ({resolved_data}) is inside it"
+            )
         shutil.rmtree(mode_dir, ignore_errors=True)
         mode_dir.mkdir(parents=True, exist_ok=True)
         print(f"\n[{mode}] Building index...", flush=True)
@@ -682,6 +734,7 @@ def main() -> None:
         ]
         b_res, peak_ssd_mb = _run_subprocess(build_cmd, poll_dir=mode_dir)
         final_mb = b_res["index_ssd_mb"] + b_res["ev_parquet_mb"]
+        peak_ssd_mb = max(peak_ssd_mb, round(final_mb, 1))
         b_res["peak_ssd_mb"] = peak_ssd_mb
         b_res["peak_ssd_delta_mb"] = round(max(0.0, peak_ssd_mb - final_mb), 1)
         print(
@@ -707,6 +760,7 @@ def main() -> None:
             sys.executable, str(Path(__file__).resolve()),
             "--_worker", "train", "--mode", mode, "--mode-dir", str(mode_dir),
             "--data-dir", str(args.data_dir), "--work-dir", str(args.work_dir),
+            "--base-state", args.base_state,
             "--epochs", str(args.epochs), "--steps-per-epoch", str(args.steps_per_epoch),
             "--batch-size", str(args.batch_size), "--device", args.device,
         ]

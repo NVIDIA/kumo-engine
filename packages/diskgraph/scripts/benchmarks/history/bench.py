@@ -282,7 +282,10 @@ def _w_ingest(p: dict[str, Any]) -> dict[str, Any]:
 def _w_iso_versions(p: dict[str, Any]) -> dict[str, Any]:
     import diskgraph
     idx = Path(p["index_dir"]); t0 = time.perf_counter()
-    rep = json.loads(diskgraph.build_versions(str(idx), Path(p["history_path"]).read_text(encoding="utf-8")))
+    kw: dict[str, Any] = {}
+    if p.get("mem_budget_mb") is not None:
+        kw["mem_budget_mb"] = int(p["mem_budget_mb"])
+    rep = json.loads(diskgraph.build_versions(str(idx), Path(p["history_path"]).read_text(encoding="utf-8"), **kw))
     return {"step": "iso_build_versions", "build_versions_s": round(time.perf_counter() - t0, 4),
             "versions_sidecar_mb": mb(dir_size_bytes(idx / "versions")), "index_ssd_mb": mb(dir_size_bytes(idx)), "report": rep}
 
@@ -416,7 +419,8 @@ def _w_oracle(p: dict[str, Any]) -> dict[str, Any]:
         return [{c: v[i] for c, v in cd.items()} for i in range(ft.num_rows)]
 
     eq = lambda a, b: a == b or (isinstance(a, float) and isinstance(b, float) and ((math.isnan(a) and math.isnan(b)) or math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)))
-    matched = total = r_ok = r_tot = 0; cols: list[str] = []
+    req_cols: list[str] = list(p.get("mutated_columns") or [])
+    matched = total = r_ok = r_tot = 0; cols: list[str] = list(req_cols); missing_cols: set[str] = set()
     for s in range(0, len(taus), 1024):
         e = min(s + 1024, len(taus))
         _, vf, _ = _run(ev, vnids[s:e], taus[s:e], vp)
@@ -433,13 +437,20 @@ def _w_oracle(p: dict[str, Any]) -> dict[str, Any]:
             eb_row = ebr[i] if i < len(ebr) else {}
             ev_row = eer[ev_i] if (ev_i is not None and ev_i < len(eer)) else {}
             erow = {**eb_row, **ev_row}
-            if not cols and vrow: cols = [c for c in (p.get("mutated_columns") or []) if c in vrow] or sorted(set(vrow) & set(erow))
+            if not cols and vrow: cols = sorted(set(vrow) & set(erow))
             r_tot += 1
             if vrow is None or not ev_row: total += max(len(cols), 1); continue
+            row_missing = [c for c in req_cols if c not in vrow or c not in erow]
+            if row_missing:
+                missing_cols.update(row_missing)
+                total += len(cols)
+                continue
             ok = all(eq(vrow.get(c), erow.get(c)) for c in cols)
             matched += sum(eq(vrow.get(c), erow.get(c)) for c in cols); total += len(cols); r_ok += int(ok)
-    return {"status": "ok" if (total > 0 and matched == total) else "mismatch", "cell_matched": matched, "cell_total": total,
-            "match_rate": round(matched / total, 6) if total else 0.0, "row_matched": r_ok, "row_total": r_tot, "compared_columns": cols}
+    ok_all = total > 0 and matched == total and not missing_cols
+    return {"status": "ok" if ok_all else "mismatch", "cell_matched": matched, "cell_total": total,
+            "match_rate": round(matched / total, 6) if total else 0.0, "row_matched": r_ok, "row_total": r_tot,
+            "compared_columns": cols, **({"missing_columns": sorted(missing_cols)} if missing_cols else {})}
 
 WORKERS = {"ingest": _w_ingest, "iso_build_versions": _w_iso_versions, "iso_materialize": _w_iso_materialize,
            "full_build": _w_full_build, "sample": _w_sample, "ttgen": _w_ttgen, "train": train_gpu.run_train_worker, "oracle": _w_oracle}
@@ -546,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
                 tot_s, idx_mb, peak_ssd, peak_rss = ing["ingest_s"], ing["index_ssd_mb"], ing["peak_ssd_mb"], ing["peak_rss_mb"]
             elif mode == "versions":
                 ing = run_worker("ingest", {"config_path": str(cfg_p), "index_dir": str(idx_dir)}, jobs_dir, f"{mode}_ing", None, mdir, tmp_dir)
-                iso = run_worker("iso_build_versions", {"index_dir": str(idx_dir), "history_path": str(hist_p)}, jobs_dir, f"{mode}_iso", None, mdir, tmp_dir)
+                iso = run_worker("iso_build_versions", {"index_dir": str(idx_dir), "history_path": str(hist_p), "mem_budget_mb": args.mem_budget_mb}, jobs_dir, f"{mode}_iso", None, mdir, tmp_dir)
                 iso_s, side_mb, idx_mb, tot_s = iso["build_versions_s"], iso["versions_sidecar_mb"], iso["index_ssd_mb"], round(ing["ingest_s"] + iso["build_versions_s"], 4)
                 peak_ssd, peak_rss = max(ing["peak_ssd_mb"], iso["peak_ssd_mb"]), max(ing["peak_rss_mb"], iso["peak_rss_mb"])
             else:
@@ -601,7 +612,7 @@ def main(argv: list[str] | None = None) -> int:
     out_m = Path(args.output_md).resolve() if args.output_md else out_j.with_suffix(".md")
     out_j.parent.mkdir(parents=True, exist_ok=True); out_j.write_text(json.dumps(results, indent=2, default=str), encoding="utf-8"); out_m.write_text(md, encoding="utf-8")
     print("\n" + md + f"[bench] Saved {out_j} and {out_m}", flush=True)
-    return 0
+    return 0 if built else 1
 
 
 if __name__ == "__main__":

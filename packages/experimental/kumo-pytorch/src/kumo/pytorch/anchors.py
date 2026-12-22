@@ -170,8 +170,10 @@ class AnchorTable:
         outside its range. Every role bound to this column, including metadata
         and ``sample_id``, sees the ``int64`` values.
     :param as_of_time: column holding the prediction time. Required when any
-        table in the contract declares a clock and refused, rather than ignored,
-        when none does — see `DataLoaderSpec.requires_anchor_time`.
+        table in the contract declares a clock or when the engine serves
+        temporal history (for example, a history-backed `DiskGraphEngine`),
+        and refused, rather than ignored, otherwise — see
+        `DataLoaderSpec.requires_anchor_time`.
     :param sample_id: column identifying each anchor. Omit to use the anchor's
         position in the table, which is stable because the order is.
     :param split: column to filter on, so one table can hold every split.
@@ -556,10 +558,19 @@ class PositionalAnchors:
 class RequestAnchors(PositionalAnchors):
     """Anchors supplied in code as `SampleRequest` values, in the order given."""
 
-    def __init__(self, requests: Sequence[SampleRequest]) -> None:
+    def __init__(
+        self,
+        requests: Sequence[SampleRequest],
+        *,
+        require_as_of_time: bool = False,
+    ) -> None:
         self._requests = tuple(requests)
         if any(PADDING_KEY in request.metadata for request in self._requests):
             raise ValueError(f"{PADDING_KEY!r} is reserved for the padding marker")
+        if require_as_of_time and any(request.as_of_time is None for request in self._requests):
+            raise ValueError(
+                "as_of_time is required when the DiskGraph engine serves temporal history"
+            )
         super().__init__()
 
     def _row_count(self) -> int:

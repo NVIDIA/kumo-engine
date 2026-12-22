@@ -378,6 +378,8 @@ pub enum ResolvedRowFilterLhs {
         /// the index has no `diskgraph_config.json`.
         semantic_type: Option<String>,
     },
+    /// Virtual `changed_at` timestamp column on a `T__versions` virtual table.
+    VirtualChangedAt,
     /// Sub-traversal path + column index on final destination.
     Remote {
         path: Vec<ResolvedEdge>,
@@ -1181,6 +1183,14 @@ impl<U: UnitSystem> ResolvedPlan<U> {
             .unwrap_or(tau)
     }
 
+    /// Resolve the window end for a single windowed label op at observation time `tau`.
+    /// Falls back to `tau` when the op has no window or its window is out of clock range.
+    pub fn op_window_end(&self, window: Option<&ResolvedWindow<U>>, tau: Abs<U>) -> Abs<U> {
+        window
+            .and_then(|w| w.bounds(tau))
+            .map_or(tau, |(_, end)| end)
+    }
+
     /// Convenience accessor: the primary (slot 0) ENTITY rowpack column index.
     /// Used by all single-entity call sites (PQ path, custom-TT lookup).
     #[inline]
@@ -1698,7 +1708,16 @@ fn resolve_scalar_aggregate<U: UnitSystem>(
     // entity_cols array built in execute_entity.
     let resolved_filter = effective_filter
         .as_ref()
-        .map(|f| resolve_row_filter(f, reader, dst_table, &dst_ctx, entity_col_indices))
+        .map(|f| {
+            resolve_row_filter_with_virtual(
+                f,
+                reader,
+                dst_table,
+                &dst_ctx,
+                entity_col_indices,
+                aggregate.virtual_versions,
+            )
+        })
         .transpose()
         .map_err(|e| e.with_context("resolving aggregate row filter"))?;
 
@@ -1972,7 +1991,16 @@ pub(crate) fn resolve_op<U: UnitSystem>(
             let dst_ctx = dst_table.node_data_decoder().map(|d| d.context().clone());
             let resolved_filter = effective_filter
                 .as_ref()
-                .map(|f| resolve_row_filter(f, reader, &dst_table, &dst_ctx, entity_col_indices))
+                .map(|f| {
+                    resolve_row_filter_with_virtual(
+                        f,
+                        reader,
+                        &dst_table,
+                        &dst_ctx,
+                        entity_col_indices,
+                        virtual_versions,
+                    )
+                })
                 .transpose()
                 .map_err(|e| e.with_context("resolving has_edges row filter"))?;
 
@@ -2358,7 +2386,6 @@ pub fn resolve_table_row_filter(
     resolve_row_filter(filter, reader, table, &ctx, &[])
 }
 
-#[allow(clippy::only_used_in_recursion)]
 fn resolve_row_filter(
     filter: &RowFilter,
     reader: &GraphIndexReader,
@@ -2366,30 +2393,72 @@ fn resolve_row_filter(
     current_ctx: &Option<RowPackContext>,
     entity_col_indices: &[(String, usize)],
 ) -> TTGenResult<ResolvedRowFilter> {
+    resolve_row_filter_with_virtual(
+        filter,
+        reader,
+        current_table,
+        current_ctx,
+        entity_col_indices,
+        false,
+    )
+}
+
+#[allow(clippy::only_used_in_recursion)]
+fn resolve_row_filter_with_virtual(
+    filter: &RowFilter,
+    reader: &GraphIndexReader,
+    current_table: &Arc<TableReader>,
+    current_ctx: &Option<RowPackContext>,
+    entity_col_indices: &[(String, usize)],
+    virtual_versions: bool,
+) -> TTGenResult<ResolvedRowFilter> {
     match filter {
         RowFilter::Compare { lhs, op, rhs } => {
             let resolved_lhs = match lhs {
                 RowFilterLhs::Column(col) => {
-                    let idx = find_col_idx_in_context(current_ctx, col)?;
-                    // Carry the column's semantic type so the filter eval can
-                    // dispatch Contains/NotContains per-token for
-                    // multicategorical (native-list) columns. Mirrors how
-                    // ResolvedColumn.target_semantic_type is sourced from the
-                    // persisted diskgraph_config.json.
-                    let semantic_type = reader
-                        .column_semantic_type(current_table.node_type(), col)
-                        .map(String::from);
-                    if matches!(op, CompareOp::In)
-                        && semantic_type.as_deref() == Some("multicategorical")
-                    {
-                        return Err(TTGenError::InvalidPlan(
-                            "IN requires a scalar left-hand side; use CONTAINS for multicategorical columns"
-                                .to_string(),
-                        ));
-                    }
-                    ResolvedRowFilterLhs::Column {
-                        col_idx: idx,
-                        semantic_type,
+                    if virtual_versions && col == "changed_at" {
+                        match find_col_idx_in_context(current_ctx, col) {
+                            Ok(idx) => {
+                                let semantic_type = reader
+                                    .column_semantic_type(current_table.node_type(), col)
+                                    .map(String::from);
+                                if matches!(op, CompareOp::In)
+                                    && semantic_type.as_deref() == Some("multicategorical")
+                                {
+                                    return Err(TTGenError::InvalidPlan(
+                                        "IN requires a scalar left-hand side; use CONTAINS for multicategorical columns"
+                                            .to_string(),
+                                    ));
+                                }
+                                ResolvedRowFilterLhs::Column {
+                                    col_idx: idx,
+                                    semantic_type,
+                                }
+                            }
+                            Err(_) => ResolvedRowFilterLhs::VirtualChangedAt,
+                        }
+                    } else {
+                        let idx = find_col_idx_in_context(current_ctx, col)?;
+                        // Carry the column's semantic type so the filter eval can
+                        // dispatch Contains/NotContains per-token for
+                        // multicategorical (native-list) columns. Mirrors how
+                        // ResolvedColumn.target_semantic_type is sourced from the
+                        // persisted diskgraph_config.json.
+                        let semantic_type = reader
+                            .column_semantic_type(current_table.node_type(), col)
+                            .map(String::from);
+                        if matches!(op, CompareOp::In)
+                            && semantic_type.as_deref() == Some("multicategorical")
+                        {
+                            return Err(TTGenError::InvalidPlan(
+                                "IN requires a scalar left-hand side; use CONTAINS for multicategorical columns"
+                                    .to_string(),
+                            ));
+                        }
+                        ResolvedRowFilterLhs::Column {
+                            col_idx: idx,
+                            semantic_type,
+                        }
                     }
                 }
                 RowFilterLhs::Remote { path, column } => {
@@ -2448,7 +2517,14 @@ fn resolve_row_filter(
             let resolved = filters
                 .iter()
                 .map(|f| {
-                    resolve_row_filter(f, reader, current_table, current_ctx, entity_col_indices)
+                    resolve_row_filter_with_virtual(
+                        f,
+                        reader,
+                        current_table,
+                        current_ctx,
+                        entity_col_indices,
+                        virtual_versions,
+                    )
                 })
                 .collect::<TTGenResult<Vec<_>>>()?;
             Ok(ResolvedRowFilter::And(resolved))
@@ -2457,13 +2533,27 @@ fn resolve_row_filter(
             let resolved = filters
                 .iter()
                 .map(|f| {
-                    resolve_row_filter(f, reader, current_table, current_ctx, entity_col_indices)
+                    resolve_row_filter_with_virtual(
+                        f,
+                        reader,
+                        current_table,
+                        current_ctx,
+                        entity_col_indices,
+                        virtual_versions,
+                    )
                 })
                 .collect::<TTGenResult<Vec<_>>>()?;
             Ok(ResolvedRowFilter::Or(resolved))
         }
         RowFilter::Not(f) => {
-            let resolved = resolve_row_filter(f, reader, current_table, current_ctx, entity_col_indices)?;
+            let resolved = resolve_row_filter_with_virtual(
+                f,
+                reader,
+                current_table,
+                current_ctx,
+                entity_col_indices,
+                virtual_versions,
+            )?;
             Ok(ResolvedRowFilter::Not(Box::new(resolved)))
         }
     }

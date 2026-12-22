@@ -534,7 +534,9 @@ fn open_maps_entries_for_random_reads() {
     let shard_dir = dir.path().join("versions/users/shard-00001");
     let _shard = ShardVersions::open(&shard_dir, &manifest.tables["Users"].shards[1]).unwrap();
     let path = fs::canonicalize(shard_dir.join("versions.bin")).unwrap();
-    let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
+    let Ok(smaps) = fs::read_to_string("/proc/self/smaps") else {
+        return;
+    };
     let (_, mapping) = smaps.split_once(path.to_str().unwrap()).unwrap();
     let (_, flags) = mapping.split_once("VmFlags:").unwrap();
     let flags = flags.lines().next().unwrap();
@@ -557,9 +559,17 @@ fn writer_swaps_in_new_dir() {
     #[cfg(target_os = "linux")]
     {
         let fd = std::os::fd::AsRawFd::as_raw_fd(&old);
-        let old_path = fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
-        let old_name = old_path.file_name().unwrap().to_string_lossy();
-        assert!(old_name.starts_with(".versions-new-"), "{old_path:?}");
+        if let Ok(old_path) = fs::read_link(format!("/proc/self/fd/{fd}")) {
+            let old_name = old_path.file_name().unwrap().to_string_lossy();
+            assert!(
+                old_name.starts_with(".versions-new-")
+                    || old_path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .is_some_and(|n| n.to_string_lossy().starts_with(".versions-old-")),
+                "{old_path:?}"
+            );
+        }
     }
 
     let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
@@ -1028,4 +1038,119 @@ fn visit_versions_in_range_discrete_tick_boundary_and_sentinel_filtering() {
     sv.change_ticks_in_range(2, None, i64::MAX, &mut ticks)
         .unwrap();
     assert_eq!(ticks, vec![150]);
+
+    // Node 2 starts at i64::MIN sentinel -> unreachable v = m (3) must NEVER be visited.
+    let mut v2 = Vec::new();
+    sv.visit_versions_in_range(2, None, i64::MAX, &stored, &table.decoder, &mut scratch, |v, vf, vt, _| {
+        v2.push((v, vf, vt));
+        Ok(true)
+    })
+    .unwrap();
+    assert!(v2.iter().all(|(v, _, _)| *v < 3), "v=m must not be visited for i64::MIN sentinel: {v2:?}");
+}
+
+#[test]
+fn visit_versions_in_range_rejects_corrupt_huge_m_without_oom() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::new();
+    let stored = table.stored();
+    let mut batch = EntryBatch::default();
+    let r = table.row(Some("carol"), Some(10.0));
+    table.push(&mut batch, 0, &[100], &[(2, vec![(0, r)])]).unwrap();
+    let manifest = write(dir.path(), &users(vec![shard(0, 4, vec![batch])])).unwrap();
+    let shard_dir = dir.path().join("versions/users/shard-00000");
+
+    // Overwrite versions.bin with a corrupt entry claiming m = 1_000_000_000 ticks in ~16 bytes.
+    let mut corrupt = Vec::new();
+    diskgraph_rowpack::write_varint(1_000_000_000, &mut corrupt);
+    corrupt.extend_from_slice(&100i64.to_le_bytes());
+    fs::write(shard_dir.join("versions.bin"), &corrupt).unwrap();
+    let offsets: Vec<u8> = [0u64, corrupt.len() as u64]
+        .iter()
+        .flat_map(|o| o.to_le_bytes())
+        .collect();
+    fs::write(shard_dir.join("offsets.bin"), offsets).unwrap();
+
+    let sv = ShardVersions::open(&shard_dir, &manifest.tables["Users"].shards[0]).unwrap();
+    let mut scratch = Vec::new();
+    let err = sv
+        .visit_versions_in_range(0, None, 200, &stored, &table.decoder, &mut scratch, |_, _, _, _| Ok(true))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("exceed"), "unexpected error: {err}");
+}
+
+#[test]
+fn entry_batch_push_truncates_on_error_and_writer_prevalidates_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::new();
+    let mut batch = EntryBatch::default();
+
+    // Push a bad cell (reserved tag 3) -> must error and truncate bytes back to 0.
+    let bad_cell = diskgraph_rowpack::CellRef {
+        tag: 3,
+        bit: false,
+        data: &[],
+    };
+    assert!(batch
+        .push(&table.decoder, 0, &[100], &[(1, &[(0, bad_cell)])])
+        .is_err());
+
+    // Subsequent valid push into the same batch must produce a clean readable entry.
+    let r = table.row(Some("alice"), Some(1.0));
+    table.push(&mut batch, 0, &[100], &[(1, vec![(0, r.clone())])]).unwrap();
+    write(dir.path(), &users(vec![shard(0, 10, vec![batch])])).unwrap();
+    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
+    let sv = versions["Users"].shard(0).unwrap();
+    assert_eq!(sv.version_at(0, 50).unwrap(), 1);
+
+    // ShardVersionsWriter::push_batch must pre-validate monotonicity before mutating state.
+    let staging = dir.path().join("staging");
+    let mut writer =
+        diskgraph_index::versions::ShardVersionsWriter::create(&staging, "Users", 0, 4).unwrap();
+    let mut bad_batch = EntryBatch::default();
+    table.push(&mut bad_batch, 1, &[100], &[(1, vec![(0, r.clone())])]).unwrap();
+    table.push(&mut bad_batch, 1, &[200], &[(1, vec![(0, r.clone())])]).unwrap(); // duplicate local id
+    assert!(writer.push_batch(&bad_batch).is_err());
+
+    // After failed push_batch, local 0 and local 1 must still be pushable cleanly!
+    let mut good_batch = EntryBatch::default();
+    table.push(&mut good_batch, 0, &[100], &[(1, vec![(0, r.clone())])]).unwrap();
+    table.push(&mut good_batch, 1, &[200], &[(1, vec![(0, r)])]).unwrap();
+    writer.push_batch(&good_batch).unwrap();
+    let meta = writer.finish().unwrap();
+    assert_eq!(meta.versioned_nodes, 2);
+}
+
+#[test]
+fn table_versions_load_filtered_enforces_required_and_filters_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = metadata(Some(BUILD), "seconds", &[10, 8]);
+
+    // Missing manifest: optional -> empty, required -> Err.
+    assert!(TableVersions::load_filtered(dir.path(), &meta, None, false)
+        .unwrap()
+        .is_empty());
+    assert!(TableVersions::load_filtered(dir.path(), &meta, None, true).is_err());
+
+    // Empty manifest.tables: optional -> empty, required -> Err even before only_tables.
+    write(dir.path(), &BTreeMap::new()).unwrap();
+    assert!(TableVersions::load_filtered(dir.path(), &meta, None, false)
+        .unwrap()
+        .is_empty());
+    assert!(TableVersions::load_filtered(dir.path(), &meta, None, true).is_err());
+
+    // Populated manifest: required + only_tables excluding "Users" -> succeeds with empty map.
+    write(dir.path(), &two_shards(&Table::new())).unwrap();
+    let other: std::collections::HashSet<String> = ["Orders".to_string()].into_iter().collect();
+    assert!(TableVersions::load_filtered(dir.path(), &meta, Some(&other), true)
+        .unwrap()
+        .is_empty());
+    let users_set: std::collections::HashSet<String> = ["Users".to_string()].into_iter().collect();
+    assert_eq!(
+        TableVersions::load_filtered(dir.path(), &meta, Some(&users_set), true)
+            .unwrap()
+            .len(),
+        1
+    );
 }

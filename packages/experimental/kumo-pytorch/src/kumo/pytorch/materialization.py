@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import tempfile
 import time
 import warnings
@@ -39,6 +40,7 @@ _VERSIONS_MANIFEST = Path("versions") / "manifest.json"
 _EDGE_VERSIONS_MANIFEST = Path("versions") / "_edges" / "manifest.json"
 _DEFAULT_MAX_VERSIONS_PER_NODE = 50
 _SUPPORTED_REQUIRED_FEATURES = frozenset({"versions/v2", "edge_versions/v1"})
+_HISTORY_TABLE_KINDS = ("audit_log", "snapshots", "scd2")
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:
@@ -105,13 +107,35 @@ def read_versioned_info(root: str | Path) -> tuple[frozenset[str], frozenset[str
     diskgraph = _import_diskgraph()
     diskgraph.versioned_tables_info(str(directory))
 
+    expected_build_id = metadata.get("index_build_id")
+    expected_unit = metadata.get("timestamp_unit", "seconds")
+
+    def _verify_sidecar_header(payload: Mapping[str, Any], manifest_path: Path) -> None:
+        sidecar_build_id = payload.get("base_index_build_id")
+        if expected_build_id is not None and sidecar_build_id != expected_build_id:
+            raise ValueError(
+                f"{manifest_path} base_index_build_id {sidecar_build_id!r} does not match "
+                f"index metadata index_build_id {expected_build_id!r}"
+            )
+        sidecar_unit = payload.get("timestamp_unit")
+        if sidecar_unit != expected_unit:
+            raise ValueError(
+                f"{manifest_path} timestamp_unit {sidecar_unit!r} does not match "
+                f"index metadata timestamp_unit {expected_unit!r}"
+            )
+
     versioned_tables: set[str] = set()
     versions_manifest = directory / _VERSIONS_MANIFEST
     if versions_manifest.is_file():
         payload = _read_json_object(versions_manifest)
+        _verify_sidecar_header(payload, versions_manifest)
         tables = payload.get("tables")
         if not isinstance(tables, Mapping):
             raise ValueError(f"{versions_manifest} must contain a 'tables' object")
+        if "versions/v2" in required_features and not tables:
+            raise ValueError(
+                f"index requires feature 'versions/v2' but {versions_manifest} declares no tables"
+            )
         versioned_tables.update(str(name) for name in tables)
     elif "versions/v2" in required_features:
         raise ValueError(
@@ -122,9 +146,15 @@ def read_versioned_info(root: str | Path) -> tuple[frozenset[str], frozenset[str
     edge_manifest = directory / _EDGE_VERSIONS_MANIFEST
     if edge_manifest.is_file():
         payload = _read_json_object(edge_manifest)
+        _verify_sidecar_header(payload, edge_manifest)
         relations = payload.get("relations")
         if not isinstance(relations, Mapping):
             raise ValueError(f"{edge_manifest} must contain a 'relations' object")
+        if "edge_versions/v1" in required_features and not relations:
+            raise ValueError(
+                f"index requires feature 'edge_versions/v1' but {edge_manifest} "
+                "declares no relations"
+            )
         versioned_relations.update(str(name) for name in relations)
     elif "edge_versions/v1" in required_features:
         raise ValueError(
@@ -164,15 +194,22 @@ def _resolve_history_paths(
     *,
     base_dir: Path | None,
     location: str,
+    require_single_file_per_entry: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     if isinstance(raw_paths, (str, bytes)) or not isinstance(raw_paths, Sequence) or not raw_paths:
         raise ValueError(f"{location} must be a non-empty sequence of local Parquet paths")
     resolved_paths: list[str] = []
     file_records: list[dict[str, Any]] = []
     for entry in raw_paths:
-        if not isinstance(entry, (str, Path)):
-            raise TypeError(f"{location} entries must be str or Path, got {type(entry).__name__}")
-        text = str(entry)
+        if not isinstance(entry, (str, os.PathLike)):
+            raise TypeError(
+                f"{location} entries must be str or PathLike, got {type(entry).__name__}"
+            )
+        text = os.fspath(entry)
+        if not isinstance(text, str):
+            raise TypeError(
+                f"{location} entries must resolve to str paths, got {type(text).__name__}"
+            )
         if "://" in text:
             raise DISKGRAPH_UNSUPPORTED["DG-REMOTE-PARQUET"].error(
                 f"local Parquet paths are required; got {text!r}"
@@ -180,7 +217,13 @@ def _resolve_history_paths(
         candidate = Path(text).expanduser()
         if base_dir is not None and not candidate.is_absolute():
             candidate = base_dir / candidate
-        for path in _local_parquet_files(str(candidate)):
+        matched = _local_parquet_files(str(candidate))
+        if require_single_file_per_entry and len(matched) != 1:
+            raise ValueError(
+                f"{location} entry {text!r} expanded to {len(matched)} files; "
+                "snapshots with 'times' require exactly one Parquet file per path"
+            )
+        for path in matched:
             resolved_paths.append(path)
             stat = Path(path).stat()
             file_records.append(
@@ -194,14 +237,21 @@ def _resolve_history_paths(
 
 
 def _history_payload(
-    history: Mapping[str, Any] | str | Path,
+    history: Mapping[str, Any] | str | os.PathLike[str],
     *,
     history_mode: str,
     allow_mutable_fkeys: bool,
     max_versions_per_node: int | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    if isinstance(history, (str, Path)):
-        history_path = Path(history).resolve()
+    if isinstance(history, (str, os.PathLike)):
+        raw_history_path = os.fspath(history)
+        if not isinstance(raw_history_path, str):
+            raise TypeError("history must be a mapping or a path to a JSON file")
+        if "://" in raw_history_path:
+            raise DISKGRAPH_UNSUPPORTED["DG-REMOTE-PARQUET"].error(
+                f"local history JSON path is required; got {raw_history_path!r}"
+            )
+        history_path = Path(raw_history_path).expanduser().resolve()
         raw_spec = _read_json_object(history_path)
         base_dir: Path | None = history_path.parent
     elif isinstance(history, Mapping):
@@ -244,13 +294,13 @@ def _history_payload(
             if not isinstance(table_history, Mapping):
                 raise ValueError(f"history.tables.{table_name} must be an object")
             entry = dict(table_history)
-            has_audit = entry.get("audit_log") is not None
-            has_snapshots = entry.get("snapshots") is not None
-            if has_audit == has_snapshots:
+            present_kinds = [kind for kind in _HISTORY_TABLE_KINDS if entry.get(kind) is not None]
+            if len(present_kinds) != 1:
                 raise ValueError(
-                    f"history.tables.{table_name} needs exactly one of 'audit_log' or 'snapshots'"
+                    f"history.tables.{table_name} needs exactly one of "
+                    "'audit_log', 'snapshots', or 'scd2'"
                 )
-            kind = "audit_log" if has_audit else "snapshots"
+            kind = present_kinds[0]
             if not isinstance(entry[kind], Mapping):
                 raise ValueError(f"history.tables.{table_name}.{kind} must be an object")
             sub = dict(entry[kind])
@@ -258,6 +308,9 @@ def _history_payload(
                 sub.get("paths"),
                 base_dir=base_dir,
                 location=f"history.tables.{table_name}.{kind}.paths",
+                require_single_file_per_entry=(
+                    kind == "snapshots" and sub.get("times") is not None
+                ),
             )
             sub["paths"] = expanded
             entry[kind] = sub
@@ -330,7 +383,7 @@ def ensure_diskgraph_index(
     dataset_name: str = "default",
     column_stats: tuple[Sequence[StatRequest], Sequence[int | None]] | None = None,
     index_build_id: str | None = None,
-    history: Mapping[str, Any] | str | Path | None = None,
+    history: Mapping[str, Any] | str | os.PathLike[str] | None = None,
     history_mode: str = "versions",
     allow_mutable_fkeys: bool = False,
     max_versions_per_node: int | None = _DEFAULT_MAX_VERSIONS_PER_NODE,

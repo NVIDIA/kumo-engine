@@ -19,8 +19,108 @@ from typing import Any, Dict, List, Optional, Tuple
 
 INDEX_METADATA_FILENAME = "index_metadata.json"
 INDEX_METADATA_V2_FILENAME = "index_metadata.v2.json"
+_V2_SHARED_METADATA_FIELDS = (
+    "index_build_id",
+    "timestamp_unit",
+    "required_features",
+)
 
 EdgeType = Tuple[str, str, str]
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Invalid JSON in DiskGraph metadata {path}: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Expected JSON object in DiskGraph metadata {path}, "
+            f"got {type(data).__name__}"
+        )
+    return data
+
+
+def _is_v2_stub(meta: dict[str, Any]) -> bool:
+    return (
+        meta.get("format_version") == 2
+        and meta.get("metadata_file") == INDEX_METADATA_V2_FILENAME
+    )
+
+
+def _validate_and_load_index_metadata(
+    index_path: str | Path,
+) -> tuple[Path, dict[str, Any] | None]:
+    """Validate ``index_metadata.json`` and ``index_metadata.v2.json`` pairing.
+
+    Fails closed on orphan v2 files, missing v2 companions, malformed v2 stubs,
+    or mismatches between shared stub/v2 fields (``index_build_id``,
+    ``timestamp_unit``, ``required_features``).
+    """
+    root = Path(index_path)
+    v1 = root / INDEX_METADATA_FILENAME
+    v2 = root / INDEX_METADATA_V2_FILENAME
+
+    try:
+        v1_meta = _read_json_object(v1)
+    except FileNotFoundError:
+        if v2.is_file():
+            raise ValueError(
+                f"Orphan {INDEX_METADATA_V2_FILENAME} at {v2}: "
+                f"missing matching v2 stub {v1}"
+            ) from None
+        return v1, None
+
+    format_version = v1_meta.get("format_version")
+    metadata_file = v1_meta.get("metadata_file")
+    if not _is_v2_stub(v1_meta):
+        if format_version == 2 or metadata_file is not None:
+            raise ValueError(
+                f"Malformed v2 metadata stub at {v1}: expected "
+                f"format_version=2 and metadata_file={INDEX_METADATA_V2_FILENAME!r}, "
+                f"got format_version={format_version!r}, "
+                f"metadata_file={metadata_file!r}"
+            )
+        if v2.is_file():
+            raise ValueError(
+                f"Orphan {INDEX_METADATA_V2_FILENAME} at {v2}: "
+                f"{v1} is not a matching v2 metadata stub"
+            )
+        return v1, v1_meta
+
+    try:
+        v2_meta = _read_json_object(v2)
+    except FileNotFoundError:
+        raise ValueError(
+            f"v2 metadata stub at {v1} references missing companion {v2}"
+        ) from None
+    for field_name in _V2_SHARED_METADATA_FIELDS:
+        stub_val = v1_meta.get(field_name)
+        v2_val = v2_meta.get(field_name)
+        if field_name == "required_features":
+            if stub_val is not None and not isinstance(stub_val, list):
+                raise ValueError(
+                    f"Malformed 'required_features' in {v1}: expected list"
+                )
+            if v2_val is not None and not isinstance(v2_val, list):
+                raise ValueError(
+                    f"Malformed 'required_features' in {v2}: expected list"
+                )
+            stub_cmp = [] if stub_val is None else stub_val
+            v2_cmp = [] if v2_val is None else v2_val
+        else:
+            stub_cmp = stub_val
+            v2_cmp = v2_val
+        if stub_cmp != v2_cmp:
+            raise ValueError(
+                f"Inconsistent DiskGraph v2 metadata between {v1} and {v2} "
+                f"for {field_name!r}: stub has {stub_val!r}, v2 has {v2_val!r}"
+            )
+    return v2, v2_meta
 
 
 def resolve_index_metadata_path(index_path: str | Path) -> Path:
@@ -28,21 +128,21 @@ def resolve_index_metadata_path(index_path: str | Path) -> Path:
 
     Versioned DiskGraph indexes write full ``DatasetMetadata`` to
     ``index_metadata.v2.json`` and leave a fail-closed v2 stub in
-    ``index_metadata.json``. Prefer ``index_metadata.v2.json`` when present,
-    else fall back to ``index_metadata.json``.
+    ``index_metadata.json``. Validates v2 stub/companion consistency and raises
+    ``ValueError`` on missing companions, orphan v2 files, or field mismatches.
     """
-    root = Path(index_path)
-    v2 = root / INDEX_METADATA_V2_FILENAME
-    if v2.is_file():
-        return v2
-    return root / INDEX_METADATA_FILENAME
+    meta_path, _ = _validate_and_load_index_metadata(index_path)
+    return meta_path
 
 
 def read_index_metadata_dict(index_path: str | Path) -> dict[str, Any]:
-    """Read the authoritative DiskGraph index metadata JSON dict from ``index_path``."""
-    meta_path = resolve_index_metadata_path(index_path)
-    with open(meta_path) as f:
-        return json.load(f)
+    """Read and validate the authoritative DiskGraph index metadata JSON dict."""
+    meta_path, meta = _validate_and_load_index_metadata(index_path)
+    if meta is None:
+        raise FileNotFoundError(
+            f"No DiskGraph index metadata found at {meta_path}"
+        )
+    return meta
 
 
 @dataclass

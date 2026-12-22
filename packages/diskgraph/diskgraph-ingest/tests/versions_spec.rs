@@ -106,3 +106,66 @@ fn report_counts_refusals_and_keeps_five_samples() {
     let err = VersionsGateError(report);
     assert!(err.to_string().contains("(7)"), "{err}");
 }
+
+#[test]
+fn history_spec_validate_enforced_at_all_entry_points() {
+    use std::collections::BTreeMap;
+    use diskgraph_ingest::graph_config::GraphConfig;
+    use diskgraph_ingest::versions::{
+        build_versions_with_options, materialize_event_tables, precheck_history,
+        read_and_gate_with_options, AuditLogSpec, EventTableOptions, TableHistory,
+        UnifiedAuditLogSpec, VersionsOptions,
+    };
+
+    let empty = HistorySpec {
+        tables: BTreeMap::new(),
+        audit_log: None,
+    };
+    assert!(empty.validate().is_err());
+
+    let audit = AuditLogSpec {
+        paths: vec!["a.parquet".to_string()],
+        table: Some("tbl".to_string()),
+        key: "id".to_string(),
+        column: "col".to_string(),
+        old_value: "old".to_string(),
+        new_value: "new".to_string(),
+        changed_at: "at".to_string(),
+        ignore_unknown_tables: false,
+    };
+    let unified = UnifiedAuditLogSpec {
+        paths: vec!["a.parquet".to_string()],
+        table_column: "tbl".to_string(),
+        key: "id".to_string(),
+        column: "col".to_string(),
+        old_value: "old".to_string(),
+        new_value: "new".to_string(),
+        changed_at: "at".to_string(),
+        ignore_unknown_tables: false,
+    };
+    let both = HistorySpec {
+        tables: BTreeMap::from([("users".to_string(), TableHistory::AuditLog(audit))]),
+        audit_log: Some(unified),
+    };
+    assert!(both.validate().is_err());
+
+    let cfg: GraphConfig = serde_json::from_value(json!({
+        "dataset_name": "d",
+        "timestamp_unit": "seconds",
+        "num_shards": 1,
+        "tables": [{
+            "name": "users",
+            "primary_key": "id",
+            "columns": [{"name": "id", "ingested_dtype": "int64"}],
+            "source": {"type": "parquet", "paths": ["u.parquet"]}
+        }]
+    }))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for bad in [&empty, &both] {
+        assert!(precheck_history(&cfg, bad).is_err());
+        assert!(read_and_gate_with_options(dir.path(), bad, &VersionsOptions::default()).is_err());
+        assert!(build_versions_with_options(dir.path(), bad, &VersionsOptions::default()).is_err());
+        assert!(materialize_event_tables(&cfg, bad, &dir.path().join("ev"), &EventTableOptions::default()).is_err());
+    }
+}

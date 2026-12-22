@@ -176,8 +176,8 @@ pub(super) fn cell_values_equal_at_clock(a: &CellValue, b: &CellValue, clock: Ti
     }
 }
 
-pub(super) fn value_ref_to_cell_value(v: ValueRef<'_>, clock: TimeUnit) -> CellValue {
-    match v {
+pub(super) fn value_ref_to_cell_value(v: ValueRef<'_>, clock: TimeUnit) -> Result<CellValue> {
+    Ok(match v {
         ValueRef::Null => CellValue::Null,
         ValueRef::Int64(x) => CellValue::Int64(x),
         ValueRef::Int32(x) => CellValue::Int64(i64::from(x)),
@@ -193,7 +193,12 @@ pub(super) fn value_ref_to_cell_value(v: ValueRef<'_>, clock: TimeUnit) -> CellV
         ValueRef::Ip(b) => CellValue::Utf8(format_ip(&b)),
         ValueRef::Date(d) => CellValue::Date32(d),
         ValueRef::Timestamp(ticks) => {
-            CellValue::TimestampNs(ticks.saturating_mul(clock.tick_nanos()))
+            let ns = ticks.checked_mul(clock.tick_nanos()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "timestamp ticks {ticks} in {clock:?} overflows i64 nanosecond range"
+                )
+            })?;
+            CellValue::TimestampNs(ns)
         }
         ValueRef::Decimal128(d) => CellValue::Decimal128(d),
         ValueRef::Decimal256(d) => CellValue::Decimal256(d),
@@ -204,7 +209,7 @@ pub(super) fn value_ref_to_cell_value(v: ValueRef<'_>, clock: TimeUnit) -> CellV
         ValueRef::Int32Array(xs) => CellValue::Int64List(xs.iter().map(|&x| i64::from(x)).collect()),
         ValueRef::Int64Array(xs) => CellValue::Int64List(xs.to_vec()),
         ValueRef::StringArray(xs) => CellValue::Utf8List(xs.iter().map(|s| (*s).to_string()).collect()),
-    }
+    })
 }
 
 pub(super) fn cell_value_to_array1(
@@ -379,7 +384,7 @@ pub(super) fn parse_audit_string(
             let delim = col.multicategorical_delimiter.as_deref().unwrap_or(",");
             parse_string_list(s, delim)
                 .map(CellValue::Utf8List)
-                .ok_or_else(bad)
+                .map_err(|_| bad())
         }
         IngestedType::Bytes => Ok(CellValue::Binary(s.as_bytes().to_vec())),
         // Delegate complex string formats to RowAccess so parsing matches DiskGraph ingest.
@@ -453,37 +458,33 @@ fn parse_i64_list(s: &str, dtype: &IngestedType) -> Option<Vec<i64>> {
     }).collect()
 }
 
-fn parse_string_list(s: &str, delim: &str) -> Option<Vec<String>> {
+fn parse_string_list(s: &str, delim: &str) -> std::result::Result<Vec<String>, String> {
     let trimmed = s.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed) {
-            return Some(parsed);
-        }
+    if trimmed.starts_with('[') {
+        return serde_json::from_str::<Vec<String>>(trimmed)
+            .map_err(|e| format!("invalid JSON string list: {e}"));
     }
-    let inner = strip_brackets(trimmed);
-    if inner.is_empty() {
-        return Some(Vec::new());
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
     }
     if delim.is_empty() {
-        return Some(vec![inner.to_string()]);
+        return Ok(vec![trimmed.to_string()]);
     }
-    Some(
-        inner
-            .split(delim)
-            .filter_map(|item| {
-                let t = item.trim();
-                if t.is_empty() {
-                    return None;
-                }
-                let unquoted = t
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .or_else(|| t.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                    .unwrap_or(t);
-                Some(unquoted.to_string())
-            })
-            .collect(),
-    )
+    Ok(trimmed
+        .split(delim)
+        .filter_map(|item| {
+            let t = item.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let unquoted = t
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| t.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(t);
+            Some(unquoted.to_string())
+        })
+        .collect())
 }
 
 enum ColumnBuilder {
@@ -999,5 +1000,42 @@ pub(super) fn read_cell_value_bin<R: Read>(r: &mut R) -> io::Result<CellValue> {
         14 => read_list!(Int64List, |r| read_arr(r).map(i64::from_le_bytes)),
         15 => read_list!(Utf8List, read_utf8),
         other => Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid cell value tag {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diskgraph_core::time::TimeUnit;
+    use diskgraph_rowpack::ValueRef;
+
+    #[test]
+    fn parse_string_list_strictly_rejects_malformed_or_non_string_json_arrays() {
+        assert_eq!(
+            parse_string_list(r#"["a", "b"]"#, ",").unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(parse_string_list("[1, 2]", ",").is_err());
+        assert!(parse_string_list("[not valid json", ",").is_err());
+        assert_eq!(
+            parse_string_list("a|b|c", "|").unwrap(),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn value_ref_to_cell_value_rejects_timestamp_overflow() {
+        // Year ~3000 in seconds overflows i64 nanoseconds (max ~2262).
+        let huge_secs: i64 = 10_000_000_000;
+        assert!(value_ref_to_cell_value(
+            ValueRef::Timestamp(huge_secs),
+            TimeUnit::Seconds
+        )
+        .is_err());
+        // Normal timestamp converts cleanly.
+        assert!(matches!(
+            value_ref_to_cell_value(ValueRef::Timestamp(1_700_000_000), TimeUnit::Seconds).unwrap(),
+            CellValue::TimestampNs(v) if v == 1_700_000_000 * 1_000_000_000
+        ));
     }
 }

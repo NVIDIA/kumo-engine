@@ -567,7 +567,10 @@ def request_batches(
 
     if not requests:
         return
-    anchors = RequestAnchors(requests)
+    anchors = RequestAnchors(
+        requests,
+        require_as_of_time=bool(getattr(assembler._source, "has_history", False)),
+    )
     chosen = list(
         padded_positions(
             anchors.order(

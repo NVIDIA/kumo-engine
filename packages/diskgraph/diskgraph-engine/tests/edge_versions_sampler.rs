@@ -516,6 +516,49 @@ fn engine_load_refuses_edge_versioned_index() {
 }
 
 #[test]
+fn engine_load_refuses_v2_required_features_without_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = diskgraph_core::metadata::DatasetMetadata {
+        dataset_name: "test".into(),
+        index_build_id: Some("b1".into()),
+        parent_index_build_id: None,
+        timestamp_unit: diskgraph_core::time::TimeUnit::Seconds,
+        required_features: vec![diskgraph_core::metadata::FEATURE_VERSIONS_V2.into()],
+        node_types: vec![],
+        edge_relations: vec![],
+    };
+    std::fs::write(
+        dir.path().join(diskgraph_core::metadata::INDEX_METADATA_V2_FILENAME),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(diskgraph_core::metadata::INDEX_METADATA_FILENAME),
+        serde_json::to_vec(&diskgraph_core::metadata::v2_metadata_stub_json(&meta)).unwrap(),
+    )
+    .unwrap();
+    let err = DiskGraphEngine::load(dir.path(), Some(7), Some(1))
+        .err()
+        .expect("expected required_features refusal");
+    assert!(
+        matches!(err, EngineError::InvalidRequest(_)) && err.to_string().contains("requires features"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn zero_fanout_does_not_require_anchor_on_versioned_edges() {
+    let fx = EdgeVersionsFixture::new();
+    for fused in [true, false] {
+        for (seed_type, rel) in [("orders", "orders_to_users"), ("users", "users_to_orders")] {
+            let plan = plan_layers(&[(rel, 0, SamplingMode::TemporalMostRecent)]);
+            fx.sample_plan(seed_type, 0, None, &plan, fused)
+                .unwrap_or_else(|e| panic!("fanout=0 on {rel} fused={fused} should succeed without anchor: {e}"));
+        }
+    }
+}
+
+#[test]
 fn engine_from_reader_supports_open_subset_with_edge_versions() {
     let fx = EdgeVersionsFixture::new();
     let meta_path = fx.root.join("index_metadata.json");

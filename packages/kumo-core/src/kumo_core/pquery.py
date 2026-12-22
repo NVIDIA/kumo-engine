@@ -557,6 +557,27 @@ def add_virtual_versions_tables(
                             key=lambda key: (key.table_name, key.col_name),
                         ))))
 
+        copied_col_names = {
+            col.name for col in virtual_cols
+            if col.name not in (pk_name, "changed_at")
+        }
+        for index, group in enumerate(col_groups):
+            if base_key in group.columns:
+                continue
+            additions = [
+                ColumnKey(virtual_name, col_name)
+                for col_name in sorted(copied_col_names)
+                if (ColumnKey(table_name, col_name) in group.columns
+                    and ColumnKey(virtual_name, col_name) not in group.columns)
+            ]
+            if additions:
+                col_groups[index] = ColumnKeyGroup(
+                    tuple(
+                        sorted(
+                            (*group.columns, *additions),
+                            key=lambda key: (key.table_name, key.col_name),
+                        )))
+
     return GraphDefinition(tables=tables, col_groups=col_groups)
 
 
@@ -788,9 +809,14 @@ def _task_type(
     physical_tables = {table.name for table in graph.tables}
     target_table = (split_column_fqn(target_fqn)[0]
                     if target_fqn is not None and target_name != "*" else None)
-    foreign_key = (graph.foreign_key(target_fqn)
-                   if target_table is not None and target_table in physical_tables
-                   else None)
+    foreign_key = None
+    if target_table is not None and target_name != "*":
+        if target_table in physical_tables:
+            foreign_key = graph.foreign_key(target_fqn)
+        elif target_table.endswith("__versions"):
+            base_table = target_table[:-len("__versions")]
+            if base_table in physical_tables:
+                foreign_key = graph.foreign_key(f"{base_table}.{target_name}")
     aggregation_target_dtype = None
     if target_table is not None and target_name != "*":
         if target_table in physical_tables:
@@ -849,8 +875,13 @@ def parse_and_validate_query(
             table.time_column is not None or table.end_time_column is not None
             for table in native_graph.tables
         )
+        referenced_tables = {
+            fqn.split(".", 1)[0]
+            for fqn in parsed.all_query_columns
+            if "." in fqn
+        }
         references_virtual = any(
-            f"{table_name}__versions" in query_string
+            f"{table_name}__versions" in referenced_tables
             for table_name in virtual_versions
         )
         if graph_is_temporal or references_virtual:

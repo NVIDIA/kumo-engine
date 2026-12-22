@@ -650,6 +650,9 @@ pub fn read_varint(input: &mut &[u8]) -> Result<u64> {
     while idx < input.len() {
         let byte = input[idx];
         idx += 1;
+        if shift == 63 && byte > 1 {
+            return Err(anyhow!("varint overflow"));
+        }
         value |= ((byte & 0x7f) as u64) << shift;
         if (byte & 0x80) == 0 {
             *input = &input[idx..];
@@ -670,6 +673,9 @@ fn read_varint_u128(input: &mut &[u8]) -> Result<u128> {
     while idx < input.len() {
         let byte = input[idx];
         idx += 1;
+        if shift == 126 && byte > 3 {
+            return Err(anyhow!("varint overflow"));
+        }
         value |= ((byte & 0x7f) as u128) << shift;
         if (byte & 0x80) == 0 {
             *input = &input[idx..];
@@ -5635,6 +5641,9 @@ impl RowPackDecoder {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         self.check_cell_columns([column])?;
+        if let Some(cell) = cells.iter().find(|cell| cell.tag > 2) {
+            return Err(anyhow!("rowpack invalid tag {}", cell.tag));
+        }
         let mut tags = BitWriterRef::new(out);
         for cell in cells {
             tags.write_bits(cell.tag, 2);
@@ -5759,6 +5768,9 @@ impl RowPackDecoder {
         bool_idx: &mut usize,
         data: &mut &'a [u8],
     ) -> Result<CellRef<'a>> {
+        if tag > 2 {
+            return Err(anyhow!("rowpack invalid tag {tag}"));
+        }
         let col = &self.ctx.columns[column];
         let value = *data;
         let mut bit = false;

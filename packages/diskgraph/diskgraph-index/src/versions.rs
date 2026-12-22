@@ -6,13 +6,13 @@ use crate::builder::shard_node_count;
 use crate::graph::{sync_directory, sync_file_len};
 use crate::reader::advise_random;
 use anyhow::{anyhow, ensure, Context, Result};
-use diskgraph_core::metadata::DatasetMetadata;
+use diskgraph_core::metadata::{DatasetMetadata, FEATURE_VERSIONS_V2};
 use diskgraph_core::time::TimeUnit;
 use diskgraph_rowpack::{read_varint, write_varint, CellRef, RowPackDecoder};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use tempfile::TempDir;
 pub const VERSIONS_DIR: &str = "versions";
 pub const VERSIONS_MANIFEST_FILENAME: &str = "manifest.json";
 pub const VOCAB_FILENAME: &str = "vocab.json";
-const VERSIONS_FORMAT_VERSION: u32 = 2;
+pub const VERSIONS_FORMAT_VERSION: u32 = 2;
 const HAS_VERSIONS_FILENAME: &str = "has_versions.bin";
 const OFFSETS_FILENAME: &str = "offsets.bin";
 const ENTRIES_FILENAME: &str = "versions.bin";
@@ -98,6 +98,7 @@ impl EntryBatch {
                 }),
             "local id {local} needs strictly ascending ticks, and series in strictly ascending column order with strictly ascending tick indexes below {m}"
         );
+        let orig_len = self.bytes.len();
         write_varint(m as u64, &mut self.bytes);
         self.bytes.extend_from_slice(&ticks[m - 1].to_le_bytes());
         for pair in ticks.windows(2).rev() {
@@ -120,7 +121,10 @@ impl EntryBatch {
                 self.bytes[bits + bit / 8] |= 1 << (bit % 8);
                 cells.push(cell);
             }
-            decoder.write_cells(column, &cells, &mut self.bytes)?;
+            if let Err(err) = decoder.write_cells(column, &cells, &mut self.bytes) {
+                self.bytes.truncate(orig_len);
+                return Err(err);
+            }
         }
         self.entries.push((local, self.bytes.len()));
         self.versions += m as u64;
@@ -231,13 +235,17 @@ impl ShardVersionsWriter {
     }
 
     pub fn push_batch(&mut self, batch: &EntryBatch) -> Result<()> {
-        for &(local, end) in &batch.entries {
+        let mut expected_next = self.next_local;
+        for &(local, _) in &batch.entries {
             ensure!(
-                local >= self.next_local && local < self.nodes,
+                local >= expected_next && local < self.nodes,
                 "shard {} local id {local} needs an ascending id below {} nodes",
                 self.shard,
                 self.nodes
             );
+            expected_next = local + 1;
+        }
+        for &(local, end) in &batch.entries {
             self.bits[(local / 8) as usize] |= 1 << (local % 8);
             self.offsets
                 .write_all(&(self.offset + end as u64).to_le_bytes())?;
@@ -345,7 +353,15 @@ pub fn publish_staged_versions(
     };
     if let Err(error) = fs::rename(staging.path(), &target) {
         if had_old {
-            let _ = fs::rename(&old, &target);
+            if let Err(rollback_err) = fs::rename(&old, &target) {
+                let kept = retired.keep();
+                return Err(error).context(format!(
+                    "publish {}; rollback of previous versions also failed ({rollback_err}); \
+                     previous versions preserved at {}",
+                    target.display(),
+                    kept.display()
+                ));
+            }
         }
         return Err(error).context(format!("publish {}", target.display()));
     }
@@ -701,6 +717,11 @@ impl ShardVersions {
         let context = || format!("local id {local} has a bad version entry");
         let (m, newest_tick) = read_head(&mut entry).with_context(context)?;
         let m_usize = m as usize;
+        ensure!(
+            m_usize - 1 <= entry.len(),
+            "local id {local} has a bad version entry: {m} ticks exceed {} remaining bytes",
+            entry.len()
+        );
 
         const INLINE_TICKS: usize = 32;
         let mut inline_ticks = [0i64; INLINE_TICKS];
@@ -748,7 +769,7 @@ impl ShardVersions {
 
         // v = m: (-inf, ticks[0]) == (-inf, desc_ticks[m - 1])
         let oldest_tick = desc_ticks[m_usize - 1];
-        if lo_inclusive.map_or(true, |l| oldest_tick > l) {
+        if oldest_tick > i64::MIN && lo_inclusive.map_or(true, |l| oldest_tick > l) {
             scratch.clear();
             splice_series(decoder, entry, m, m, base, scratch)
                 .with_context(|| format!("local id {local} has no readable version {m}"))?;
@@ -948,11 +969,29 @@ impl TableVersions {
     }
 
     pub fn load_all(root: &Path, metadata: &DatasetMetadata) -> Result<HashMap<String, Self>> {
+        Self::load_filtered(root, metadata, None, false)
+    }
+
+    pub fn load_filtered(
+        root: &Path,
+        metadata: &DatasetMetadata,
+        only_tables: Option<&HashSet<String>>,
+        required: bool,
+    ) -> Result<HashMap<String, Self>> {
         let versions_dir = root.join(VERSIONS_DIR);
         let path = versions_dir.join(VERSIONS_MANIFEST_FILENAME);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if required {
+                    return Err(anyhow!(
+                        "index requires feature '{}' but {} is missing; refusing to serve latest-only values",
+                        FEATURE_VERSIONS_V2,
+                        path.display()
+                    ));
+                }
+                return Ok(HashMap::new());
+            }
             Err(error) => return Err(error).context(format!("read {}", path.display())),
         };
         let manifest: VersionsManifest =
@@ -968,8 +1007,21 @@ impl TableVersions {
             metadata.index_build_id,
             metadata.timestamp_unit
         );
+        if required {
+            ensure!(
+                !manifest.tables.is_empty(),
+                "index requires feature '{}' but {} declares no versioned tables",
+                FEATURE_VERSIONS_V2,
+                path.display()
+            );
+        }
         let mut tables = HashMap::new();
         for (name, table) in manifest.tables {
+            if let Some(only) = only_tables {
+                if !only.contains(&name) {
+                    continue;
+                }
+            }
             let node_type = metadata
                 .node_types
                 .iter()

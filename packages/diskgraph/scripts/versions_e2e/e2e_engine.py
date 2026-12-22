@@ -87,10 +87,11 @@ class Run:
         self.ctx = ctx
         self.index_dir = index_dir
         self.checks = []
+        self.finished = False
 
     def summary(self, running=None):
         return {
-            "ok": running is None and not any(check.failed() for check in self.checks),
+            "ok": self.finished and running is None and not any(check.failed() for check in self.checks),
             "running": running,
             "fixture": self.ctx.fixture,
             "versions_report": self.ctx.report,
@@ -765,6 +766,8 @@ def main():
             for fused in (True, False):
                 run.check(f"sampler.users_far_taus.0hop.{'fused' if fused else 'nonfused'}",
                           check_instances, ctx, "users", far, plans["0hop"], fused)
+    run.finished = True
+    run.save()
     summary = run.summary()
     print(json.dumps(summary, default=str))
     sys.exit(0 if summary["ok"] else 1)

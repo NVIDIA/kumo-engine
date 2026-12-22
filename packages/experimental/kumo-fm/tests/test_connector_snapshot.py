@@ -133,8 +133,11 @@ def test_example_build_index_and_load_batch_without_sdm(tmp_path, monkeypatch):
 
     batch = build_index_and_load_batch(tmp_path / "example")
     indexes = sorted((tmp_path / "example/producer/indexes").iterdir())
+    assert len(indexes) == 1
+    index_hashes = inventory(indexes[0])
     second = build_index_and_load_batch(tmp_path / "example")
     assert sorted((tmp_path / "example/producer/indexes").iterdir()) == indexes
+    assert inventory(indexes[0]) == index_hashes
     for candidate in (batch, second):
         arrays, _ = assert_payload_matches_tables(candidate)
         wire = json.loads(arrays)
@@ -179,8 +182,10 @@ def test_snapshot_projects_fm_columns_and_widens_numeric_features(tmp_path):
                                                 strategy="recent"),))
         sample = api.SampleSpec(entity=api.EntitySpec("users"), targets={"next": target},
                                 neighborhoods={"history": api.NeighborhoodSpec((layer,))})
-        for features in ({"users": [], "events": []},
-                         {"users": (name for name in ("age", "score")), "events": []}):
+        for features, expect_projected in (
+            ({"users": [], "events": []}, False),
+            ({"users": (name for name in ("age", "score")), "events": []}, True),
+        ):
             with fm.prepare(engine=engine, sample=sample, target="next", task="regression",
                             features=features) as loader:
                 batch = loader.load(context=fm.Context(pairs=[(7, at(15))]),
@@ -190,7 +195,8 @@ def test_snapshot_projects_fm_columns_and_widens_numeric_features(tmp_path):
             users = tables["related_tables"]["users"]
             assert "unused" not in users.column_names
             assert "unrelated" not in tables["related_tables"]
-            if "age" in users.column_names:
+            if expect_projected:
+                assert users.column_names == ["instance_id", "id", "age", "score"]
                 assert users["age"].type == pa.int64()
                 assert users["score"].type == pa.float64()
                 assert users["age"].to_pylist() == [42]
@@ -229,6 +235,15 @@ def test_repeated_loads_keep_anchors_in_memory_and_tasks_in_captured_root(tmp_pa
         system_temp.mkdir()
         monkeypatch.setattr(tempfile, "tempdir", str(system_temp))
         kumo.configure(scratch_dir=tmp_path / "other")
+        ingest = diskgraph.ingest
+        task_paths = []
+
+        def tracked_ingest(*args, **kwargs):
+            task_paths.append(Path(args[1]))
+            assert Path(args[1]).parent == root / "tasks" / engine.index_build_id
+            return ingest(*args, **kwargs)
+
+        monkeypatch.setattr(diskgraph, "ingest", tracked_ingest)
         context_ids, query_ids = [9007199254740993, -11], [-9007199254740993, 0]
         context = fm.Context(pairs=[(entity, at(15), identifier) for identifier in context_ids])
         query = fm.Query(pairs=[(entity, at(40), identifier) for identifier in query_ids])
@@ -244,6 +259,8 @@ def test_repeated_loads_keep_anchors_in_memory_and_tasks_in_captured_root(tmp_pa
                 assert instances["__fm_anchor"].to_pylist() == [at(15), at(15)]
                 assert instances["__fm_target"].to_pylist() == [1.0, 1.0]
                 assert batch.tables("predict")["instance_table"]["instance_id"].to_pylist() == query_ids
+        assert task_paths
+        assert all(path.parent == root / "tasks" / engine.index_build_id for path in task_paths)
         assert not list(system_temp.iterdir())
     finally:
         kumo.configure(scratch_dir=previous)

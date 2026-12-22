@@ -370,6 +370,7 @@ class ArtifactRepository:
             OSError: Native files or metadata cannot be read or published.
         """
         from kumo_core.io.json import to_json_dict
+        from kumo_core.pquery import validate_history_semantics
         from kumo_core.training.export import read_spec
 
         if (
@@ -385,6 +386,9 @@ class ArtifactRepository:
         for stage in spec["split_stages"]:
             stage["parts"] = native["task_dataset"]["stages"][stage["key"]]["parts"]
         provenance = table.manifest
+        history_semantics = validate_history_semantics(
+            getattr(table, "history_semantics", "window_end")
+        )
         return self._publish_native(
             "ingested_training_table",
             tt_id,
@@ -394,6 +398,7 @@ class ArtifactRepository:
                 "query": table.query,
                 "required_stages": table.required_stages,
                 "generation_plan": to_json_dict(table.generation_plan),
+                "history_semantics": history_semantics,
                 "snapshot": asdict(snapshot.artifact_handle),
                 "rows": asdict(table.artifact_handle),
                 "index_build_id": _build_id(snapshot.index_path),
@@ -556,6 +561,19 @@ class ArtifactRepository:
                 "Ingested training table belongs to a different snapshot build."
             )
         directory = self._install_extension(handle, native_snapshot, local, manifest)
+        from kumo_core.pquery import validate_history_semantics
+
+        stored_manifest = (
+            None
+            if metadata.get("provenance") is None
+            else TrainingTableManifest.from_dict(metadata["provenance"])
+        )
+        raw_history_semantics = metadata.get("history_semantics")
+        if raw_history_semantics is None and stored_manifest is not None:
+            raw_history_semantics = stored_manifest.history_semantics
+        history_semantics = validate_history_semantics(
+            "window_end" if raw_history_semantics is None else raw_history_semantics
+        )
         table = TrainingTable(
             query=metadata["query"],
             staging_dir=directory,
@@ -566,13 +584,10 @@ class ArtifactRepository:
                 metadata["generation_plan"], TrainingTableGenerationPlan
             ),
             id=metadata["id"],
+            history_semantics=history_semantics,
             _artifact_handle=handle,
             _ingested_path=directory,
-            _stored_manifest=(
-                None
-                if metadata.get("provenance") is None
-                else TrainingTableManifest.from_dict(metadata["provenance"])
-            ),
+            _stored_manifest=stored_manifest,
         )
         return table
 
@@ -881,9 +896,9 @@ class ArtifactRepository:
 
 
 def _build_id(index: Path) -> str:
-    build = json.loads((index / "index_metadata.json").read_text()).get(
-        "index_build_id"
-    )
+    from kumo_core.diskgraph.metadata import read_index_metadata_dict
+
+    build = read_index_metadata_dict(index).get("index_build_id")
     if not isinstance(build, str) or not build:
         raise ValueError("An ingested table needs the exact snapshot build identity.")
     return build

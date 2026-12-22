@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from kumo_core.errors import TrainingValidationError
+from kumo_core.modeling.heads.link_prediction import LinkPredHead
+from kumo_core.modeling.retrieval.mips import MIPSFaiss, MIPSStructure
 from kumo_core.train.base_module import (
     DEFAULT_LR_SCHEDULER,
     DEFAULT_LR_SCHEDULER_INTERVAL,
@@ -19,8 +21,6 @@ from kumo_core.train.base_module import (
 from kumo_core.types import TaskType
 from kumoapi.model_plan import WeightMode
 from kumoapi.train import TrainingStage
-from kumo_core.modeling.retrieval.mips import MIPSFaiss, MIPSStructure
-from kumo_core.modeling.heads.link_prediction import LinkPredHead
 from torch import Tensor
 from torch_geometric.data import HeteroData
 
@@ -212,10 +212,13 @@ class BaseLinkLightningModule(BaseLightningModule, ABC):
         if self.task_type != TaskType.TEMPORAL_LINK_PREDICTION:
             return canonical
         dm = self.datamodule
-        if stage == TrainingStage.VAL:
-            stage_time = dm.val_time
-        elif stage == TrainingStage.TEST:
-            stage_time = dm.test_time
+        if stage in (TrainingStage.VAL, TrainingStage.TEST):
+            rhs_eval_seed_time = getattr(dm, '_rhs_eval_seed_time', None)
+            if callable(rhs_eval_seed_time):
+                stage_time = rhs_eval_seed_time(stage)
+            else:
+                stage_time = (dm.val_time
+                              if stage == TrainingStage.VAL else dm.test_time)
         else:  # PRED
             stage_time = dm.predict_time
         if stage_time is None or self.lp_train_table.valid_rhs_idx_dict is None:

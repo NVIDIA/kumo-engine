@@ -659,12 +659,17 @@ impl DiskGraphEngine {
             )));
         }
 
-        let metadata_path = path.join("index_metadata.json");
-        let metadata_bytes = std::fs::read(&metadata_path)
+        let metadata_path = path.join(diskgraph_core::metadata::INDEX_METADATA_FILENAME);
+        let metadata = diskgraph_core::metadata::read_index_metadata(&metadata_path)
             .map_err(|e| EngineError::Internal(format!("failed to read metadata: {}", e)))?;
-        let metadata: diskgraph_core::metadata::DatasetMetadata =
-            serde_json::from_slice(&metadata_bytes)
-                .map_err(|e| EngineError::Internal(format!("failed to parse metadata: {}", e)))?;
+        if !metadata.required_features.is_empty() {
+            return Err(EngineError::InvalidRequest(format!(
+                "index {} requires features {:?}, which DiskGraphEngine::load does not support; \
+                 open it with GraphIndexReader and DiskGraphEngine::from_reader",
+                path.display(),
+                metadata.required_features
+            )));
+        }
         println!(
             "Loading graph metadata for {} node types...",
             metadata.node_types.len()
@@ -1822,7 +1827,9 @@ impl DiskGraphEngine {
                 col.as_any()
                     .downcast_ref::<arrow_array::Int64Array>()
                     .map(|arr| (0..arr.len()).map(|i| arr.value(i)).collect())
-                    .or_else(|| seed_timestamps_in_clock(col, self.timestamp_unit))
+                    .or_else(|| {
+                        seed_timestamps_in_clock(col, self.timestamp_unit, self.has_versions())
+                    })
             })
         } else {
             None
@@ -3100,6 +3107,18 @@ impl DiskGraphEngine {
         cutoff: Option<&NodeCutoff<'_>>,
         mut on_edge: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
+        let k = fanout_spec.fanout as usize;
+        if k == 0
+            && matches!(
+                fanout_spec.mode,
+                SamplingMode::Uniform
+                    | SamplingMode::DeterministicUniform
+                    | SamplingMode::TemporalMostRecent
+            )
+        {
+            return Ok(());
+        }
+
         let cutoff = cutoff.filter(|c| self.relation_info.get(rel_id) == Some(&c.type_id));
         if let Some(Some(shards)) = self.edge_versions.get(rel_id) {
             let tau = node_tau(anchors, node).ok_or_else(|| {
@@ -3133,17 +3152,6 @@ impl DiskGraphEngine {
         }
 
         let mut unpacker = EdgeUnpacker::new(segment.data, &segment.layout);
-        let k = fanout_spec.fanout as usize;
-        if k == 0
-            && matches!(
-                fanout_spec.mode,
-                SamplingMode::Uniform
-                    | SamplingMode::DeterministicUniform
-                    | SamplingMode::TemporalMostRecent
-            )
-        {
-            return Ok(());
-        }
 
         match fanout_spec.mode {
             SamplingMode::TemporalMostRecent => {
@@ -3953,7 +3961,11 @@ impl DiskGraphEngine {
 }
 
 /// Read a decoded `TIMESTAMP` column as ticks of the index clock.
-fn seed_timestamps_in_clock(col: &arrow_array::ArrayRef, clock: TimeUnit) -> Option<Vec<i64>> {
+fn seed_timestamps_in_clock(
+    col: &arrow_array::ArrayRef,
+    clock: TimeUnit,
+    has_versions: bool,
+) -> Option<Vec<i64>> {
     use arrow_array::cast::AsArray;
     use arrow_array::types::*;
     use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit};
@@ -3967,10 +3979,15 @@ fn seed_timestamps_in_clock(col: &arrow_array::ArrayRef, clock: TimeUnit) -> Opt
         ArrowTimeUnit::Nanosecond => col.as_primitive::<TimestampNanosecondType>().values(),
     };
     let unit = TimeUnit::from(*unit);
+    let convert = if has_versions {
+        convert_floor
+    } else {
+        convert_trunc
+    };
     Some(
         values
             .iter()
-            .map(|&value| convert_trunc(value, unit, clock))
+            .map(|&value| convert(value, unit, clock))
             .collect(),
     )
 }
@@ -4459,3 +4476,28 @@ fn read_weight_column(rb: &arrow_array::RecordBatch) -> Result<Option<Vec<f32>>>
 #[cfg(test)]
 #[path = "pseudo_time_tests.rs"]
 mod pseudo_time_tests;
+
+#[cfg(test)]
+mod version_clock_tests {
+    use super::seed_timestamps_in_clock;
+    use arrow_array::TimestampMillisecondArray;
+    use diskgraph_core::time::TimeUnit;
+    use std::sync::Arc;
+
+    #[test]
+    fn seed_timestamps_in_clock_uses_floor_when_versioned() {
+        // -1 ms is before epoch: trunc rounds UP to 0s (leaking epoch history),
+        // while floor rounds DOWN to -1s.
+        let arr: arrow_array::ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![
+            -1_500, -1, 0, 999, 1_000,
+        ]));
+        assert_eq!(
+            seed_timestamps_in_clock(&arr, TimeUnit::Seconds, false),
+            Some(vec![-1, 0, 0, 0, 1])
+        );
+        assert_eq!(
+            seed_timestamps_in_clock(&arr, TimeUnit::Seconds, true),
+            Some(vec![-2, -1, 0, 0, 1])
+        );
+    }
+}

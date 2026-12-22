@@ -170,6 +170,7 @@ class TrainingTable:
             OSError: A required export file cannot be read.
         """
         from kumo_core.io.json import from_json_dict
+        from kumo_core.pquery import validate_history_semantics
         from kumo_core.training.export import restore_train_table
 
         from kumo.engine._scratch import new_run_id, train_table_scratch_dir
@@ -184,6 +185,9 @@ class TrainingTable:
                 "Training-table export lacks prepared bundle metadata; "
                 "regenerate and export the training table."
             )
+        history_semantics = validate_history_semantics(
+            manifest.history_semantics or "window_end"
+        )
         parts = sorted(
             info.path
             for info in _listed(filesystem, root)
@@ -202,6 +206,7 @@ class TrainingTable:
                 manifest.generation_plan, TrainingTableGenerationPlan
             ),
             id=manifest.id,
+            history_semantics=history_semantics,
             _stored_manifest=manifest,
         )
 
@@ -225,11 +230,17 @@ class TrainingTable:
         location = (connector.root.uri(path.lstrip('/'))
                     if isinstance(connector, MLOps) else path)
         connector, path = on_root(connector, path)
+        history_semantics = _read_exported_history_semantics(connector, path)
         spec = TrainingTableSpec(split_col='SPLIT')
         stored = _stored_parts(connector, path)
         if stored is None:
-            return cls.from_source_table(connector[path], spec, pq=pquery,
-                                         snapshot=snapshot)
+            return cls.from_source_table(
+                connector[path],
+                spec,
+                pq=pquery,
+                snapshot=snapshot,
+                history_semantics=history_semantics,
+            )
         filesystem, root, files = stored
         parts = [info for info in files if info.path.endswith('.parquet')]
         version = _source_version(root, parts)
@@ -244,7 +255,8 @@ class TrainingTable:
                 snapshot=snapshot, version=version,
                 source=provenance.stored_table(
                     connector, location, version,
-                    record_sources=_record_sources(snapshot)))
+                    record_sources=_record_sources(snapshot)),
+                history_semantics=history_semantics)
         finally:
             shutil.rmtree(local, ignore_errors=True)
 
@@ -284,6 +296,7 @@ class TrainingTable:
         snapshot: GraphSnapshot,
         plan: Optional[PublicGenerationPlan] = None,
         mlops: Optional[Any] = None,
+        history_semantics: str = 'window_end',
     ) -> "TrainingTable":
         r"""Materialize caller-supplied labeled rows as a training table.
 
@@ -304,7 +317,8 @@ class TrainingTable:
         as generated training rows.
         """
         return cls._from_rows(source_table, spec, pq=pq, snapshot=snapshot,
-                              plan=plan, mlops=mlops)
+                              plan=plan, mlops=mlops,
+                              history_semantics=history_semantics)
 
     @classmethod
     def _from_rows(
@@ -318,11 +332,15 @@ class TrainingTable:
         mlops: Optional[Any] = None,
         version: Any = None,
         source: Optional[SourceTableEntry] = None,
+        history_semantics: str = 'window_end',
     ) -> "TrainingTable":
         # Local imports keep the immutable descriptor cheap to import and
         # avoid pquery -> trainer -> pquery cycles.
         from kumo_core.io.json import from_json_dict
-        from kumo_core.pquery import build_native_pquery_task_plan
+        from kumo_core.pquery import (
+            build_native_pquery_task_plan,
+            validate_history_semantics,
+        )
         from kumo_core.training.table import (
             PreparedCustomTrainingTable,
             generate_custom_train_table,
@@ -343,6 +361,7 @@ class TrainingTable:
             raise TypeError("pq must be a kumo.engine PredictiveQuery")
         if not isinstance(spec, TrainingTableSpec):
             raise TypeError("spec must be a TrainingTableSpec")
+        history_semantics = validate_history_semantics(history_semantics)
         pq._require_matching_snapshot(snapshot)
 
         public_plan = plan if plan is not None else PublicGenerationPlan()
@@ -393,6 +412,7 @@ class TrainingTable:
                 artifact_dir=workflow.artifact_dir,
                 graph_index_id=workflow.prepared_graph.index_id,
                 supplied_rows=True,
+                history_semantics=history_semantics,
             )
         generated = generate_custom_train_table(
             task_plan.train_table,
@@ -427,10 +447,37 @@ class TrainingTable:
             staging_dir=Path(generated.staging_dir),
             required_stages=task_plan.task_dataset.required_stages,
             generation_plan=generation_plan,
+            history_semantics=history_semantics,
         )
         return finish_generated(
             table, snapshot, task_plan.train_table, mlops,
             source_table=source, source_version=version, started=started)
+
+
+def _read_exported_history_semantics(connector: Any, path: str) -> str:
+    """Read validated ``history_semantics`` from an exported table's manifest."""
+    from kumo_core.pquery import validate_history_semantics
+    from pyarrow.fs import FileType
+
+    from kumo.engine.connector import file_store
+
+    store = file_store(connector, path)
+    if store is None:
+        return 'window_end'
+    filesystem, root = store[0], store[1].rstrip('/')
+    manifest_path = f'{root}/{PROVENANCE_FILE}'
+    try:
+        info = filesystem.get_file_info(manifest_path)
+    except OSError:
+        return 'window_end'
+    if info.type is not FileType.File:
+        return 'window_end'
+    with filesystem.open_input_stream(manifest_path) as stream:
+        payload = json.loads(stream.readall().decode('utf-8'))
+    if not isinstance(payload, dict):
+        return 'window_end'
+    raw = payload.get('history_semantics')
+    return validate_history_semantics('window_end' if raw is None else raw)
 
 
 def _stored_parts(connector: Any,
@@ -550,11 +597,14 @@ def _record_manifest(table: TrainingTable, snapshot: GraphSnapshot,
                      source_table: Optional[SourceTableEntry] = None,
                      started: Optional[Start] = None) -> None:
     from kumo_core.io.json import to_json_dict
+    from kumo_core.pquery import validate_history_semantics
     from kumo_core.training.export import bundle_metadata
 
     path = table.staging_dir / PROVENANCE_FILE
     try:
         parent = snapshot.manifest
+        history_semantics = validate_history_semantics(
+            getattr(table, 'history_semantics', 'window_end'))
         write_manifest(
             path,
             TrainingTableManifest(
@@ -570,6 +620,7 @@ def _record_manifest(table: TrainingTable, snapshot: GraphSnapshot,
                 generation_plan=to_json_dict(table.generation_plan),
                 task_type=request.task_type,
                 split_seed=seed,
+                history_semantics=history_semantics,
                 build=None if started is None else build_cost(
                     table.id, started, directory_bytes(table.staging_dir)),
                 **stamp(),

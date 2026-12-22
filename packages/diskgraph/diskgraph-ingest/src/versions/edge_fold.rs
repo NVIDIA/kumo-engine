@@ -62,6 +62,7 @@ pub(super) struct FkShardFoldResult {
 
 struct FkEdgeFoldState<'a> {
     fk_col_idx: usize,
+    src_decimal_meta: Option<(u8, i8)>,
     dst_table: &'a TableSpec,
     dst_pk_idx: usize,
     dst_reader: Arc<TableReader>,
@@ -254,8 +255,23 @@ impl<'a> TableEdgeFoldState<'a> {
                 )
             });
 
+            let src_decimal_meta = src_reader
+                .node_data_decoder()
+                .and_then(|dec| dec.context().columns.get(fk_col_idx))
+                .and_then(|c| match c.encoding {
+                    diskgraph_rowpack::ColumnEncoding::Decimal {
+                        precision, scale, ..
+                    } => Some((precision as u8, scale as i8)),
+                    _ => None,
+                })
+                .or_else(|| {
+                    let col = &src_table.columns[fk_col_idx];
+                    col.precision.map(|p| (p as u8, col.scale.unwrap_or(0) as i8))
+                });
+
             fks.push(FkEdgeFoldState {
                 fk_col_idx,
+                src_decimal_meta,
                 dst_table,
                 dst_pk_idx,
                 dst_reader,
@@ -722,11 +738,12 @@ impl<'a> FkStreamState<'a> {
         &mut self,
         src_col: &crate::graph_config::ColumnSpec,
         val: &CellValue,
+        decimal_meta: Option<(u8, i8)>,
     ) -> Result<(u64, u64)> {
         if matches!(val, CellValue::Null) {
             return Ok((NULL_DST, 0));
         }
-        let array = cell_value_to_array1(val, src_col, None)?;
+        let array = cell_value_to_array1(val, src_col, decimal_meta)?;
         let cols = [array];
         self.dst_access.set_cols(&cols);
         self.dst_access.set_row(0);
@@ -803,7 +820,8 @@ impl<'a> ShardFkStreamWriter<'a> {
                 dsts: Vec::with_capacity(transitions.len() + 1),
                 sort_keys: Vec::new(),
             };
-            let (dst_0, sk_0) = state.resolve_cell(src_col, initial)?;
+            let decimal_meta = state.fk.src_decimal_meta;
+            let (dst_0, sk_0) = state.resolve_cell(src_col, initial, decimal_meta)?;
             entry.times.push(i64::MIN);
             entry.dsts.push(dst_0);
             if state.fk.fwd_has_sort_key {
@@ -817,7 +835,8 @@ impl<'a> ShardFkStreamWriter<'a> {
                 while g_end < transitions.len() && transitions[g_end].0 == tick {
                     g_end += 1;
                 }
-                let (dst_k, sk_k) = state.resolve_cell(src_col, transitions[g_end - 1].1)?;
+                let (dst_k, sk_k) =
+                    state.resolve_cell(src_col, transitions[g_end - 1].1, decimal_meta)?;
                 if dst_k != *entry.dsts.last().expect("initial state present") {
                     entry.times.push(tick);
                     entry.dsts.push(dst_k);

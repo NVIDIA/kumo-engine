@@ -409,6 +409,23 @@ impl ColumnValueObserver for CutoffSinks {
     }
 }
 
+fn collect_cutoff_dirs(root: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(root)?.collect::<std::io::Result<_>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            let path = entry.path();
+            out.push(path.clone());
+            collect_cutoff_dirs(&path, out)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn add_history_vocab_to_cutoff_files(
     index_dir: &Path,
     vocab: &HistoryVocab,
@@ -417,15 +434,17 @@ pub(crate) fn add_history_vocab_to_cutoff_files(
     if !root.is_dir() {
         return Ok(Vec::new());
     }
+    let mut dirs = Vec::new();
+    collect_cutoff_dirs(&root, &mut dirs)?;
     let mut read = Vec::new();
-    let mut dirs: Vec<_> = std::fs::read_dir(&root)?.collect::<std::io::Result<_>>()?;
-    dirs.sort_by_key(|entry| entry.file_name());
-    let paths = dirs.iter().map(|entry| entry.path());
-    for dir in paths.filter(|path| path.is_dir()) {
+    for dir in dirs {
         for (table, columns) in vocab {
             let path = dir.join(format!("{}.col_stats.json", file_name_part(table)));
-            if !path.is_file() {
-                continue;
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
             }
             let _lock = lock_dir(&dir)?;
             let mut stats: StatsFile = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -437,4 +456,46 @@ pub(crate) fn add_history_vocab_to_cutoff_files(
         }
     }
     Ok(read)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::col_stats::ColumnVocab;
+    use crate::graph_config::{IngestedType, SemanticType};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn add_history_vocab_recurses_nested_cutoff_subdirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("col_stats").join("fold").join("train");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("users.col_stats.json");
+        std::fs::write(
+            &file,
+            r#"{"users":{"status":{"category_counts":[["active",2]],"category_counts_capped":false}}}"#,
+        )
+        .unwrap();
+
+        let vocab = HistoryVocab::from([(
+            "users".to_string(),
+            BTreeMap::from([(
+                "status".to_string(),
+                ColumnVocab {
+                    ingested_dtype: IngestedType::String,
+                    semantic_type: SemanticType::Categorical,
+                    counts: vec![("pending".to_string(), 1)],
+                    capped: false,
+                },
+            )]),
+        )]);
+        let updated = add_history_vocab_to_cutoff_files(dir.path(), &vocab).unwrap();
+        assert_eq!(updated, vec!["col_stats/fold/train/users.col_stats.json"]);
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let counts = json["users"]["status"]["category_counts"].as_array().unwrap();
+        assert_eq!(counts.len(), 2);
+        assert!(counts.iter().any(|p| p[0] == "pending" && p[1] == 1));
+    }
 }

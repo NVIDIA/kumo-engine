@@ -271,3 +271,39 @@ fn splice_row_refuses_tag_3() {
     let result = table.decoder.splice_row(&row, &cells, &mut Vec::new());
     assert_eq!(error(result), "rowpack invalid tag 3");
 }
+
+#[test]
+fn write_cells_and_next_cell_refuse_tag_3() {
+    let table = Table::new();
+    let bad_cell = CellRef { tag: 3, ..NULL };
+    let mut out = Vec::new();
+    assert_eq!(
+        error(table.decoder.write_cells(0, &[bad_cell], &mut out)),
+        "rowpack invalid tag 3"
+    );
+    assert!(out.is_empty());
+
+    // A block containing a reserved tag 3 in bits 0..2 must be rejected by next_cell.
+    assert_eq!(
+        error(table.decoder.block_cell(0, &[0b0000_0011], 1, 0)),
+        "rowpack invalid tag 3"
+    );
+}
+
+#[test]
+fn read_varint_rejects_10th_byte_overflow() {
+    // u64::MAX encodes to 9 bytes of 0xff followed by 0x01.
+    let mut max_buf = Vec::new();
+    write_varint(u64::MAX, &mut max_buf);
+    let mut slice = max_buf.as_slice();
+    assert_eq!(read_varint(&mut slice).unwrap(), u64::MAX);
+    assert!(slice.is_empty());
+
+    // 10th byte with value >= 2 overflows u64 (sets bits 64..69).
+    for bad_last in [0x02u8, 0x03, 0x7f, 0x80, 0xff] {
+        let bad = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, bad_last];
+        let mut s = bad.as_slice();
+        let err = read_varint(&mut s).unwrap_err().to_string();
+        assert!(err.contains("overflow"), "last={bad_last:#x}: {err}");
+    }
+}

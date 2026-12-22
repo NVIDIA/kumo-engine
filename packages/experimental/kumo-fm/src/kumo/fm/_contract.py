@@ -68,8 +68,10 @@ def schema_for(payload: _PayloadSpec):
     for name in sorted(payload.table_names):
         table = schema_view.tables[name]
         pk = table["primary_key"]
+        key_col = "__fm_row_id" if pk is None else pk
+        key_dtype = "int64" if pk is None else table["columns"][pk]["dtype"]
         columns = {"instance_id": id_spec,
-                   pk: {"dtype": table["columns"][pk]["dtype"], "stype": "ID", "nullable": False}}
+                   key_col: {"dtype": key_dtype, "stype": "ID", "nullable": False}}
         fks = {r["foreign_key"] for r in schema_view.relations.values() if r["child"] == name}
         for col in payload.projections[name]:
             spec = dict(table["columns"][col])
@@ -78,7 +80,7 @@ def schema_for(payload: _PayloadSpec):
             if col == pk or col in fks:
                 spec["stype"] = "ID"
             columns[col] = spec
-        related[name] = {"primary_key": ["instance_id", pk], "columns": columns}
+        related[name] = {"primary_key": ["instance_id", key_col], "columns": columns}
     relationships = [{"source_columns": ["instance_id", "__fm_entity_key"],
                       "target_table": payload.entity,
                       "target_columns": ["instance_id", entity["primary_key"]]}]

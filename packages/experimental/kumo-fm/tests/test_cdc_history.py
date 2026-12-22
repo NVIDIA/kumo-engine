@@ -6,173 +6,31 @@
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
+from _cdc_fixture import (
+    _at,
+    _build_cdc_snapshot,
+    _build_state_history_snapshot,
+    _find_relation,
+    _optional_sdm,
+)
 from test_native_json import assert_payload_matches_tables
 
 from kumo import fm, settings
 from kumo.pytorch import api
 
 kumo = pytest.importorskip("kumo.engine")
-sdm = pytest.importorskip("sdm")
-from kumoapi.typing import Stype  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/local_sdm"))
-from adapter import arrow_to_sdm  # noqa: E402
-
-
-def _at(second: int) -> datetime:
-    return datetime.fromtimestamp(second, tz=timezone.utc)
-
-
-def _write_audit_log(path: Path, changes: list[tuple[int, str, str | None, str | None, int]]) -> Path:
-    keys, cols, old, new, changed_at = (list(values) for values in zip(*changes, strict=True))
-    pq.write_table(
-        pa.table(
-            {
-                "row_key": pa.array(keys, pa.int64()),
-                "field": pa.array(cols, pa.string()),
-                "before": pa.array(old, pa.string()),
-                "after": pa.array(new, pa.string()),
-                "at": pa.array(changed_at, pa.timestamp("s")),
-            }
-        ),
-        path,
-    )
-    return path
-
-
-def _find_relation(schema: api.DataSchema, left_table: str, right_table: str) -> str:
-    for rel in schema.relations:
-        if rel.left_table == left_table and rel.right_table == right_table:
-            return rel.name
-    raise AssertionError(f"Missing relation {left_table} -> {right_table} in {schema.relations}")
-
-
-def _build_cdc_snapshot(tmp_path: Path, *, cr_temporal: bool = True, include_incidents: bool = True):
-    """Build a versioned ke.Graph snapshot with mutable attributes and nullable/non-nullable mutable FKs.
-
-    Timeline for change_request cr_id=1:
-      - [500, 1000): state="open", priority="low", group_id=10 ("group_a"), parent_id=None
-      - [1000, 2000): state="in_progress", priority="high", group_id=20 ("group_b"), parent_id=100 ("parent_alpha")
-      - [2000, +inf): state="closed", priority="high", group_id=20 ("group_b"), parent_id=100 ("parent_alpha")
-
-    Timeline for change_request cr_id=2:
-      - [500, 1500): state="open", priority="medium", group_id=10 ("group_a"), parent_id=None
-      - [1500, +inf): state="closed", priority="low", group_id=30 ("group_c"), parent_id=None
-    """
-    source = tmp_path / "source"
-    source.mkdir(parents=True, exist_ok=True)
-
-    pq.write_table(
-        pa.table(
-            {
-                "group_id": pa.array([10, 20, 30], pa.int64()),
-                "name": pa.array(["group_a", "group_b", "group_c"], pa.string()),
-            }
-        ),
-        source / "groups.parquet",
-    )
-    pq.write_table(
-        pa.table(
-            {
-                "parent_id": pa.array([100], pa.int64()),
-                "label": pa.array(["parent_alpha"], pa.string()),
-            }
-        ),
-        source / "parents.parquet",
-    )
-
-    cr_cols: dict[str, pa.Array] = {
-        "cr_id": pa.array([1, 2], pa.int64()),
-        "state": pa.array(["closed", "closed"], pa.string()),
-        "priority": pa.array(["high", "low"], pa.string()),
-        "group_id": pa.array([20, 30], pa.int64()),
-        "parent_id": pa.array([100, None], pa.int64()),
-    }
-    if cr_temporal:
-        cr_cols["created_at"] = pa.array([500, 500], pa.timestamp("s"))
-    pq.write_table(pa.table(cr_cols), source / "change_request.parquet")
-
-    audit_path = _write_audit_log(
-        source / "audit.parquet",
-        [
-            (1, "state", "open", "in_progress", 1_000),
-            (1, "priority", "low", "high", 1_000),
-            (1, "group_id", "10", "20", 1_000),
-            (1, "parent_id", None, "100", 1_000),
-            (1, "state", "in_progress", "closed", 2_000),
-            (2, "state", "open", "closed", 1_500),
-            (2, "priority", "medium", "low", 1_500),
-            (2, "group_id", "10", "30", 1_500),
-        ],
-    )
-
-    connector = kumo.FileConnector(root_dir=str(source))
-    tables = {
-        "groups": kumo.Table.from_source_table(connector["groups.parquet"], primary_key="group_id"),
-        "parents": kumo.Table.from_source_table(connector["parents.parquet"], primary_key="parent_id"),
-        "change_request": (
-            kumo.Table.from_source_table(
-                connector["change_request.parquet"],
-                primary_key="cr_id",
-                time_column="created_at" if cr_temporal else None,
-            )
-            .with_column("group_id", stype=Stype.ID)
-            .with_column("parent_id", stype=Stype.ID)
-        ),
-    }
-    edges = [
-        kumo.Edge(src_table="change_request", fkey="group_id", dst_table="groups"),
-        kumo.Edge(src_table="change_request", fkey="parent_id", dst_table="parents"),
-    ]
-
-    if include_incidents:
-        pq.write_table(
-            pa.table(
-                {
-                    "inc_id": pa.array([1, 2, 3, 4], pa.int64()),
-                    "cr_id": pa.array([1, 1, 1, 2], pa.int64()),
-                    "occurred_at": pa.array([1_050, 1_400, 1_450, 900], pa.timestamp("s")),
-                }
-            ),
-            source / "incidents.parquet",
-        )
-        tables["incidents"] = kumo.Table.from_source_table(
-            connector["incidents.parquet"],
-            primary_key="inc_id",
-            time_column="occurred_at",
-        ).with_column("cr_id", stype=Stype.ID)
-        edges.append(kumo.Edge(src_table="incidents", fkey="cr_id", dst_table="change_request"))
-
-    history = {
-        "tables": {
-            "change_request": {
-                "audit_log": {
-                    "paths": [str(audit_path)],
-                    "key": "row_key",
-                    "column": "field",
-                    "old_value": "before",
-                    "new_value": "after",
-                    "changed_at": "at",
-                }
-            }
-        }
-    }
-
-    graph = kumo.Graph(tables=tables, edges=edges)
-    snapshot = graph.snapshot(
-        history=history,
-        history_mode="versions",
-        allow_mutable_fkeys=True,
-    )
-    engine = api.DiskGraphEngine.from_snapshot(snapshot, num_threads=2)
-    return snapshot, engine
+from adapter import (  # noqa: E402
+    arrow_to_sdm,
+    arrow_to_sdm_context,
+    arrow_to_sdm_query,
+)
 
 
 def test_cdc_computed_target_pit_attributes_mutable_fks_and_sdm(tmp_path):
@@ -300,47 +158,49 @@ def test_cdc_computed_target_pit_attributes_mutable_fks_and_sdm(tmp_path):
             (302, "in_progress", 20, 100),
         ]
 
-        # 4. Verify decoded sdm.RelatedTables via examples/local_sdm/adapter.py!
-        sdm_inputs = arrow_to_sdm(batch)
-        assert isinstance(sdm_inputs["related_context_tables"], sdm.RelatedTables)
-        assert isinstance(sdm_inputs["related_query_tables"], sdm.RelatedTables)
-        assert "__fm_target" not in sdm_inputs["x_query"].stypes
-        assert sdm_inputs["y_context"].to_arrow()["__fm_target"].to_pylist() == [1.0, 2.0, 1.0]
+        # 4. Verify decoded sdm.RelatedTables via examples/local_sdm/adapter.py when sdm is installed.
+        sdm = _optional_sdm()
+        if sdm is not None:
+            sdm_inputs = arrow_to_sdm(batch)
+            assert isinstance(sdm_inputs["related_context_tables"], sdm.RelatedTables)
+            assert isinstance(sdm_inputs["related_query_tables"], sdm.RelatedTables)
+            assert "__fm_target" not in sdm_inputs["x_query"].stypes
+            assert sdm_inputs["y_context"].to_arrow()["__fm_target"].to_pylist() == [1.0, 2.0, 1.0]
 
-        sdm_ctx_cr = sdm_inputs["related_context_tables"].tables["change_request"].to_arrow().to_pylist()
-        assert [
-            (r["instance_id"], r["cr_id"], r["state"], r[group_edge], r[parent_edge])
-            for r in sdm_ctx_cr
-        ] == [
-            (101, 1, "open", 10, None),
-            (102, 1, "in_progress", 20, 100),
-            (103, 2, "open", 10, None),
-        ]
-        sdm_ctx_groups = sdm_inputs["related_context_tables"].tables["groups"].to_arrow().to_pylist()
-        assert sdm_ctx_groups == [
-            {"instance_id": 101, "group_id": 10, "name": "group_a"},
-            {"instance_id": 102, "group_id": 20, "name": "group_b"},
-            {"instance_id": 103, "group_id": 10, "name": "group_a"},
-        ]
-        sdm_ctx_parents = sdm_inputs["related_context_tables"].tables["parents"].to_arrow().to_pylist()
-        assert sdm_ctx_parents == [
-            {"instance_id": 102, "parent_id": 100, "label": "parent_alpha"},
-        ]
-        # Verify composite ["instance_id", col] relationships & task_links in sdm.RelatedTables.
-        assert any(
-            rel.left_table == "change_request"
-            and list(rel.left_columns) == ["instance_id", group_edge]
-            and rel.right_table == "groups"
-            and list(rel.right_columns) == ["instance_id", "group_id"]
-            for rel in sdm_inputs["related_context_tables"].relationships
-        )
-        assert any(
-            rel.left_table == "change_request"
-            and list(rel.left_columns) == ["instance_id", parent_edge]
-            and rel.right_table == "parents"
-            and list(rel.right_columns) == ["instance_id", "parent_id"]
-            for rel in sdm_inputs["related_context_tables"].relationships
-        )
+            sdm_ctx_cr = sdm_inputs["related_context_tables"].tables["change_request"].to_arrow().to_pylist()
+            assert [
+                (r["instance_id"], r["cr_id"], r["state"], r[group_edge], r[parent_edge])
+                for r in sdm_ctx_cr
+            ] == [
+                (101, 1, "open", 10, None),
+                (102, 1, "in_progress", 20, 100),
+                (103, 2, "open", 10, None),
+            ]
+            sdm_ctx_groups = sdm_inputs["related_context_tables"].tables["groups"].to_arrow().to_pylist()
+            assert sdm_ctx_groups == [
+                {"instance_id": 101, "group_id": 10, "name": "group_a"},
+                {"instance_id": 102, "group_id": 20, "name": "group_b"},
+                {"instance_id": 103, "group_id": 10, "name": "group_a"},
+            ]
+            sdm_ctx_parents = sdm_inputs["related_context_tables"].tables["parents"].to_arrow().to_pylist()
+            assert sdm_ctx_parents == [
+                {"instance_id": 102, "parent_id": 100, "label": "parent_alpha"},
+            ]
+            # Verify composite ["instance_id", col] relationships & task_links in sdm.RelatedTables.
+            assert any(
+                rel.left_table == "change_request"
+                and list(rel.left_columns) == ["instance_id", group_edge]
+                and rel.right_table == "groups"
+                and list(rel.right_columns) == ["instance_id", "group_id"]
+                for rel in sdm_inputs["related_context_tables"].relationships
+            )
+            assert any(
+                rel.left_table == "change_request"
+                and list(rel.left_columns) == ["instance_id", parent_edge]
+                and rel.right_table == "parents"
+                and list(rel.right_columns) == ["instance_id", "parent_id"]
+                for rel in sdm_inputs["related_context_tables"].relationships
+            )
     finally:
         kumo.configure(scratch_dir=previous)
 
@@ -485,12 +345,14 @@ def test_cdc_external_target_end_to_end_and_guards(tmp_path):
         ]
         assert_payload_matches_tables(batch)
 
-        sdm_inputs = arrow_to_sdm(batch)
-        assert isinstance(sdm_inputs["related_context_tables"], sdm.RelatedTables)
-        assert isinstance(sdm_inputs["related_query_tables"], sdm.RelatedTables)
-        assert sdm_inputs["y_context"].stypes == {"__fm_target": "categorical"}
-        assert sdm_inputs["y_context"].to_arrow()["__fm_target"].to_pylist() == ["ok", "fail", "ok"]
-        assert "__fm_target" not in sdm_inputs["x_query"].stypes
+        sdm = _optional_sdm()
+        if sdm is not None:
+            sdm_inputs = arrow_to_sdm(batch)
+            assert isinstance(sdm_inputs["related_context_tables"], sdm.RelatedTables)
+            assert isinstance(sdm_inputs["related_query_tables"], sdm.RelatedTables)
+            assert sdm_inputs["y_context"].stypes == {"__fm_target": "categorical"}
+            assert sdm_inputs["y_context"].to_arrow()["__fm_target"].to_pylist() == ["ok", "fail", "ok"]
+            assert "__fm_target" not in sdm_inputs["x_query"].stypes
 
         # 2. Regression ExternalTarget + NaN / bool rejection.
         reg_sample = api.SampleSpec(
@@ -660,9 +522,11 @@ def test_cdc_all_non_temporal_versioned_graph(tmp_path):
         assert batch.tables("context")["instance_table"]["__fm_target"].to_pylist() == [0.1, 0.9]
         assert_payload_matches_tables(batch)
 
-        sdm_inputs = arrow_to_sdm(batch)
-        assert isinstance(sdm_inputs["related_context_tables"], sdm.RelatedTables)
-        assert sdm_inputs["y_context"].to_arrow()["__fm_target"].to_pylist() == pytest.approx([0.1, 0.9])
+        sdm = _optional_sdm()
+        if sdm is not None:
+            sdm_inputs = arrow_to_sdm(batch)
+            assert isinstance(sdm_inputs["related_context_tables"], sdm.RelatedTables)
+            assert sdm_inputs["y_context"].to_arrow()["__fm_target"].to_pylist() == pytest.approx([0.1, 0.9])
 
         # (b) Reverse hop from NON_TEMPORAL groups -> versioned NON_TEMPORAL change_request!
         rev_layer = api.GraphLayer(
@@ -925,7 +789,8 @@ def test_cdc_external_target_multibatch_iterables_and_malformed_classes(tmp_path
             (2, _at(1_200), 506),
         ]
         mixed_known_at = [_at(1_500), None, _at(1_800), None, _at(2_200), None]
-        query_pairs = [(1, _at(2_200), 601), (2, _at(2_500), 602), (1, _at(2_600), 603)]
+        # Place the earliest prediction anchor (2200) in the second batch (batch_size=2).
+        query_pairs = [(2, _at(2_500), 601), (1, _at(2_600), 602), (1, _at(2_200), 603)]
 
         # 1. Binary classification ExternalTarget with batch_size=2 across np.ndarray, pa.Array, generator.
         bin_sample = api.SampleSpec(
@@ -1041,5 +906,260 @@ def test_cdc_external_target_multibatch_iterables_and_malformed_classes(tmp_path
                     classes=bad_classes,
                     features=features,
                 )
+    finally:
+        kumo.configure(scratch_dir=previous)
+
+
+@pytest.mark.parametrize(
+    "history_kind", ["snapshots_times", "snapshots_column", "scd2"]
+)
+@pytest.mark.parametrize("history_mode", ["versions", "event_table"])
+def test_cdc_state_history_snapshots_and_scd2_e2e(
+    tmp_path, history_kind, history_mode
+):
+    """End-to-end kumo-fm test over dated snapshots (times / snapshot_time) and SCD2
+    (valid_from / valid_to / ignore_columns) in both versions and event_table modes,
+    verifying load_context, chunked iter_query, mutable FKs, PIT features, wire parity, and SDM.
+    """
+    previous = settings.scratch_dir()
+    kumo.configure(scratch_dir=tmp_path / "root")
+    try:
+        _, engine = _build_state_history_snapshot(
+            tmp_path, history_kind=history_kind, history_mode=history_mode
+        )
+        inc_rel = _find_relation(engine.schema, "incidents", "change_request")
+        target = api.Aggregate(
+            api.Rows(
+                path=(inc_rel,), time=api.TimeWindow("occurred_at", start=0, stop=300)
+            ),
+            "count",
+        )
+
+        if history_mode == "versions":
+            assert engine.has_history is True
+            assert "change_request" in engine.versioned_tables
+            group_rel = _find_relation(engine.schema, "change_request", "groups")
+            parent_rel = _find_relation(engine.schema, "change_request", "parents")
+            assert engine.has_versioned_relation(group_rel, "forward") is True
+            assert engine.has_versioned_relation(parent_rel, "forward") is True
+            state_table = "change_request"
+            neighborhood = api.NeighborhoodSpec(
+                (
+                    api.GraphLayer(
+                        (
+                            api.GraphSample(
+                                group_rel, direction="forward", fanout=1, strategy=None
+                            ),
+                            api.GraphSample(
+                                parent_rel, direction="forward", fanout=1, strategy=None
+                            ),
+                            api.GraphSample(
+                                inc_rel, direction="reverse", fanout=4, strategy="recent"
+                            ),
+                        )
+                    ),
+                )
+            )
+            features = {
+                "change_request": ["state", "priority", "group_id", "parent_id"],
+                "groups": ["name"],
+                "parents": ["label"],
+                "incidents": ["occurred_at"],
+            }
+        else:
+            tables_by_name = {t.name: t for t in engine.schema.tables}
+            assert "change_request__events" in tables_by_name
+            ev_spec = tables_by_name["change_request__events"]
+            assert ev_spec.primary_key is None
+            assert "is_current" not in ev_spec.columns
+            if history_kind == "scd2":
+                assert ev_spec.time_column == "valid_from"
+
+            ev_cr_rel = _find_relation(
+                engine.schema, "change_request__events", "change_request"
+            )
+            group_rel = _find_relation(
+                engine.schema, "change_request__events", "groups"
+            )
+            parent_rel = _find_relation(
+                engine.schema, "change_request__events", "parents"
+            )
+            # default_neighborhood automatically traverses into and out of keyless T__events.
+            auto_nb = fm.default_neighborhood(
+                engine.schema, "change_request", hops=2, fanout=1, engine=engine
+            )
+            assert any(
+                s.relation == ev_cr_rel and s.direction == "reverse"
+                for s in auto_nb.layers[0].samples
+            )
+            assert {
+                (s.relation, s.direction) for s in auto_nb.layers[1].samples
+            } >= {(group_rel, "forward"), (parent_rel, "forward")}
+
+            state_table = "change_request__events"
+            neighborhood = api.NeighborhoodSpec(
+                (
+                    api.GraphLayer(
+                        (
+                            api.GraphSample(
+                                ev_cr_rel,
+                                direction="reverse",
+                                fanout=1,
+                                strategy="recent",
+                            ),
+                            api.GraphSample(
+                                inc_rel,
+                                direction="reverse",
+                                fanout=4,
+                                strategy="recent",
+                            ),
+                        )
+                    ),
+                    api.GraphLayer(
+                        (
+                            api.GraphSample(
+                                group_rel, direction="forward", fanout=1, strategy=None
+                            ),
+                            api.GraphSample(
+                                parent_rel, direction="forward", fanout=1, strategy=None
+                            ),
+                        )
+                    ),
+                )
+            )
+            features = {
+                "change_request": [],
+                "change_request__events": ["state", "priority", "group_id", "parent_id"],
+                "groups": ["name"],
+                "parents": ["label"],
+                "incidents": ["occurred_at"],
+            }
+
+        sample = api.SampleSpec(
+            entity=api.EntitySpec("change_request"),
+            targets={"future_incidents": target},
+            neighborhoods={"history": neighborhood},
+        )
+        context = fm.Context(
+            pairs=[(1, _at(800), 101), (1, _at(1_200), 102), (2, _at(800), 103)]
+        )
+        query = fm.Query(
+            pairs=[(1, _at(1_800), 201), (1, _at(2_500), 202), (2, _at(1_800), 203)]
+        )
+
+        with fm.prepare(
+            engine=engine,
+            sample=sample,
+            target="future_incidents",
+            task="regression",
+            features=features,
+            batch_size=2,
+        ) as loader:
+            oneshot = loader.load(context=context, query=query)
+            ctx_batch = loader.load_context(context, cutoff=_at(1_800))
+            query_chunks = list(loader.iter_query(query, batch_size=2))
+
+        assert len(query_chunks) == 2
+        assert [
+            len(chunk.tables("predict")["instance_table"]) for chunk in query_chunks
+        ] == [2, 1]
+
+        # Wire encoding parity and decoupled vs one-shot exact equivalence.
+        assert_payload_matches_tables(oneshot)
+        assert_payload_matches_tables(ctx_batch)
+        for chunk in query_chunks:
+            assert_payload_matches_tables(chunk)
+
+        ctx_inst = ctx_batch.tables("context")["instance_table"]
+        assert ctx_inst.equals(oneshot.tables("context")["instance_table"])
+        assert ctx_inst["instance_id"].to_pylist() == [101, 102, 103]
+        assert ctx_inst["__fm_target"].to_pylist() == [1.0, 2.0, 1.0]
+
+        ctx_rel = ctx_batch.tables("context")["related_tables"]
+        for name, tbl in oneshot.tables("context")["related_tables"].items():
+            assert ctx_rel[name].equals(tbl)
+
+        cat_pred_inst = pa.concat_tables(
+            [c.tables("predict")["instance_table"] for c in query_chunks]
+        )
+        assert cat_pred_inst.equals(oneshot.tables("predict")["instance_table"])
+        assert "__fm_target" not in cat_pred_inst.column_names
+        pred_rel = {
+            name: pa.concat_tables(
+                [c.tables("predict")["related_tables"][name] for c in query_chunks]
+            )
+            for name in oneshot.tables("predict")["related_tables"]
+        }
+        for name, tbl in oneshot.tables("predict")["related_tables"].items():
+            assert pred_rel[name].equals(tbl)
+
+        group_edge = "__fm_edge_" + group_rel
+        parent_edge = "__fm_edge_" + parent_rel
+        if history_mode == "event_table":
+            assert ctx_batch.metadata["schema"]["related_tables"][state_table][
+                "primary_key"
+            ] == ["instance_id", "__fm_row_id"]
+
+        # Exact PIT attributes & mutable FK edge columns in context split.
+        assert [
+            (r["instance_id"], r["state"], r["priority"], r[group_edge], r[parent_edge])
+            for r in ctx_rel[state_table].to_pylist()
+        ] == [
+            (101, "open", "low", 10, None),
+            (102, "in_progress", "high", 20, 100),
+            (103, "open", "medium", 10, None),
+        ]
+        assert ctx_rel["groups"].to_pylist() == [
+            {"instance_id": 101, "group_id": 10, "name": "group_a"},
+            {"instance_id": 102, "group_id": 20, "name": "group_b"},
+            {"instance_id": 103, "group_id": 10, "name": "group_a"},
+        ]
+        assert ctx_rel["parents"].to_pylist() == [
+            {"instance_id": 102, "parent_id": 100, "label": "parent_alpha"},
+        ]
+
+        # Exact PIT attributes & mutable FK edge columns in streamed predict chunks.
+        assert [
+            (r["instance_id"], r["state"], r["priority"], r[group_edge], r[parent_edge])
+            for r in pred_rel[state_table].to_pylist()
+        ] == [
+            (201, "in_progress", "high", 20, 100),
+            (202, "closed", "high", 20, 100),
+            (203, "closed", "low", 30, None),
+        ]
+        assert pred_rel["groups"].to_pylist() == [
+            {"instance_id": 201, "group_id": 20, "name": "group_b"},
+            {"instance_id": 202, "group_id": 20, "name": "group_b"},
+            {"instance_id": 203, "group_id": 30, "name": "group_c"},
+        ]
+        assert pred_rel["parents"].to_pylist() == [
+            {"instance_id": 201, "parent_id": 100, "label": "parent_alpha"},
+            {"instance_id": 202, "parent_id": 100, "label": "parent_alpha"},
+        ]
+
+        # Decoded sdm.RelatedTables parity when sdm is installed.
+        sdm = _optional_sdm()
+        if sdm is not None:
+            sdm_one = arrow_to_sdm(oneshot)
+            sdm_ctx = arrow_to_sdm_context(ctx_batch)
+            sdm_q0 = arrow_to_sdm_query(query_chunks[0])
+            assert isinstance(sdm_one["related_context_tables"], sdm.RelatedTables)
+            assert isinstance(sdm_ctx["related_context_tables"], sdm.RelatedTables)
+            assert isinstance(sdm_q0["related_query_tables"], sdm.RelatedTables)
+            assert sdm_ctx["y_context"].to_arrow()["__fm_target"].to_pylist() == [
+                1.0,
+                2.0,
+                1.0,
+            ]
+            assert [
+                (r["instance_id"], r["state"], r[group_edge], r[parent_edge])
+                for r in sdm_q0["related_query_tables"]
+                .tables[state_table]
+                .to_arrow()
+                .to_pylist()
+            ] == [
+                (201, "in_progress", 20, 100),
+                (202, "closed", 20, 100),
+            ]
     finally:
         kumo.configure(scratch_dir=previous)

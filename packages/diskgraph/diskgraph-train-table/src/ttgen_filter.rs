@@ -16,7 +16,7 @@ use crate::ttgen_resolve::{
     ResolvedRowFilterRhs, ResolvedStageFilter, ResolvedStageFilterRhs,
 };
 use crate::ttgen_traversal::{
-    dispatch_multicat_row, edge_version_override, node_row, read_versioned_row_at,
+    dispatch_multicat_row, edge_version_override, node_row_checked, read_versioned_row_at,
     row_column_number, row_column_value, sidecar_error, MulticatDispatchOutcome, MulticatToken,
 };
 
@@ -153,7 +153,7 @@ where
     }
     let has_remote_versions = filter.is_some_and(row_filter_uses_versioned_data);
     if !scan_all_versions && !current_table.has_versions() && !has_remote_versions {
-        let base = node_row(current_table, current_node);
+        let base = node_row_checked(current_table, current_node)?;
         if let Some(f) = filter {
             if !eval_row_filter_on_row_at_checked(
                 f,
@@ -201,7 +201,7 @@ where
             if let Some(sv) = current_table.shard_versions_ref(shard_idx) {
                 if sv.has_version(local).map_err(sidecar_error)? {
                     let (Some(base), Some(decoder)) = (
-                        node_row(current_table, current_node),
+                        node_row_checked(current_table, current_node)?,
                         current_table.node_data_decoder(),
                     ) else {
                         return Err(sidecar_error(format!(
@@ -251,7 +251,7 @@ where
         }
     }
 
-    let base = node_row(current_table, current_node);
+    let base = node_row_checked(current_table, current_node)?;
     if matches_subinterval(base, None, None)? {
         return on_match(base);
     }
@@ -507,6 +507,7 @@ fn resolve_row_lhs(
         ResolvedRowFilterLhs::Column { col_idx, .. } => {
             Ok(row_column_number(current_table, row, *col_idx))
         }
+        ResolvedRowFilterLhs::VirtualChangedAt => Ok(tau.map(Value::Int)),
         ResolvedRowFilterLhs::Remote { path, col_idx } => {
             resolve_remote_value_at(path, current_node, *col_idx, tau)
         }
@@ -540,6 +541,12 @@ fn eval_row_membership(
             *col_idx,
             semantic_type.as_deref() == Some("multicategorical"),
         ),
+        ResolvedRowFilterLhs::VirtualChangedAt => {
+            let Some(t) = tau else {
+                return Ok(None);
+            };
+            return Ok(Some(compare_values(&Value::Int(t), op, rhs)));
+        }
         // Remote (sub-traversal) membership is not produced by the compiler.
         // A scalar `Contains`/`NotContains` here is a `LIKE '%x%'` substring
         // test, so route the whole-cell value through `compare_values` (which

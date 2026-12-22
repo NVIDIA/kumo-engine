@@ -282,9 +282,11 @@ def export(snapshot: Any, connector: Any, path: str,
         _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
         _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)
         event_cfg = source / _EVENT_TABLE_GRAPH_CONFIG_FILE
+        event_cfg_bytes: Optional[bytes] = None
         if event_cfg.is_file():
+            event_cfg_bytes = event_cfg.read_bytes()
             _write(filesystem, f'{base}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}',
-                   event_cfg.read_bytes())
+                   event_cfg_bytes)
         marker = {
             'format': _FORMAT,
             'snapshot_id': snapshot.id,
@@ -297,6 +299,10 @@ def export(snapshot: Any, connector: Any, path: str,
             'range_bytes': _RANGE_BYTES,
             'crc32': crc32,
         }
+        if event_cfg_bytes is not None:
+            marker['event_table_graph_config_sha256'] = _fingerprint(
+                event_cfg_bytes)
+            marker['event_table_graph_config_size'] = len(event_cfg_bytes)
         _commit(filesystem, root, generation, json.dumps(marker).encode())
     except BaseException:
         if observer is not None:
@@ -333,10 +339,21 @@ def _holds_copy(connector: Any, location: str, snapshot_id: str,
             return False
         event_cfg = index / _EVENT_TABLE_GRAPH_CONFIG_FILE
         if event_cfg.is_file():
+            local_bytes = event_cfg.read_bytes()
+            if (manifest.get('event_table_graph_config_sha256')
+                    != _fingerprint(local_bytes)
+                    or manifest.get('event_table_graph_config_size')
+                    != len(local_bytes)
+                    or remote.get(_EVENT_TABLE_GRAPH_CONFIG_FILE)
+                    != len(local_bytes)):
+                return False
             return _read_bytes(
                 filesystem,
                 f'{root}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}',
-            ) == event_cfg.read_bytes()
+            ) == local_bytes
+        if (manifest.get('event_table_graph_config_sha256') is not None
+                or _EVENT_TABLE_GRAPH_CONFIG_FILE in remote):
+            return False
         return True
     except Exception:
         return False
@@ -412,6 +429,16 @@ def read(connector: Any, path: str) -> Tuple[str, dict]:
             or not isinstance(generation, str)
             or not _GENERATION.fullmatch(generation)):
         raise _corrupt(path, 'malformed manifest')
+    cfg_sha = manifest.get('event_table_graph_config_sha256')
+    cfg_size = manifest.get('event_table_graph_config_size')
+    if (cfg_sha is not None
+            and (not isinstance(cfg_sha, str) or not _KEY.fullmatch(cfg_sha))):
+        raise _corrupt(path, 'malformed event_table_graph_config_sha256')
+    if (cfg_size is not None
+            and (type(cfg_size) is not int or cfg_size < 0)):
+        raise _corrupt(path, 'malformed event_table_graph_config_size')
+    if (cfg_sha is None) != (cfg_size is None):
+        raise _corrupt(path, 'incomplete event_table_graph_config metadata')
     return f'{root}/{generation}', manifest
 
 
@@ -475,11 +502,27 @@ def _index_files(
         snapshot_manifest = _read_bytes(filesystem, f'{root}/{PROVENANCE_FILE}')
     except FileNotFoundError:
         snapshot_manifest = None
+    expected_cfg_sha = manifest.get('event_table_graph_config_sha256')
+    expected_cfg_size = manifest.get('event_table_graph_config_size')
     try:
         event_table_graph_config = _read_bytes(
             filesystem, f'{root}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}')
     except FileNotFoundError:
+        if expected_cfg_sha is not None:
+            raise _corrupt(
+                path,
+                f'missing {_EVENT_TABLE_GRAPH_CONFIG_FILE}',
+            ) from None
         event_table_graph_config = None
+    else:
+        if expected_cfg_sha is not None:
+            if (len(event_table_graph_config) != expected_cfg_size
+                    or _fingerprint(event_table_graph_config)
+                    != expected_cfg_sha):
+                raise _corrupt(
+                    path,
+                    f'{_EVENT_TABLE_GRAPH_CONFIG_FILE} failed its checksum',
+                )
     return index_manifest, files, snapshot_manifest, event_table_graph_config
 
 

@@ -53,10 +53,13 @@ def assemble_graph(payload, seeds, graph):
     ready = {}
     for name, spec in payload._metadata["schema"]["related_tables"].items():
         node = graph.nodes[name]
+        table_pk = schema_view.tables[name]["primary_key"]
         columns = {}
         for column in spec["columns"]:
             if column == "instance_id":
                 columns[column] = pc.take(instance_ids, node.owners)
+            elif table_pk is None and column == "__fm_row_id":
+                columns[column] = pc.cast(node.ids, pa.int64())
             elif (name, column) in edge_columns:
                 columns[column] = edge_columns[(name, column)]
             else:

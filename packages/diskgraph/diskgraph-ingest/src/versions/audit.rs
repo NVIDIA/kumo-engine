@@ -381,6 +381,30 @@ impl<'a> AuditTable<'a> {
     }
 }
 
+fn resolve_columns(
+    audit: &AuditLogSpec,
+    path: &str,
+    metadata: &ArrowReaderMetadata,
+) -> Result<Vec<usize>> {
+    let roles = [
+        &audit.key,
+        &audit.changed_at,
+        &audit.column,
+        &audit.old_value,
+        &audit.new_value,
+    ];
+    let schema = metadata.schema();
+    roles
+        .into_iter()
+        .chain(&audit.table)
+        .map(|name| {
+            schema
+                .index_of(name)
+                .map_err(|_| anyhow!("audit log {path} has no column {name}"))
+        })
+        .collect()
+}
+
 fn collect_row_groups(
     audit: &AuditLogSpec,
 ) -> Result<Vec<(&String, ArrowReaderMetadata, usize, u64)>> {
@@ -390,6 +414,7 @@ fn collect_row_groups(
         let file = File::open(path).with_context(|| format!("open audit log {path}"))?;
         let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
             .with_context(|| format!("read audit log {path}"))?;
+        resolve_columns(audit, path, &metadata)?;
         for (group, meta) in metadata.metadata().row_groups().iter().enumerate() {
             groups.push((path, metadata.clone(), group, first_row));
             first_row += meta.num_rows() as u64;
@@ -1291,6 +1316,36 @@ pub(super) fn text_at(array: &ArrayRef, row: usize) -> Result<Option<&str>> {
     if is_null(array, row) {
         return Ok(None);
     }
+    if let DataType::Dictionary(key_type, _) = array.data_type() {
+        macro_rules! dict_lookup {
+            ($kt:ty) => {{
+                let dict = array.as_dictionary::<$kt>();
+                if dict.is_null(row) {
+                    return Ok(None);
+                }
+                let raw_key = dict.keys().value(row);
+                let key = usize::try_from(raw_key)
+                    .map_err(|_| anyhow!("negative dictionary key {raw_key}"))?;
+                ensure!(
+                    key < dict.values().len(),
+                    "dictionary key {key} out of bounds (len {})",
+                    dict.values().len()
+                );
+                return text_at(dict.values(), key);
+            }};
+        }
+        match key_type.as_ref() {
+            DataType::Int8 => dict_lookup!(arrow_array::types::Int8Type),
+            DataType::Int16 => dict_lookup!(arrow_array::types::Int16Type),
+            DataType::Int32 => dict_lookup!(arrow_array::types::Int32Type),
+            DataType::Int64 => dict_lookup!(arrow_array::types::Int64Type),
+            DataType::UInt8 => dict_lookup!(arrow_array::types::UInt8Type),
+            DataType::UInt16 => dict_lookup!(arrow_array::types::UInt16Type),
+            DataType::UInt32 => dict_lookup!(arrow_array::types::UInt32Type),
+            DataType::UInt64 => dict_lookup!(arrow_array::types::UInt64Type),
+            other => bail!("unsupported dictionary key type {other}"),
+        }
+    }
     let text = if let Some(strings) = array.as_string_opt::<i32>() {
         strings.value(row)
     } else if let Some(strings) = array.as_string_opt::<i64>() {
@@ -1536,5 +1591,103 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("mem_budget_mb must be >= 1"));
+    }
+
+    #[test]
+    fn empty_audit_log_missing_required_columns_is_rejected() -> Result<()> {
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("empty.parquet");
+        // Write a 0-row-group Parquet file that is missing required audit columns.
+        let schema = Arc::new(Schema::new(vec![Field::new("unrelated", DataType::Int64, true)]));
+        let file = std::fs::File::create(&path)?;
+        let writer = ArrowWriter::try_new(file, schema, None)?;
+        writer.close()?;
+
+        let audit = AuditLogSpec {
+            paths: vec![path.to_string_lossy().into_owned()],
+            table: None,
+            key: "key".to_string(),
+            column: "col".to_string(),
+            old_value: "old".to_string(),
+            new_value: "new".to_string(),
+            changed_at: "at".to_string(),
+            ignore_unknown_tables: false,
+        };
+        let mut report = VersionsReport::new("b1".to_string());
+        let ineligible = std::collections::HashMap::new();
+        let err = read_log(&audit, &ineligible, || Ok(Vec::new()), &mut [], &mut report).unwrap_err();
+        assert!(err.to_string().contains("column"), "{err:#}");
+
+        let collector = AuditSpillCollector::new(&[], tmp.path(), 1024 * 1024);
+        let err2 = read_log_streaming(
+            &audit,
+            &[],
+            &ineligible,
+            || Ok(Vec::new()),
+            &collector,
+            &mut report,
+        )
+        .unwrap_err();
+        assert!(err2.to_string().contains("column"), "{err2:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn scan_ineligible_or_unknown_tables_supports_dictionary_table_column() -> Result<()> {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{DictionaryArray, Int64Array, RecordBatch, StringArray, TimestampSecondArray};
+        use parquet::arrow::ArrowWriter;
+
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("dict_audit.parquet");
+        let tbl: DictionaryArray<Int32Type> = ["mystery", "mystery"].into_iter().collect();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("tbl", Arc::new(tbl) as ArrayRef),
+            ("key", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+            ("col", Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef),
+            ("old", Arc::new(StringArray::from(vec![Some("1"), Some("2")])) as ArrayRef),
+            ("new", Arc::new(StringArray::from(vec![Some("3"), Some("4")])) as ArrayRef),
+            ("at", Arc::new(TimestampSecondArray::from(vec![100, 200])) as ArrayRef),
+        ])?;
+        let file = std::fs::File::create(&path)?;
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let audit = AuditLogSpec {
+            paths: vec![path.to_string_lossy().into_owned()],
+            table: Some("tbl".to_string()),
+            key: "key".to_string(),
+            column: "col".to_string(),
+            old_value: "old".to_string(),
+            new_value: "new".to_string(),
+            changed_at: "at".to_string(),
+            ignore_unknown_tables: false,
+        };
+        let mut report = VersionsReport::new("b1".to_string());
+        let ineligible = std::collections::HashMap::new();
+        scan_ineligible_or_unknown_tables_only(&audit, &ineligible, &mut report)?;
+        assert_eq!(
+            report
+                .refusals
+                .get(reasons::UNKNOWN_TABLE_IN_AUDIT)
+                .map(|g| g.count),
+            Some(2)
+        );
+        // Also exercise text_at directly on DictionaryArray (Int32 and UInt16 keys).
+        let dict_i32: DictionaryArray<Int32Type> = [Some("alpha"), None, Some("beta")].into_iter().collect();
+        let arr_i32: ArrayRef = Arc::new(dict_i32);
+        assert_eq!(text_at(&arr_i32, 0)?, Some("alpha"));
+        assert_eq!(text_at(&arr_i32, 1)?, None);
+        assert_eq!(text_at(&arr_i32, 2)?, Some("beta"));
+        let dict_u16: DictionaryArray<arrow_array::types::UInt16Type> =
+            [Some("gamma"), Some("delta")].into_iter().collect();
+        let arr_u16: ArrayRef = Arc::new(dict_u16);
+        assert_eq!(text_at(&arr_u16, 0)?, Some("gamma"));
+        assert_eq!(text_at(&arr_u16, 1)?, Some("delta"));
+        Ok(())
     }
 }

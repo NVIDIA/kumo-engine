@@ -37,9 +37,10 @@ use rayon::prelude::*;
 
 use super::super::event_table::{
     build_event_table_spec, build_table_plan, choose_event_time_column, load_or_external_sort,
-    make_sample, merge_refusals, record_refusal, run_base_pass, EventTableBaseState,
-    EventTableOptions, EventTableSummary, Pass2IoBudget, TablePlan, MAX_AUTO_BUCKETS,
-    PASS2_MAX_TOTAL_FDS, TARGET_BUCKET_RAM_BYTES, WRITE_BATCH_ROWS,
+    make_sample, merge_refusals, pass1_workers_and_buf_cap, record_refusal, run_base_pass,
+    validate_event_table_name, EventTableBaseState, EventTableOptions, EventTableSummary,
+    Pass2IoBudget, TablePlan, MAX_AUTO_BUCKETS, PASS2_MAX_TOTAL_FDS, TARGET_BUCKET_RAM_BYTES,
+    WRITE_BATCH_ROWS,
 };
 use super::super::event_types::{
     build_event_schema, clock_to_timestamp_unit, compute_timeless_v0_timestamp, floor_ticks,
@@ -176,7 +177,7 @@ struct BucketMergeContext<'a> {
     cand_col_indices: &'a [usize],
     roles: &'a ColumnRoles,
     clock: TimeUnit,
-    pass2_v0_fallback: i64,
+    pass2_v0_fallback: Option<i64>,
     table_spill: &'a Path,
     per_worker_budget: usize,
     io_budget: Pass2IoBudget,
@@ -284,7 +285,24 @@ fn merge_state_bucket(
                 floor_ticks(ns, ctx.clock).context("base row create_time overflows index clock")
             })
             .transpose()?;
-        let v0_ts = create_tick.unwrap_or(ctx.pass2_v0_fallback);
+        let v0_ts = match (create_tick, ctx.pass2_v0_fallback) {
+            (Some(ct), _) => ct,
+            (None, Some(v0)) => v0,
+            (None, None) => {
+                record_refusal(
+                    &mut outcome.refusals,
+                    reasons::UNPARSABLE,
+                    make_sample(
+                        &ctx.table.name,
+                        ctx.table.create_time.as_deref(),
+                        Some(base.pk_val.display_short()),
+                        None,
+                        "base row is missing create_time on a table declaring create_time".into(),
+                    ),
+                );
+                continue;
+            }
+        };
 
         if raw_versions.is_empty() {
             if outcome.refusals.is_empty() && !ctx.cand_col_indices.is_empty() {
@@ -609,6 +627,7 @@ pub(in crate::versions) fn materialize_state_table_events(
     }
 
     let event_table_name = format!("{}{}", table.name, options.table_suffix);
+    validate_event_table_name(&event_table_name)?;
     let preferred_time = match history {
         StateHistorySpec::Snapshots(s) => s.snapshot_time.as_deref().unwrap_or("changed_at"),
         StateHistorySpec::Scd2(s) => s.valid_from.as_str(),
@@ -640,8 +659,9 @@ pub(in crate::versions) fn materialize_state_table_events(
     fs::create_dir_all(&raw_stage_out)?;
     fs::create_dir_all(&final_stage_out)?;
 
-    let buf_cap = (mem_budget_bytes / (2 * workers * num_buckets).max(1))
-        .clamp(STATE_SHARD_BUF_CAP_MIN, STATE_SHARD_BUF_CAP_MAX);
+    let (pass1_workers, buf_cap) =
+        pass1_workers_and_buf_cap(mem_budget_bytes, workers, 1, num_buckets);
+    let buf_cap = buf_cap.clamp(STATE_SHARD_BUF_CAP_MIN.min(buf_cap), STATE_SHARD_BUF_CAP_MAX);
 
     // Pass 1A: Stream state rows into hash-partitioned LZ4 spill buckets.
     let mut state_stream_paths = pool.install(|| {
@@ -673,8 +693,9 @@ pub(in crate::versions) fn materialize_state_table_events(
     })?;
 
     // Pass 1B: Partition base table rows with the exact same hash function.
-    let mut base_pass =
-        pool.install(|| run_base_pass(t_idx, &plan, spill_dir, num_buckets, buf_cap))?;
+    let mut base_pass = pool.install(|| {
+        run_base_pass(t_idx, &plan, spill_dir, num_buckets, pass1_workers, buf_cap)
+    })?;
     merge_refusals(gate_report, base_pass.refusals);
 
     if gate_report.status == VersionsStatus::Refused {
@@ -687,7 +708,7 @@ pub(in crate::versions) fn materialize_state_table_events(
     // `i64::MIN` during Pass 2 and patch them in Pass 3 once the minimum actual
     // transition tick across all entities is known (`ceil_ticks` never returns `i64::MIN`).
     let needs_v0_patch = plan.create_idx.is_none();
-    let pass2_v0_fallback = if needs_v0_patch { i64::MIN } else { 0 };
+    let pass2_v0_fallback = needs_v0_patch.then_some(i64::MIN);
 
     let roles = config_column_roles(config, table, options.allow_mutable_fkeys)?;
     let max_p2 = workers.min(num_buckets).clamp(1, PASS2_MAX_TOTAL_FDS / 5);

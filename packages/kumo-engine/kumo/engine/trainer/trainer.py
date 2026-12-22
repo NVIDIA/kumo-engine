@@ -1765,6 +1765,18 @@ class Trainer:
         check_prediction_precision(
             self._timestamp_precision,
             index_timestamp_precision(snapshot.index_path))
+        if prediction_table is not None:
+            table_semantics = getattr(
+                prediction_table, 'history_semantics', 'window_end')
+            if table_semantics != self._history_semantics:
+                raise ValueError(
+                    f"PredictionTable was generated with "
+                    f"history_semantics={table_semantics!r}, but this Trainer "
+                    f"was fitted with "
+                    f"history_semantics={self._history_semantics!r}; "
+                    f"regenerate the prediction table with "
+                    f"history_semantics={self._history_semantics!r}."
+                )
         table = (prediction_table if prediction_table is not None else
                  self._prediction_table(
                      snapshot, entities, prediction_time, strict=(
@@ -1808,7 +1820,12 @@ class Trainer:
             history_semantics=self._history_semantics,
         )
                 if entities is None else PredictionTable.from_source_table(
-                    entities, pq=query, snapshot=snapshot, plan=plan))
+                    entities,
+                    pq=query,
+                    snapshot=snapshot,
+                    plan=plan,
+                    history_semantics=self._history_semantics,
+                ))
 
     def _predict(
         self,

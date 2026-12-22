@@ -1855,7 +1855,7 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     //    When lag_timesteps > 0, don't skip entities that fail the filter.
     //    Instead, emit rows with entity_include_bit = false (needed for
     //    autoregressive lag features in the ML model).
-    let base = node_row(&plan.entity_table, entity_node);
+    let base = node_row_checked(&plan.entity_table, entity_node)?;
     let mut entity_rows = if plan.entity_table.has_versions() {
         VersionedRow::new(&plan.entity_table, entity_node, base)?
     } else {
@@ -1910,7 +1910,7 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
             entity_node,
             row,
             &seed.cols,
-            &seed.cols,
+            None,
             None,
             Some(ts.raw()),
             aliases,
@@ -1962,8 +1962,6 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     // 5. Iterate valid timestamps
     let mut seed_version = 0;
     for &ts in timestamps.iter().take(last_valid).skip(first_valid) {
-        let mut row = base;
-        let mut label_cols = None;
         if let Some(rows) = &mut entity_rows {
             let version = rows.version(ts.raw())?;
             if seed.is_none() || version != seed_version || filter_uses_versioned_data {
@@ -1978,9 +1976,6 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
             if !seed.as_ref().expect("entity seed initialized").include && plan.lag_timesteps <= 0 {
                 continue;
             }
-            let label_version = rows.version(plan.label_end(ts).raw())?;
-            row = rows.row(label_version)?;
-            label_cols = (label_version != version).then(|| entity_columns(plan, row));
         } else if filter_uses_versioned_data {
             let s = entity_seed(plan, entity_node, base, Some(ts.raw()))?;
             if !s.include && plan.lag_timesteps <= 0 {
@@ -1995,9 +1990,9 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
         if execute_stages(
             plan,
             entity_node,
-            row,
+            base,
             &current_seed.cols,
-            label_cols.as_deref().unwrap_or(&current_seed.cols),
+            entity_rows.as_mut(),
             Some(ts),
             Some(ts.raw()),
             aliases,
@@ -2628,7 +2623,14 @@ fn execute_target_sequence<U: UnitSystem>(
                 .row_filter
                 .as_ref()
                 .is_some_and(row_filter_uses_entity_column));
+    let needs_exact_fact_time = plan.has_temporal
+        && plan.history_semantics != HistorySemantics::WindowEnd
+        && agg
+            .path
+            .iter()
+            .any(|e| e.exact_fact_time_col_idx.is_some());
     let can_optimize = !uses_versions
+        && !needs_exact_fact_time
         && agg.path.len() == 1
         && matches!(agg.window, Some(ResolvedWindow::Fixed { .. }));
 
@@ -2830,12 +2832,48 @@ fn execute_target_sequence<U: UnitSystem>(
 /// `link_frequencies` is populated with occurrence counts when a `ListDistinct`
 /// aggregation runs. Only the last ListDistinct's counts are kept (the target).
 #[allow(clippy::too_many_arguments)]
+fn resolve_op_entity_cols<'a, U: UnitSystem>(
+    plan: &ResolvedPlan<U>,
+    alias_idx: usize,
+    window: Option<&ResolvedWindow<U>>,
+    row_filter: Option<&ResolvedRowFilter>,
+    observation_ts: Option<Abs<U>>,
+    seed_cols: &'a [Option<Value>],
+    entity_rows: &mut Option<&mut VersionedRow<'_>>,
+    cache: &'a mut Vec<(i64, Vec<Option<Value>>)>,
+) -> TTGenResult<&'a [Option<Value>]> {
+    let Some(ts) = observation_ts else {
+        return Ok(seed_cols);
+    };
+    if !plan.label_aliases.contains(&alias_idx)
+        || !row_filter.is_some_and(row_filter_uses_entity_column)
+    {
+        return Ok(seed_cols);
+    }
+    let Some(rows) = entity_rows.as_deref_mut() else {
+        return Ok(seed_cols);
+    };
+    let cutoff = plan.op_window_end(window, ts).raw();
+    if cutoff == ts.raw() {
+        return Ok(seed_cols);
+    }
+    if let Some(pos) = cache.iter().position(|(c, _)| *c == cutoff) {
+        return Ok(&cache[pos].1);
+    }
+    let version = rows.version(cutoff)?;
+    let row = rows.row(version)?;
+    let cols = entity_columns(plan, row);
+    cache.push((cutoff, cols));
+    Ok(&cache.last().unwrap().1)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_stages<U: UnitSystem>(
     plan: &ResolvedPlan<U>,
     entity_node: u64,
     entity_row: Option<&[u8]>,
     seed_cols: &[Option<Value>],
-    entity_cols: &[Option<Value>],
+    mut entity_rows: Option<&mut VersionedRow<'_>>,
     observation_ts: Option<Abs<U>>,
     anchor_tau: Option<i64>,
     aliases: &mut [Option<Value>],
@@ -2843,6 +2881,7 @@ fn execute_stages<U: UnitSystem>(
     link_split_values: &mut Vec<Value>,
 ) -> TTGenResult<bool> {
     let stage_tau = observation_ts.map(|t| t.raw()).or(anchor_tau);
+    let mut label_cols_cache: Vec<(i64, Vec<Option<Value>>)> = Vec::new();
     for stage in &plan.stages {
         let mut position = 0;
         while position < stage.ops.len() {
@@ -2859,57 +2898,69 @@ fn execute_stages<U: UnitSystem>(
                     })
                     .collect::<Vec<_>>();
                 if !group.is_empty() {
+                    let needs_exact_fact_time = plan.has_temporal
+                        && plan.history_semantics != HistorySemantics::WindowEnd
+                        && group.iter().any(|agg| {
+                            agg.path
+                                .first()
+                                .is_some_and(|e| e.exact_fact_time_col_idx.is_some())
+                        });
                     let cutoff = observation_ts.unwrap_or(Abs::from_raw(0));
-                    if let Some(values) = execute_numeric_group(
-                        &group,
-                        &[entity_node],
-                        &[cutoff],
-                        NumericAggregatePolicy::Pql,
-                        |aggregate, root, timestamp| {
-                            let windows = group
-                                .iter()
-                                .map(|operation| match &operation.window {
-                                    Some(window) => window.sort_keys(timestamp).ok_or_else(|| {
-                                        TTGenError::InvalidPlan(
-                                            "aggregate window exceeds the clock".into(),
-                                        )
-                                    }),
-                                    None => Ok((None, u64::MAX)),
+                    let numeric_values = if needs_exact_fact_time {
+                        None
+                    } else {
+                        execute_numeric_group(
+                            &group,
+                            &[entity_node],
+                            &[cutoff],
+                            NumericAggregatePolicy::Pql,
+                            |aggregate, root, timestamp| {
+                                let windows = group
+                                    .iter()
+                                    .map(|operation| match &operation.window {
+                                        Some(window) => window.sort_keys(timestamp).ok_or_else(|| {
+                                            TTGenError::InvalidPlan(
+                                                "aggregate window exceeds the clock".into(),
+                                            )
+                                        }),
+                                        None => Ok((None, u64::MAX)),
+                                    })
+                                    .collect::<TTGenResult<Vec<_>>>()?;
+                                // Offset overlap does not imply encoded-key overlap:
+                                // coarse relation clocks may collapse a window.
+                                // Read the enclosing range and retain each consumer's
+                                // own selection below, including empty/touching ranges.
+                                let (lower, upper) = enclosing_numeric_windows(&windows)
+                                    .expect("nonempty aggregate group");
+                                let edge = &aggregate.path[0];
+                                let edges = iter_edge_at_checked(
+                                    &edge.src_table,
+                                    edge.relation_idx,
+                                    &edge.layout,
+                                    root,
+                                    Some((lower, upper)),
+                                    None,
+                                )?;
+                                let ranges = windows
+                                    .iter()
+                                    .map(|&(lo, hi)| {
+                                        let start = edges.partition_point(|edge| edge.sort_key > hi);
+                                        let end = lo.map_or(edges.len(), |lo| {
+                                            start
+                                                + edges[start..]
+                                                    .partition_point(|edge| edge.sort_key > lo)
+                                        });
+                                        start..end
+                                    })
+                                    .collect();
+                                Ok(NumericRows::WindowedNodes {
+                                    nodes: edges.into_iter().map(|edge| edge.dst_node).collect(),
+                                    ranges,
                                 })
-                                .collect::<TTGenResult<Vec<_>>>()?;
-                            // Offset overlap does not imply encoded-key overlap:
-                            // coarse relation clocks may collapse a window.
-                            // Read the enclosing range and retain each consumer's
-                            // own selection below, including empty/touching ranges.
-                            let (lower, upper) = enclosing_numeric_windows(&windows)
-                                .expect("nonempty aggregate group");
-                            let edge = &aggregate.path[0];
-                            let edges = iter_edge_at_checked(
-                                &edge.src_table,
-                                edge.relation_idx,
-                                &edge.layout,
-                                root,
-                                Some((lower, upper)),
-                                None,
-                            )?;
-                            let ranges = windows
-                                .iter()
-                                .map(|&(lo, hi)| {
-                                    let start = edges.partition_point(|edge| edge.sort_key > hi);
-                                    let end = lo.map_or(edges.len(), |lo| {
-                                        start
-                                            + edges[start..]
-                                                .partition_point(|edge| edge.sort_key > lo)
-                                    });
-                                    start..end
-                                })
-                                .collect();
-                            Ok(NumericRows::WindowedNodes {
-                                nodes: edges.into_iter().map(|edge| edge.dst_node).collect(),
-                                ranges,
-                            })
-                        },
-                    )? {
+                            },
+                        )?
+                    };
+                    if let Some(values) = numeric_values {
                         for (aggregate, mut column) in group.iter().zip(values) {
                             aliases[aggregate.alias_idx] = column.pop().unwrap();
                         }
@@ -2919,11 +2970,16 @@ fn execute_stages<U: UnitSystem>(
                     // A declined group must fall back once per operation, not
                     // retry each shrinking suffix and decode the same rows again.
                     for aggregate in &group {
-                        let op_cols = if plan.label_aliases.contains(&aggregate.alias_idx) {
-                            entity_cols
-                        } else {
-                            seed_cols
-                        };
+                        let op_cols = resolve_op_entity_cols(
+                            plan,
+                            aggregate.alias_idx,
+                            aggregate.window.as_ref(),
+                            aggregate.row_filter.as_ref(),
+                            observation_ts,
+                            seed_cols,
+                            &mut entity_rows,
+                            &mut label_cols_cache,
+                        )?;
                         aliases[aggregate.alias_idx] = execute_aggregate(
                             plan,
                             entity_node,
@@ -2942,11 +2998,16 @@ fn execute_stages<U: UnitSystem>(
             let op = &stage.ops[position];
             let result = match op {
                 ResolvedOp::Aggregate(agg) => {
-                    let op_cols = if plan.label_aliases.contains(&agg.alias_idx) {
-                        entity_cols
-                    } else {
-                        seed_cols
-                    };
+                    let op_cols = resolve_op_entity_cols(
+                        plan,
+                        agg.alias_idx,
+                        agg.window.as_ref(),
+                        agg.row_filter.as_ref(),
+                        observation_ts,
+                        seed_cols,
+                        &mut entity_rows,
+                        &mut label_cols_cache,
+                    )?;
                     execute_aggregate(
                         plan,
                         entity_node,
@@ -2959,11 +3020,16 @@ fn execute_stages<U: UnitSystem>(
                     )?
                 }
                 ResolvedOp::HasEdges(has_edges) => {
-                    let op_cols = if plan.label_aliases.contains(&has_edges.alias_idx) {
-                        entity_cols
-                    } else {
-                        seed_cols
-                    };
+                    let op_cols = resolve_op_entity_cols(
+                        plan,
+                        has_edges.alias_idx,
+                        has_edges.window.as_ref(),
+                        has_edges.row_filter.as_ref(),
+                        observation_ts,
+                        seed_cols,
+                        &mut entity_rows,
+                        &mut label_cols_cache,
+                    )?;
                     execute_has_edges(
                         plan,
                         entity_node,
@@ -3089,7 +3155,7 @@ fn execute_stages<U: UnitSystem>(
                         let mut results = execute_target_sequence(
                             plan,
                             entity_node,
-                            entity_cols,
+                            seed_cols,
                             base_ts,
                             agg,
                             &active_offsets,
@@ -3114,7 +3180,7 @@ fn execute_stages<U: UnitSystem>(
                             execute_target_sequence(
                                 plan,
                                 entity_node,
-                                entity_cols,
+                                seed_cols,
                                 base_ts,
                                 agg,
                                 &seq.future_offsets,
@@ -3403,7 +3469,7 @@ fn row_filter_uses_changed_local_col(filter: &ResolvedRowFilter, table: &TableRe
     match filter {
         ResolvedRowFilter::Compare { lhs, .. } => match lhs {
             ResolvedRowFilterLhs::Column { col_idx, .. } => col_is_changed(table, *col_idx),
-            ResolvedRowFilterLhs::Remote { .. } => false,
+            ResolvedRowFilterLhs::VirtualChangedAt | ResolvedRowFilterLhs::Remote { .. } => false,
         },
         ResolvedRowFilter::And(fs) | ResolvedRowFilter::Or(fs) => {
             fs.iter().any(|f| row_filter_uses_changed_local_col(f, table))

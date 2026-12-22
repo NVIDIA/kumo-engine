@@ -210,14 +210,59 @@ pub fn materialize_event_tables_in_temp(
     Ok(TempEventTables { materialized, _temp_dir: temp_dir })
 }
 
+pub(super) const MAX_EVENT_TABLE_PARTITIONS: usize = 4096;
+
+pub(super) fn validate_event_table_name(name: &str) -> Result<()> {
+    ensure!(!name.trim().is_empty(), "event table name cannot be empty");
+    ensure!(
+        !name.contains('/') && !name.contains('\\'),
+        "event table name {name:?} must be a single path segment without path separators"
+    );
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => bail!("event table name {name:?} must be a single safe path component"),
+    }
+}
+
+pub(super) fn pass1_workers_and_buf_cap(
+    mem_budget_bytes: usize,
+    max_workers: usize,
+    num_tables: usize,
+    num_buckets: usize,
+) -> (usize, usize) {
+    let tables = num_tables.max(1);
+    let buckets = num_buckets.max(1);
+    let target_bytes = (mem_budget_bytes / 2).max(64 * 1024);
+    let per_worker_min = tables.saturating_mul(buckets).saturating_mul(4 * 1024).max(1);
+    let active_workers = (target_bytes / per_worker_min).clamp(1, max_workers.max(1));
+    let total_slots = active_workers
+        .saturating_mul(tables)
+        .saturating_mul(buckets)
+        .max(1);
+    let buf_cap = (target_bytes / total_slots).clamp(512, 64 * 1024);
+    (active_workers, buf_cap)
+}
+
 pub fn materialize_event_tables(
     config: &GraphConfig,
     spec: &HistorySpec,
     output_dir: &Path,
     options: &EventTableOptions,
 ) -> Result<MaterializedEventTables> {
+    spec.validate()?;
     ensure!(!options.table_suffix.trim().is_empty(), "event table suffix cannot be empty");
-    ensure!(options.partitions != Some(0), "event table partitions must be >= 1");
+    ensure!(
+        !options.table_suffix.contains('/') && !options.table_suffix.contains('\\'),
+        "event table suffix {:?} cannot contain path separators",
+        options.table_suffix
+    );
+    ensure!(
+        options
+            .partitions
+            .is_none_or(|p| (1..=MAX_EVENT_TABLE_PARTITIONS).contains(&p)),
+        "event table partitions must be in 1..={MAX_EVENT_TABLE_PARTITIONS}"
+    );
     ensure!(options.mem_budget_mb != Some(0), "event table mem_budget_mb must be >= 1");
     ensure!(config.timestamp_unit.is_index_clock(), "{:?} is not an index clock", config.timestamp_unit);
 
@@ -245,11 +290,32 @@ pub fn materialize_event_tables(
         .unwrap_or(512)
         .saturating_mul(1024 * 1024);
 
-    let stage_parent = output_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(stage_parent)
-        .with_context(|| format!("create parent directory {}", stage_parent.display()))?;
-    let spill_dir = TempDir::new_in(stage_parent).context("create event-table spill dir")?;
-    let out_stage = TempDir::new_in(stage_parent).context("create event-table output stage dir")?;
+    struct RemoveEmptyDirOnDrop<'a> {
+        dir: &'a Path,
+        active: bool,
+    }
+    impl Drop for RemoveEmptyDirOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = fs::remove_dir(self.dir);
+            }
+        }
+    }
+
+    let mut created_output_dir = RemoveEmptyDirOnDrop {
+        dir: output_dir,
+        active: !output_dir.exists(),
+    };
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("create event tables output dir {}", output_dir.display()))?;
+    let spill_dir = tempfile::Builder::new()
+        .prefix(".event-spill-")
+        .tempdir_in(output_dir)
+        .context("create event-table spill dir")?;
+    let out_stage = tempfile::Builder::new()
+        .prefix(".event-stage-")
+        .tempdir_in(output_dir)
+        .context("create event-table output stage dir")?;
 
     let mut updated_config = config.clone();
     let mut summaries = BTreeMap::new();
@@ -258,10 +324,10 @@ pub fn materialize_event_tables(
 
     if !plans.is_empty() {
     let num_buckets = choose_num_buckets(options, &plans, &audit_tasks, workers);
-    let base_buf_cap =
-        (mem_budget_bytes / (2 * workers * num_buckets).max(1)).clamp(4 * 1024, 64 * 1024);
-    let audit_buf_cap = (mem_budget_bytes / (2 * workers * num_buckets * plans.len().max(1)).max(1))
-        .clamp(4 * 1024, 64 * 1024);
+    let (base_workers, base_buf_cap) =
+        pass1_workers_and_buf_cap(mem_budget_bytes, workers, 1, num_buckets);
+    let (audit_workers, audit_buf_cap) =
+        pass1_workers_and_buf_cap(mem_budget_bytes, workers, plans.len(), num_buckets);
 
     for (t_idx, plan) in plans.iter().enumerate() {
         fs::create_dir_all(spill_dir.path().join(format!("t{t_idx}")))?;
@@ -270,7 +336,13 @@ pub fn materialize_event_tables(
 
     let mut audit_pass = pool.install(|| {
         run_audit_pass(
-            config.timestamp_unit, &plans, &audit_tasks, spill_dir.path(), num_buckets, audit_buf_cap,
+            config.timestamp_unit,
+            &plans,
+            &audit_tasks,
+            spill_dir.path(),
+            num_buckets,
+            audit_workers,
+            audit_buf_cap,
         )
     })?;
     merge_refusals(&mut gate_report, audit_pass.refusals);
@@ -279,7 +351,7 @@ pub fn materialize_event_tables(
     let mut base_row_counts = Vec::with_capacity(plans.len());
     for (t_idx, plan) in plans.iter().enumerate() {
         let bp = pool.install(|| {
-            run_base_pass(t_idx, plan, spill_dir.path(), num_buckets, base_buf_cap)
+            run_base_pass(t_idx, plan, spill_dir.path(), num_buckets, base_workers, base_buf_cap)
         })?;
         merge_refusals(&mut gate_report, bp.refusals);
         base_streams_per_table.push(bp.streams);
@@ -304,9 +376,9 @@ pub fn materialize_event_tables(
 
     for (t_idx, plan) in plans.iter().enumerate() {
         let timeless_v0_ts = if plan.create_idx.is_none() {
-            compute_timeless_v0_timestamp(plan.event_time_unit, audit_pass.min_tick[t_idx])?
+            Some(compute_timeless_v0_timestamp(plan.event_time_unit, audit_pass.min_tick[t_idx])?)
         } else {
-            0
+            None
         };
         let table_spill = spill_dir.path().join(format!("t{t_idx}"));
         let stage_out = out_stage.path().join(&plan.event_table_name);
@@ -389,7 +461,7 @@ pub fn materialize_event_tables(
                 changes: audit_pass.changes[t_idx],
                 event_rows: total_event_rows,
                 versioned_nodes: total_versioned_nodes,
-                v0_timestamp: plan.create_idx.is_none().then_some(timeless_v0_ts),
+                v0_timestamp: timeless_v0_ts,
                 timestamp_unit: plan.event_time_unit.token().to_string(),
             },
         );
@@ -432,15 +504,51 @@ pub fn materialize_event_tables(
         .validate()
         .context("validate rewritten GraphConfig for event_table mode")?;
 
-    fs::create_dir_all(output_dir)
-        .with_context(|| format!("create event tables output dir {}", output_dir.display()))?;
-    for (staged, final_dir) in staged_tables {
-        if final_dir.exists() {
-            fs::remove_dir_all(&final_dir).with_context(|| format!("replace existing {}", final_dir.display()))?;
+    let backup_root = tempfile::Builder::new()
+        .prefix(".event-old-")
+        .tempdir_in(output_dir)
+        .context("create event-table commit backup dir")?;
+    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged_tables.len());
+    let rollback = |committed: Vec<(PathBuf, Option<PathBuf>)>| {
+        for (prev_final, prev_bak) in committed.into_iter().rev() {
+            let _ = fs::remove_dir_all(&prev_final);
+            if let Some(prev_bak) = prev_bak {
+                let _ = fs::rename(&prev_bak, &prev_final);
+            }
         }
-        fs::rename(&staged, &final_dir)
-            .with_context(|| format!("commit event table {} -> {}", staged.display(), final_dir.display()))?;
+    };
+    for (idx, (staged, final_dir)) in staged_tables.into_iter().enumerate() {
+        let backup = match fs::symlink_metadata(&final_dir) {
+            Ok(_) => {
+                let bak = backup_root.path().join(format!("old-{idx}"));
+                if let Err(err) = fs::rename(&final_dir, &bak) {
+                    rollback(committed);
+                    return Err(err).with_context(|| {
+                        format!("backup existing {} -> {}", final_dir.display(), bak.display())
+                    });
+                }
+                Some(bak)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                rollback(committed);
+                return Err(err)
+                    .with_context(|| format!("inspect existing {}", final_dir.display()));
+            }
+        };
+        if let Err(err) = fs::rename(&staged, &final_dir) {
+            if let Some(bak) = backup {
+                let _ = fs::rename(&bak, &final_dir);
+            }
+            rollback(committed);
+            return Err(err).with_context(|| {
+                format!("commit event table {} -> {}", staged.display(), final_dir.display())
+            });
+        }
+        committed.push((final_dir, backup));
     }
+    drop(backup_root);
+    created_output_dir.active = false;
 
     Ok(MaterializedEventTables {
         config: updated_config,
@@ -696,6 +804,7 @@ fn prescan<'a>(
                     TableHistory::AuditLog(audit) => checked.push((table, pk_idx, audit)),
                     TableHistory::Snapshots(snap) => {
                         let event_table_name = format!("{}{}", table.name, options.table_suffix);
+                        validate_event_table_name(&event_table_name)?;
                         ensure!(
                             existing_ci.insert(event_table_name.to_lowercase()),
                             "generated event table name '{event_table_name}' collides with an existing table in config"
@@ -709,6 +818,7 @@ fn prescan<'a>(
                     }
                     TableHistory::Scd2(scd2) => {
                         let event_table_name = format!("{}{}", table.name, options.table_suffix);
+                        validate_event_table_name(&event_table_name)?;
                         ensure!(
                             existing_ci.insert(event_table_name.to_lowercase()),
                             "generated event table name '{event_table_name}' collides with an existing table in config"
@@ -764,6 +874,21 @@ fn prescan<'a>(
                         scoped_group: Some(gid),
                     });
                 }
+                if !audit.ignore_unknown_tables {
+                    for (opt_name, col_counts) in by_table {
+                        let row_count: u64 = col_counts.values().sum();
+                        let (raw_name, detail) = match opt_name.as_deref() {
+                            Some(name) => (
+                                name,
+                                format!("audit log row names table '{name}' which is not in the history spec"),
+                            ),
+                            None => ("<null>", "table column is null".to_string()),
+                        };
+                        refuse_n(report, reasons::UNKNOWN_TABLE, row_count, || {
+                            table_sample(raw_name, detail.clone())
+                        });
+                    }
+                }
             } else {
                 let (table, pk_idx) = members[0];
                 let mut col_counts: HashMap<Option<String>, u64> = HashMap::new();
@@ -788,6 +913,7 @@ fn prescan<'a>(
         (0..scoped_groups.len()).map(|_| HashMap::new()).collect();
     for d in discovered {
         let event_table_name = format!("{}{}", d.table.name, options.table_suffix);
+        validate_event_table_name(&event_table_name)?;
         ensure!(existing_ci.insert(event_table_name.to_lowercase()), "generated event table name '{event_table_name}' collides with an existing table in config");
         ensure!(matches!(d.table.source, DataSource::Parquet { .. }), "event_table mode currently requires a local Parquet source for table '{}'", d.table.name);
 
@@ -1059,6 +1185,7 @@ fn run_audit_pass(
     tasks: &[AuditRgTask],
     spill_dir: &Path,
     num_buckets: usize,
+    pass1_workers: usize,
     buf_cap: usize,
 ) -> Result<AuditPassOut> {
     let table_name_to_idx: HashMap<&str, usize> = plans.iter().enumerate().map(|(i, p)| (p.table.name.as_str(), i)).collect();
@@ -1080,8 +1207,10 @@ fn run_audit_pass(
         BTreeMap::<String, RefusalGroup>::new(),
     ));
 
-    tasks.par_iter().try_fold(
-        || AuditWorker {
+    let next_task = AtomicUsize::new(0);
+    let active_workers = pass1_workers.min(tasks.len().max(1)).max(1);
+    (0..active_workers).into_par_iter().try_for_each(|_| -> Result<()> {
+        let mut st = AuditWorker {
             accesses: plans.iter().map(|p| {
                 let mut hints = vec![RowAccessHints::default(); 5];
                 hints[0] = p.pk_hint.clone();
@@ -1094,8 +1223,13 @@ fn run_audit_pass(
             changes: vec![0; num_tables],
             refusals: BTreeMap::new(),
             key_buf: Vec::new(),
-        },
-        |mut st, task| -> Result<AuditWorker> {
+        };
+        loop {
+            let task_idx = next_task.fetch_add(1, AtomicOrdering::Relaxed);
+            if task_idx >= tasks.len() {
+                break;
+            }
+            let task = &tasks[task_idx];
             let req = task.cols.required_names();
             let reader = open_rg_reader(&task.path, &task.metadata, &req, task.rg_idx)?;
             let mut row_order = task.base_row_order;
@@ -1128,12 +1262,26 @@ fn run_audit_pass(
                     let t_idx = match &task.routing {
                         AuditTableRouting::Fixed(idx) => *idx,
                         AuditTableRouting::Scoped(map) => {
-                            let Some(tname) = tbl_arr.as_ref().and_then(|a| text_at(a, row).ok().flatten()) else { continue };
+                            let Some(tname) = tbl_arr
+                                .as_ref()
+                                .map(|a| text_at(a, row))
+                                .transpose()?
+                                .flatten()
+                            else {
+                                continue;
+                            };
                             let Some(&idx) = map.get(tname) else { continue };
                             idx
                         }
                         AuditTableRouting::All => {
-                            let Some(tname) = tbl_arr.as_ref().and_then(|a| text_at(a, row).ok().flatten()) else { continue };
+                            let Some(tname) = tbl_arr
+                                .as_ref()
+                                .map(|a| text_at(a, row))
+                                .transpose()?
+                                .flatten()
+                            else {
+                                continue;
+                            };
                             let Some(&idx) = table_name_to_idx.get(tname) else { continue };
                             idx
                         }
@@ -1185,14 +1333,13 @@ fn run_audit_pass(
                     if buf.len() >= buf_cap {
                         streams[t_idx].write_chunk(bucket, buf)?;
                         buf.clear();
+                        if buf.capacity() > buf_cap.saturating_mul(2) {
+                            buf.shrink_to(buf_cap);
+                        }
                     }
                 }
             }
-            Ok(st)
-        },
-    )
-    .try_for_each(|res| -> Result<()> {
-        let mut st = res?;
+        }
         for (t, buckets) in st.staging.iter_mut().enumerate() {
             for (b, buf) in buckets.iter_mut().enumerate() {
                 if !buf.is_empty() {
@@ -1240,6 +1387,7 @@ pub(super) fn run_base_pass(
     plan: &TablePlan<'_>,
     spill_dir: &Path,
     num_buckets: usize,
+    pass1_workers: usize,
     buf_cap: usize,
 ) -> Result<BasePassOut> {
     let pk_spec = &plan.table.columns[plan.pk_idx];
@@ -1254,16 +1402,23 @@ pub(super) fn run_base_pass(
     );
     let shared = Mutex::new((0u64, BTreeMap::<String, RefusalGroup>::new()));
 
-    plan.base_tasks.par_iter().try_fold(
-        || BaseWorker {
+    let next_task = AtomicUsize::new(0);
+    let active_workers = pass1_workers.min(plan.base_tasks.len().max(1)).max(1);
+    (0..active_workers).into_par_iter().try_for_each(|_| -> Result<()> {
+        let mut st = BaseWorker {
             access: RowAccess::new(plan.proj_hints.clone(), RowAccessStats::new(None)).with_clock(TimeUnit::Nanoseconds),
             staging: (0..num_buckets).map(|_| Vec::new()).collect(),
             base_rows: 0,
             refusals: BTreeMap::new(),
             key_buf: Vec::new(),
             values: Vec::with_capacity(plan.mut_col_indices.len()),
-        },
-        |mut st, task| -> Result<BaseWorker> {
+        };
+        loop {
+            let task_idx = next_task.fetch_add(1, AtomicOrdering::Relaxed);
+            if task_idx >= plan.base_tasks.len() {
+                break;
+            }
+            let task = &plan.base_tasks[task_idx];
             let reader = open_rg_reader(&task.path, &task.metadata, &src_names, task.rg_idx)?;
             for batch in reader {
                 let batch = batch.with_context(|| format!("read batch from {}", task.path))?;
@@ -1299,11 +1454,72 @@ pub(super) fn run_base_pass(
                     for (m_pos, &col_idx) in plan.mut_col_indices.iter().enumerate() {
                         st.values.push(read_cell_value(&mut st.access, 1 + m_pos, &plan.table.columns[col_idx])?);
                     }
-                    let create_time_ns = plan.create_proj_pos.and_then(|c| {
-                        timestamp_ns_at(&st.access, c, row)
-                            .or_else(|| st.access.get_timestamp(c).ok().flatten().map(i128::from))
-                            .or_else(|| st.access.get_date(c).ok().flatten().map(|d| i128::from(d) * 86_400_000_000_000))
-                    });
+                    let create_time_ns = if let Some(c) = plan.create_proj_pos {
+                        let create_col = &plan.table.columns[plan.create_idx.expect("create_idx set when create_proj_pos is Some")];
+                        if is_null(st.access.array(c)?, row) {
+                            record_refusal(
+                                &mut st.refusals,
+                                reasons::UNPARSABLE,
+                                make_sample(
+                                    &plan.table.name,
+                                    Some(&create_col.name),
+                                    Some(pk_val.display_short()),
+                                    None,
+                                    "base row has null create_time".into(),
+                                ),
+                            );
+                            continue;
+                        }
+                        let parsed: Result<Option<i128>> = if let Some(ns) = timestamp_ns_at(&st.access, c, row) {
+                            Ok(Some(ns))
+                        } else if create_col.ingested_dtype == IngestedType::Date {
+                            st.access
+                                .get_date(c)
+                                .map(|opt| opt.map(|d| i128::from(d) * 86_400_000_000_000))
+                        } else {
+                            match st.access.get_timestamp(c) {
+                                Ok(Some(ts)) => Ok(Some(i128::from(ts))),
+                                Ok(None) => st
+                                    .access
+                                    .get_date(c)
+                                    .map(|opt| opt.map(|d| i128::from(d) * 86_400_000_000_000)),
+                                Err(err) => Err(err),
+                            }
+                        };
+                        match parsed {
+                            Ok(Some(ns)) => Some(ns),
+                            Ok(None) => {
+                                record_refusal(
+                                    &mut st.refusals,
+                                    reasons::UNPARSABLE,
+                                    make_sample(
+                                        &plan.table.name,
+                                        Some(&create_col.name),
+                                        Some(pk_val.display_short()),
+                                        None,
+                                        "base row create_time is null or unparsable".into(),
+                                    ),
+                                );
+                                continue;
+                            }
+                            Err(err) => {
+                                record_refusal(
+                                    &mut st.refusals,
+                                    reasons::UNPARSABLE,
+                                    make_sample(
+                                        &plan.table.name,
+                                        Some(&create_col.name),
+                                        Some(pk_val.display_short()),
+                                        None,
+                                        format!("base row create_time does not parse: {err:#}"),
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let bucket = (gxhash::gxhash64(&st.key_buf, 0) as usize) % num_buckets;
                     st.base_rows += 1;
                     let buf = &mut st.staging[bucket];
@@ -1311,14 +1527,13 @@ pub(super) fn run_base_pass(
                     if buf.len() >= buf_cap {
                         streams.write_chunk(bucket, buf)?;
                         buf.clear();
+                        if buf.capacity() > buf_cap.saturating_mul(2) {
+                            buf.shrink_to(buf_cap);
+                        }
                     }
                 }
             }
-            Ok(st)
-        },
-    )
-    .try_for_each(|res| -> Result<()> {
-        let mut st = res?;
+        }
         for (b, buf) in st.staging.iter_mut().enumerate() {
             if !buf.is_empty() {
                 streams.write_chunk(b, buf)?;
@@ -1574,7 +1789,7 @@ struct MergeCtx<'a> {
     stage_out: &'a Path,
     final_out: &'a Path,
     clock: TimeUnit,
-    timeless_v0_ts: i64,
+    timeless_v0_ts: Option<i64>,
     base_state: EventTableBaseState,
     per_worker_budget: usize,
     io_budget: Pass2IoBudget,
@@ -1846,7 +2061,25 @@ fn merge_join_bucket_into_shard(
         }
         if !entity_ok { continue; }
 
-        let v0_ts = create_tick.unwrap_or(ctx.timeless_v0_ts);
+        let v0_ts = match (create_tick, ctx.timeless_v0_ts) {
+            (Some(ct), _) => ct,
+            (None, Some(v0)) => v0,
+            (None, None) => {
+                let create_col = plan.create_idx.map(|ci| plan.table.columns[ci].name.as_str());
+                record_refusal(
+                    &mut scratch.refusals,
+                    reasons::UNPARSABLE,
+                    make_sample(
+                        &plan.table.name,
+                        create_col,
+                        Some(base.pk_val.display_short()),
+                        None,
+                        "base row is missing create_time on a table declaring create_time".into(),
+                    ),
+                );
+                continue;
+            }
+        };
         if scratch.entity_audits.is_empty() {
             if scratch.refusals.is_empty() { shard.emit(&base.pk_val, v0_ts, &base.values)?; }
             continue;
@@ -2015,7 +2248,21 @@ pub(super) fn build_event_table_spec(
 fn normalize_event_col(col: &mut ColumnSpec) {
     col.source_name = None;
     col.source_dtype = None;
-    col.multicategorical_delimiter = None;
+    if col.multicategorical_delimiter.take().is_some()
+        && !matches!(
+            col.ingested_dtype,
+            IngestedType::StringArray
+                | IngestedType::Int8Array
+                | IngestedType::Int16Array
+                | IngestedType::Int32Array
+                | IngestedType::Int64Array
+                | IngestedType::Float16Array
+                | IngestedType::Float32Array
+                | IngestedType::Float64Array
+        )
+    {
+        col.ingested_dtype = IngestedType::StringArray;
+    }
     if !matches!(
         col.ingested_dtype,
         IngestedType::Decimal128 | IngestedType::Decimal256

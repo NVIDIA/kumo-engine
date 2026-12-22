@@ -273,7 +273,7 @@ impl SamplerGateway {
                         duration_ms = started.elapsed().as_millis() as u64,
                         "Sampling request failed"
                     );
-                    let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
+                    let _ = tx.blocking_send(Err(engine_error_to_status(e)));
                 }
             }
         });
@@ -318,7 +318,7 @@ impl SamplerGateway {
                     &feature_req.feature_names,
                     &mut output,
                 ) {
-                    let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
+                    let _ = tx.blocking_send(Err(engine_error_to_status(e)));
                     return;
                 }
             }
@@ -359,5 +359,31 @@ impl SamplerGateway {
 
         let output_stream = tokio_stream::wrappers::ReceiverStream::new(response_rx);
         Ok(Response::new(Box::pin(output_stream)))
+    }
+}
+
+fn engine_error_to_status(err: diskgraph_engine::errors::EngineError) -> Status {
+    match err {
+        diskgraph_engine::errors::EngineError::InvalidRequest(msg) => {
+            Status::invalid_argument(msg)
+        }
+        other => Status::internal(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::engine_error_to_status;
+    use diskgraph_engine::errors::EngineError;
+    use tonic::Code;
+
+    #[test]
+    fn engine_error_invalid_request_maps_to_invalid_argument() {
+        let status = engine_error_to_status(EngineError::InvalidRequest("bad anchor".into()));
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("bad anchor"));
+
+        let internal = engine_error_to_status(EngineError::Internal("boom".into()));
+        assert_eq!(internal.code(), Code::Internal);
     }
 }

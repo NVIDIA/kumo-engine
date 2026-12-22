@@ -32,11 +32,10 @@ import torch
 from diskgraph.runtime_batch import RuntimeBatch
 from diskgraph.sampling_options import SamplingOptions, WeightedSeedSampling
 from diskgraph.sampling_plan import SamplingPlan
-from torch._utils import ExceptionWrapper
-from torch.utils.data import DataLoader, IterableDataset, get_worker_info
-from torch_geometric.data import HeteroData
-
-from kumo_core.diskgraph.batch_contract import BatchRequest, SamplingContractError
+from kumo_core.diskgraph.batch_contract import (
+    BatchRequest,
+    SamplingContractError,
+)
 from kumo_core.diskgraph.batch_encoder import RuntimeBatchEncoder
 from kumo_core.diskgraph.metadata import (
     read_index_metadata_dict,
@@ -53,6 +52,9 @@ from kumo_core.diskgraph.runtime_adapter import (
 )
 from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.task_dataset import DiskgraphTaskManifest
+from torch._utils import ExceptionWrapper
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
+from torch_geometric.data import HeteroData
 
 logger = logging.getLogger(__name__)
 
@@ -2335,7 +2337,8 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         return is_versioned
 
     def _rhs_eval_seed_time(self, stage: "Any") -> "Any | None":
-        """Anchor seed time for VAL/TEST RHS MIPS dataloader construction.
+        """Anchor seed time for VAL/TEST RHS MIPS dataloader construction and
+        candidate-set filtering (``valid_rhs_node_idx``).
 
         For non-versioned RHS tables this returns ``_stage_seed_time(stage)``
         unchanged. When the RHS table has versioned features and the stage spans
@@ -2434,9 +2437,8 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         return torch.from_numpy(node_ids)
 
     def require_single_predict_anchor(self) -> None:
-        from kumoapi.train import TrainingStage
-
         from kumo_core.training.validation import require_single_anchor
+        from kumoapi.train import TrainingStage
 
         anchors = self._stage_time_dict.get(TrainingStage.PRED)
         if anchors is not None:
@@ -3249,7 +3251,6 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         directly comparable to the ns ``seed_time`` and ns ``unix_*_offset`` in
         ``RHSTime.get_valid_nodes`` (all-ns RHS validity)."""
         import pandas as pd
-
         from kumo_core.diskgraph.stores import read_node_column
 
         ser = pd.to_datetime(

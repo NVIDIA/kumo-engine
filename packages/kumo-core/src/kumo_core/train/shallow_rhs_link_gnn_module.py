@@ -16,6 +16,13 @@ from kumo_core.diskgraph.stores import (
     anchored_feature_store,
     table_has_versioned_features,
 )
+from kumo_core.evaluation.locality import LocalityScore
+from kumo_core.modeling.heads.link_prediction import LinkPredHead
+from kumo_core.modeling.retrieval.rhs_embedding import RHSEmbedding
+from kumo_core.sampling.edge_exclusion import (
+    drop_edge_index,
+    drop_edge_label_index,
+)
 from kumo_core.train.base_link_module import (
     DEFAULT_LR_SCHEDULER,
     DEFAULT_LR_SCHEDULER_INTERVAL,
@@ -26,10 +33,6 @@ from kumo_core.train.mapping import TTNG_RHS_PRIMARY_KEY_INDEX_NAME
 from kumo_core.types import TaskType
 from kumoapi.model_plan import RHSEmbeddingMode, WeightMode
 from kumoapi.train import TrainingStage
-from kumo_core.evaluation.locality import LocalityScore
-from kumo_core.modeling.heads.link_prediction import LinkPredHead
-from kumo_core.modeling.retrieval.rhs_embedding import RHSEmbedding
-from kumo_core.sampling.edge_exclusion import drop_edge_index, drop_edge_label_index
 from torch import Tensor
 from torch_frame import TensorFrame
 from torch_geometric import is_torch_instance
@@ -478,9 +481,8 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
                                 "versioned RHS table %r; anchoring RHS "
                                 "features to the stage minimum (%d) to "
                                 "prevent future RHS leakage into earlier eval "
-                                "seeds. Use LinkPredOutputType.TWO_TOWER or "
-                                "single-anchor evaluation for exact per-seed "
-                                "RHS features.",
+                                "seeds. Use single-anchor evaluation for "
+                                "exact per-seed RHS features.",
                                 stage.value,
                                 min_t,
                                 max_t,
@@ -660,17 +662,18 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
     def on_evaluation_start(self, stage: TrainingStage):
         super().on_evaluation_start(stage)
 
+        eval_anchor = self._rhs_feature_anchor_ns(stage)
         self.valid_rhs_node_idx = self._canonical_rhs_node_ids(self.device)
         if self.task_type == TaskType.TEMPORAL_LINK_PREDICTION:
-            if stage == TrainingStage.VAL:
-                stage_time = self.datamodule.val_time
-            else:
-                assert stage == TrainingStage.TEST
-                stage_time = self.datamodule.test_time
-            # ``val_time`` / ``test_time`` may be ``None`` on TT-NG; then we
-            # can't apply the temporal filter, so retain the canonical set.
-            if stage_time is not None:
-                seed_time = int(stage_time[0])
+            # Anchor candidate validity at the same timestamp as RHS feature
+            # fetches so nodes created after the stage-min feature anchor are
+            # never leaked into the candidate set on versioned RHS tables.
+            if eval_anchor is not None:
+                seed_time = (
+                    int(eval_anchor.reshape(-1)[0].item())
+                    if isinstance(eval_anchor, torch.Tensor)
+                    else int(eval_anchor)
+                )
                 self.valid_rhs_node_idx = (
                     self._get_valid_rhs_idx_for_seed_time(
                         seed_time, self.device))
@@ -681,7 +684,7 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
         if self.rhs_emb_mode.use_rhs_feature:
             with anchored_feature_store(
                 self.datamodule.feature_store,
-                self._rhs_feature_anchor_ns(stage),
+                eval_anchor,
             ):
                 self.rhs_embedding.fetch_feats(
                     self.datamodule.feature_store,

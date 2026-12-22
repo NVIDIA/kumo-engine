@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
+
 from kumo.fm._assembly import assemble_graph
 from kumo.fm._contract import _Budgets, _PayloadSpec, _SchemaView, _TargetSpec
 from kumo.fm._snapshot import _FMLoader

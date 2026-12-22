@@ -24,7 +24,7 @@ so a bare install can still `import kumo.engine`
 are always bundled. The explicit experimental package list in the build script
 contains PyTorch and FM; other experimental packages stay excluded.
 `pip install kumo-engine` includes FM dependencies, including PyArrow 24,
-without DuckDB or SDM. FM's arrays encoder uses the CPython 3.11 stable ABI.
+without DuckDB or SDM.
 Frozen-bundle and DuckDB benchmark tooling is not included in the wheel.
 Kumo-owned source uses Apache-2.0; bundled third-party source and native
 components retain their obligations in `THIRD-PARTY.txt`.
@@ -34,7 +34,7 @@ uses by default to encode text columns; without it, a text column cannot be
 encoded and the error asks for `pip install "kumo-engine[text]"`.
 `torch-geometric>=2.8.1,<3` is also resolved separately at install time.
 
-`kumo-pytorch` (`kumo.pytorch`, experimental) is the only bundled package from `packages/experimental/`. Like a provider, its code ships in every install, and the `pytorch` extra adds the dependencies only it needs.
+Like a provider, `kumo-pytorch` (`kumo.pytorch`, experimental) ships its code in every install, and the `pytorch` extra adds the dependencies only it needs.
 
 Faiss is selected at install time: `faiss-gpu==1.14.3` on Linux x86-64 and
 `faiss-cpu==1.14.3` on macOS and Windows. These markers live on the engine's direct

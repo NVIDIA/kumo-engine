@@ -406,3 +406,68 @@ def test_validate_external_target_rejects_lossy_or_non_finite_class_keys(dtype_n
         _validate_external_target(
             api.ExternalTarget(api.DType(dtype_name)), "binary_classification", classes
         )
+
+
+def test_keyless_child_table_validation_and_synthetic_row_id_reservation():
+    events_table = api.TableSpec(
+        "events",
+        None,
+        {
+            "user_id": api.DType("int64"),
+            "at": api.DType("timestamp", unit="s", timezone="UTC"),
+            "state": api.DType("string"),
+            "__fm_row_id": api.DType("int64"),
+        },
+        time_column="at",
+    )
+    users_table = api.TableSpec(
+        "users",
+        "user_id",
+        {"user_id": api.DType("int64")},
+        time_column=api.NON_TEMPORAL,
+    )
+    keyless_schema = api.DataSchema(
+        tables=(users_table, events_table),
+        relations=(api.RelationSpec("event_user", "events", "user_id", "users", "user_id"),),
+    )
+
+    # 1. Keyless entity table is still refused.
+    entity_sample = api.SampleSpec(
+        entity=api.EntitySpec("events"),
+        neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+            api.GraphSample("event_user", direction="forward", fanout=1, strategy="uniform"),
+        )),))},
+    )
+    with pytest.raises(ValueError, match="FM requires a primary key: events"):
+        _schema_view(keyless_schema, entity_sample, {"events": ["state"], "users": []})
+
+    # 2. Keyless child table is accepted and reserves __fm_row_id.
+    child_sample = api.SampleSpec(
+        entity=api.EntitySpec("users"),
+        neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+            api.GraphSample("event_user", direction="reverse", fanout=2, strategy="recent"),
+        )),))},
+    )
+    bundle = _schema_view(keyless_schema, child_sample, {"users": [], "events": ["state"]})
+    assert bundle.tables["events"]["primary_key"] is None
+    assert bundle.relations["event_user"] == {
+        "child": "events",
+        "parent": "users",
+        "foreign_key": "user_id",
+        "parent_is_source": False,
+    }
+    _, fields, tables, relations, projections = _selected_graph(
+        keyless_schema, child_sample, {"users": [], "events": ["state"]}, bundle
+    )
+    assert tables == {"users", "events"}
+    assert relations == {"event_user"}
+    assert projections["events"] == ["state"]
+    assert {item.field for item in fields["events"].fields} == {"state", "at", "user_id"}
+
+    bad_bundle = _schema_view(
+        keyless_schema, child_sample, {"users": [], "events": ["__fm_row_id"]}
+    )
+    with pytest.raises(ValueError, match="FM reserves __fm_row_id for keyless tables"):
+        _selected_graph(
+            keyless_schema, child_sample, {"users": [], "events": ["__fm_row_id"]}, bad_bundle
+        )
