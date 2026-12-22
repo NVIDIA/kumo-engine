@@ -9,6 +9,9 @@ from typing import Literal
 CohortKey = tuple[str, int, str]
 UnavailableReason = Literal['disabled', 'failed', 'model_only', 'unknown',
                             'unsupported']
+#: Original-pass capture for one prediction: not requested, attempted during
+#: scoring, or skipped before scoring because the run did not support it.
+OriginalCaptureState = Literal['disabled', 'requested', 'unsupported']
 
 
 @dataclass(frozen=True)

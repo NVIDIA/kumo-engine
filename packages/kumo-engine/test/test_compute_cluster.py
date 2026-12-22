@@ -6,12 +6,13 @@
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 import torch
-from kumoapi.model_plan import ModelPlan
+from kumoapi.model_plan import GraphTransformerModelPlan, ModelPlan
 from torch.utils.data import DataLoader, TensorDataset
 
 import kumo.engine as kumo
@@ -67,6 +68,40 @@ def test_mlops_context_is_rejected_only_for_cluster_preparation(
         assert kumo.compute_cluster() is runtime
         with pytest.raises(ValueError, match="cannot use"):
             method(*arguments)
+
+
+@pytest.mark.parametrize('ingested', [False, True])
+@pytest.mark.parametrize('supported', [False, True])
+def test_fit_validates_bias_before_distributed_materialization(
+        table_and_snapshot, quick_plan, monkeypatch, tmp_path, ingested,
+        supported):
+    table, snapshot = table_and_snapshot
+    prepared = replace(table, _ingested_path=tmp_path / 'ingested')
+    if ingested:
+        table = prepared
+    cluster = Mock()
+    cluster.ingest.return_value = prepared
+    monkeypatch.setattr(cluster_module, 'compute_cluster', lambda: cluster)
+    if not supported:
+        quick_plan.model_architecture.model = [GraphTransformerModelPlan()]
+    trainer = kumo.Trainer(quick_plan, accelerator='cpu',
+                           bias_options=kumo.BiasOptions(gnn=False, head=False))
+    materialize = Mock(side_effect=RuntimeError('materialization reached'))
+    monkeypatch.setattr(trainer, '_materialize_training', materialize)
+    if not supported:
+        with pytest.raises(ValueError, match='GraphTransformer has no bias switch'):
+            trainer.fit(table, snapshot=snapshot)
+        cluster.ingest.assert_not_called()
+        materialize.assert_not_called()
+        return
+    with pytest.raises(RuntimeError, match='materialization reached'):
+        trainer.fit(table, snapshot=snapshot)
+    assert materialize.call_args.args[1] is prepared
+    if ingested:
+        cluster.ingest.assert_not_called()
+    else:
+        cluster.ingest.assert_called_once()
+        assert cluster.ingest.call_args.args[:2] == (table, snapshot)
 
 
 def test_matching_keyed_requests_share_one_operation() -> None:
