@@ -19,7 +19,6 @@ TOO_MANY_VERSIONS_PER_NODE = (
     "raise or unset max_versions_per_node on Graph.snapshot/build_versions to allow more versions"
 )
 NEW_ROW = "a key with no base row"
-SNAPSHOT_SPEC = "a snapshot history"
 NAMES = ["annie", "bob", "cyd", "di", "ed", "flo", "gus", "hal", "ivy", "jo", "kim", "lu"]
 SCORES = [1.5, 3.0, 3.5, 5.0, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5]
 CHANGES = [
@@ -188,8 +187,22 @@ def test_a_refused_rerun_keeps_the_sidecar(index, tmp_path):
 
 @pytest.mark.parametrize("spec", [
     "{not json",
-    json.dumps({"tables": {"users": {"audit_log": {"paths": ["a.parquet"], **ROLES}},
-                           "orders": SNAPSHOTS}}),
+    json.dumps({"tables": {}}),
+    json.dumps({"tables": {"users": {"snapshots": {"paths": ["s.parquet"]}}}}),
+    json.dumps({"tables": {"users": {"snapshots": {
+        "paths": ["s.parquet"],
+        "snapshot_time": "ts",
+        "times": ["2026-01-01T00:00:00Z"],
+    }}}}),
+    json.dumps({"tables": {"users": {"scd2": {
+        "paths": ["s.parquet"],
+        "valid_from": "vf",
+        "valid_to": "vf",
+    }}}}),
+    json.dumps({"tables": {"users": {
+        "audit_log": {"paths": ["a.parquet"], **ROLES},
+        **SNAPSHOTS,
+    }}}),
 ])
 def test_an_invalid_history_is_a_config_error(users, index, tmp_path, spec):
     with pytest.raises(diskgraph.DiskgraphConfigError, match="^Invalid history JSON"):
@@ -199,10 +212,33 @@ def test_an_invalid_history_is_a_config_error(users, index, tmp_path, spec):
     assert not (tmp_path / "other").exists()
 
 
-def test_a_snapshot_spec_is_refused(index):
-    with pytest.raises(diskgraph.DiskgraphDataError) as error:
-        diskgraph.build_versions(str(index), json.dumps({"tables": {"users": SNAPSHOTS}}))
-    assert SNAPSHOT_SPEC in refusal(error)[0]
+def test_a_snapshot_spec_builds_versions_natively(index, tmp_path):
+    snap_path = tmp_path / "snapshots.parquet"
+    pq.write_table(
+        pa.table({
+            "id": pa.array([1, 1], pa.int64()),
+            "name": ["ann", "annie"],
+            "score": [1.5, 1.5],
+            "snapshot_ts": pa.array([1_000, 2_000], pa.timestamp("s")),
+        }),
+        snap_path,
+    )
+    spec = json.dumps({
+        "tables": {
+            "users": {
+                "snapshots": {
+                    "paths": [str(snap_path)],
+                    "snapshot_time": "snapshot_ts",
+                }
+            }
+        }
+    })
+    report = json.loads(diskgraph.build_versions(str(index), spec))
+    assert report["status"] == "ok"
+    assert report["tables"] == {"users": {"changes": 1, "nodes": 1}}
+    engine = diskgraph.SamplerEngine(str(index))
+    assert fetch_value(engine, "users", 1, "name", 1_500) == "ann"
+    assert fetch_value(engine, "users", 1, "name", 2_000) == "annie"
 
 
 def test_ingest_with_history_with_options_equals_ingest_then_build_versions(users, tmp_path):

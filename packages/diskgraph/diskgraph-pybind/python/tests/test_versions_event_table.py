@@ -16,7 +16,6 @@ UNKNOWN_TABLE = "the index has no node table with this name"
 NEW_ROW = "a key with no base row: versions only change existing rows"
 OLD_VALUE_MISMATCH = "an old_value differs from the value before the change"
 LAST_VALUE_MISMATCH = "the last new_value differs from the stored row"
-SNAPSHOT_SPEC = "a snapshot history: build_versions reads only audit logs"
 ROLES = {"key": "row_key", "column": "field", "old_value": "before", "new_value": "after", "changed_at": "at"}
 
 USER_IDS = [1, 2, 3, 4]
@@ -287,7 +286,6 @@ def test_materialize_api_col_stats_and_errors(dataset, tmp_path):
         (NEW_ROW, _write_history(tmp_path / "nr.parquet", [(99, "status", "a", "b", 1_000)])),
         (LAST_VALUE_MISMATCH, _write_history(tmp_path / "lmm.parquet", [(1, "status", "active", "wrong", 1_000)])),
         (OLD_VALUE_MISMATCH, _write_history(tmp_path / "omm.parquet", [(1, "status", "active", "mid_bad", 1_000), (1, "status", "mid_ok", "closed", 2_000)])),
-        (SNAPSHOT_SPEC, json.dumps({"tables": {"users": {"snapshots": {"paths": ["s.parquet"], "snapshot_time": "ts"}}}})),
     ]
     for i, (reason, spec) in enumerate(bad_specs):
         out_p = tmp_path / f"bad_out_{i}"

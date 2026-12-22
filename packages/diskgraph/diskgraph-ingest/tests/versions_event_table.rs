@@ -686,8 +686,11 @@ fn all_fail_closed_refusal_gates_subtick_and_option_validation() -> Result<()> {
     let def = EventTableOptions::default();
 
     assert_refused(&config, &audit_spec("accounts", &[&valid_p])?, &dir.path().join("out_unk"), &def, reasons::UNKNOWN_TABLE);
-    let snap = HistorySpec::from_json(&json!({"tables": {"users": {"snapshots": {"paths": ["s.parquet"], "snapshot_time": "ts"}}}}).to_string())?;
-    assert_refused(&config, &snap, &dir.path().join("out_snap"), &def, reasons::SNAPSHOT_SPEC);
+    let snap_ignore_pk = HistorySpec::from_json(&json!({"tables": {"users": {"snapshots": {"paths": ["s.parquet"], "snapshot_time": "ts", "ignore_columns": ["id"]}}}}).to_string())?;
+    assert_refused(&config, &snap_ignore_pk, &dir.path().join("out_snap_pk"), &def, reasons::PRIMARY_KEY);
+    let snap_init = HistorySpec::from_json(&json!({"tables": {"users": {"snapshots": {"paths": ["s.parquet"], "snapshot_time": "ts"}}}}).to_string())?;
+    let init_err = materialize_event_tables(&config, &snap_init, &dir.path().join("out_snap_init"), &EventTableOptions { base_state: EventTableBaseState::Initial, ..Default::default() }).unwrap_err();
+    assert!(format!("{init_err:#}").contains("base_state='latest'"), "{init_err:#}");
 
     let cases: Vec<(&str, &str, Vec<Change<'_>>, EventTableBaseState, &str)> = vec![
         ("new_row", "users", vec![(99, "name", Some("x"), Some("y"), 1_000)], EventTableBaseState::Latest, reasons::NEW_ROW),

@@ -925,10 +925,72 @@ def test_snapshot_history_argument_validation_and_file_fingerprinting(tmp_path):
     audit_file.write_bytes(b'v2-modified')
     entries2, unknown2 = _fingerprint_history_files(spec)
     assert not unknown2 and entries2 != entries1
+    for kind in ('scd2', 'snapshots'):
+        kind_spec = {'tables': {'t': {kind: {'paths': [str(audit_file)]}}}}
+        assert _fingerprint_history_files(kind_spec) == (entries2, False)
 
     remote_spec = {'audit_log': {'paths': ['s3://bucket/audit.parquet']}}
     _, unknown_remote = _fingerprint_history_files(remote_spec)
     assert unknown_remote is True
+
+
+def test_history_helpers_accept_pathlike_objects(tmp_path):
+    from kumo.engine.graph import (
+        _extract_history_paths,
+        _fingerprint_history_files,
+        _normalize_history,
+    )
+
+    audit = tmp_path / 'audit.parquet'
+    snap1 = tmp_path / 's1.parquet'
+    snap2 = tmp_path / 's2.parquet'
+    scd2 = tmp_path / 'scd2.parquet'
+    for path, content in (
+        (audit, b'audit'),
+        (snap1, b's1'),
+        (snap2, b's2'),
+        (scd2, b'scd2'),
+    ):
+        path.write_bytes(content)
+
+    def _stringify(obj):
+        if isinstance(obj, Path):
+            return str(obj)
+        if isinstance(obj, dict):
+            return {k: _stringify(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_stringify(item) for item in obj]
+        return obj
+
+    cases = [
+        ({'audit_log': {'paths': [audit]}}, [str(audit)]),
+        ({'audit_log': {'path': audit}}, [str(audit)]),
+        ({'tables': {'t': {'audit_log': {'paths': audit}}}}, [str(audit)]),
+        (
+            {'tables': {'t': {'snapshots': {
+                'paths': (snap1, snap2),
+                'times': ['2026-01-01', '2026-02-01'],
+            }}}},
+            sorted([str(snap1), str(snap2)]),
+        ),
+        (
+            {'tables': {'t': {'scd2': {
+                'paths': [scd2],
+                'valid_from': 'vf',
+                'valid_to': 'vt',
+            }}}},
+            [str(scd2)],
+        ),
+    ]
+
+    for path_spec, expected_paths in cases:
+        str_spec = _stringify(path_spec)
+        assert _normalize_history(path_spec) == _normalize_history(str_spec)
+        assert _extract_history_paths(path_spec) == expected_paths
+        fp_path, unknown_path = _fingerprint_history_files(path_spec)
+        fp_str, unknown_str = _fingerprint_history_files(str_spec)
+        assert not unknown_path and not unknown_str
+        assert fp_path == fp_str and len(fp_path) == len(expected_paths)
 
 
 @pytest.mark.parametrize('bad_value', [0, -1, True, False, 1.5, '50'])

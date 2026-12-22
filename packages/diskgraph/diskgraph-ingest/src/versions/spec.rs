@@ -2,9 +2,10 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,6 +22,7 @@ pub struct HistorySpec {
 pub enum TableHistory {
     AuditLog(AuditLogSpec),
     Snapshots(SnapshotSpec),
+    Scd2(Scd2Spec),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,7 +58,22 @@ pub struct UnifiedAuditLogSpec {
 #[serde(deny_unknown_fields)]
 pub struct SnapshotSpec {
     pub paths: Vec<String>,
-    pub snapshot_time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scd2Spec {
+    pub paths: Vec<String>,
+    pub valid_from: String,
+    pub valid_to: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_columns: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -64,16 +81,139 @@ pub struct SnapshotSpec {
 struct TableHistoryJson {
     audit_log: Option<AuditLogSpec>,
     snapshots: Option<SnapshotSpec>,
+    scd2: Option<Scd2Spec>,
 }
 
 impl TryFrom<TableHistoryJson> for TableHistory {
     type Error = &'static str;
 
     fn try_from(json: TableHistoryJson) -> std::result::Result<Self, Self::Error> {
-        match (json.audit_log, json.snapshots) {
-            (Some(audit_log), None) => Ok(Self::AuditLog(audit_log)),
-            (None, Some(snapshots)) => Ok(Self::Snapshots(snapshots)),
-            _ => Err("a table history needs exactly one of audit_log or snapshots"),
+        match (json.audit_log, json.snapshots, json.scd2) {
+            (Some(audit_log), None, None) => Ok(Self::AuditLog(audit_log)),
+            (None, Some(snapshots), None) => Ok(Self::Snapshots(snapshots)),
+            (None, None, Some(scd2)) => Ok(Self::Scd2(scd2)),
+            _ => Err("a table history needs exactly one of audit_log, snapshots, or scd2"),
+        }
+    }
+}
+
+/// Parse an ISO-8601 / RFC-3339 timestamp string into UTC nanoseconds since the Unix epoch.
+/// Accepts tz-aware strings (`Z`, `+HH:MM`, `-HH:MM`), naive date-times (interpreted as UTC),
+/// and `YYYY-MM-DD` dates (midnight UTC).
+pub(super) fn parse_iso_timestamp_nanos(raw: &str) -> Result<i128> {
+    let s = raw.trim();
+    ensure!(!s.is_empty(), "snapshot timestamp cannot be empty");
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        let secs = i128::from(dt.timestamp());
+        let nanos = i128::from(dt.timestamp_subsec_nanos());
+        return Ok(secs * 1_000_000_000 + nanos);
+    }
+    let normalized = if s.contains(' ') && !s.contains('T') {
+        s.replacen(' ', "T", 1)
+    } else {
+        s.to_string()
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
+        let secs = i128::from(dt.timestamp());
+        let nanos = i128::from(dt.timestamp_subsec_nanos());
+        return Ok(secs * 1_000_000_000 + nanos);
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(&normalized, fmt) {
+            let dt = ndt.and_utc();
+            let secs = i128::from(dt.timestamp());
+            let nanos = i128::from(dt.timestamp_subsec_nanos());
+            return Ok(secs * 1_000_000_000 + nanos);
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(&normalized, "%Y-%m-%d") {
+        let dt = date
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is valid")
+            .and_utc();
+        return Ok(i128::from(dt.timestamp()) * 1_000_000_000);
+    }
+    bail!("cannot parse ISO-8601 timestamp {raw:?}")
+}
+
+impl SnapshotSpec {
+    pub(super) fn validate(&self, table: &str) -> Result<()> {
+        ensure!(
+            !self.paths.is_empty(),
+            "history snapshots for '{table}' need at least one path"
+        );
+        match (&self.snapshot_time, &self.times) {
+            (Some(col), None) => {
+                ensure!(
+                    !col.trim().is_empty(),
+                    "history snapshots for '{table}' need a non-empty snapshot_time column name"
+                );
+            }
+            (None, Some(times)) => {
+                ensure!(
+                    self.paths.len() == times.len(),
+                    "history snapshots for '{table}' need one time per path (got {} paths and {} times)",
+                    self.paths.len(),
+                    times.len()
+                );
+                let mut seen = HashSet::with_capacity(times.len());
+                for t in times {
+                    let ns = parse_iso_timestamp_nanos(t).with_context(|| {
+                        format!("invalid snapshot time {t:?} for table '{table}'")
+                    })?;
+                    ensure!(
+                        seen.insert(ns),
+                        "history snapshots for '{table}' contain duplicate timestamp {t:?}"
+                    );
+                }
+            }
+            (Some(_), Some(_)) => {
+                bail!(
+                    "history snapshots for '{table}' must specify either 'snapshot_time' or 'times', not both"
+                );
+            }
+            (None, None) => {
+                bail!(
+                    "history snapshots for '{table}' need either 'snapshot_time' or 'times'"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Scd2Spec {
+    pub(super) fn validate(&self, table: &str) -> Result<()> {
+        ensure!(
+            !self.paths.is_empty(),
+            "history scd2 for '{table}' needs at least one path"
+        );
+        ensure!(
+            !self.valid_from.trim().is_empty(),
+            "history scd2 for '{table}' needs a non-empty valid_from column name"
+        );
+        ensure!(
+            !self.valid_to.trim().is_empty(),
+            "history scd2 for '{table}' needs a non-empty valid_to column name"
+        );
+        ensure!(
+            self.valid_from != self.valid_to,
+            "history scd2 for '{table}' must use distinct valid_from and valid_to columns"
+        );
+        Ok(())
+    }
+}
+
+impl TableHistory {
+    pub(super) fn validate(&self, table: &str) -> Result<()> {
+        match self {
+            TableHistory::AuditLog(_) => Ok(()),
+            TableHistory::Snapshots(snap) => snap.validate(table),
+            TableHistory::Scd2(scd2) => scd2.validate(table),
         }
     }
 }
@@ -89,15 +229,9 @@ impl HistorySpec {
             !(spec.audit_log.is_some() && !spec.tables.is_empty()),
             "a history spec uses either top-level audit_log or per-table tables, not both"
         );
-        let audit_logs = spec
-            .tables
-            .values()
-            .filter(|history| matches!(history, TableHistory::AuditLog(_)))
-            .count();
-        ensure!(
-            audit_logs == 0 || audit_logs == spec.tables.len(),
-            "a history spec reads one kind of history: audit_log or snapshots, not both"
-        );
+        for (name, history) in &spec.tables {
+            history.validate(name)?;
+        }
         Ok(spec)
     }
 }

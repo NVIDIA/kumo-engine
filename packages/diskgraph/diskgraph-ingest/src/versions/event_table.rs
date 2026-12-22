@@ -35,9 +35,10 @@ use super::event_types::{
     floor_ticks, format_pk_bytes, parse_audit_string, read_cell_value, AuditRec, BaseRec,
     CellValue, EventBatchBuilder,
 };
-use super::gate::{check_config, check_table_spec, table_sample};
+use super::gate::{check_config, check_table_spec, table_sample, StateHistorySpec};
 use super::roles::config_column_roles;
-use super::spec::{AuditLogSpec, HistorySpec, UnifiedAuditLogSpec};
+use super::spec::{AuditLogSpec, HistorySpec, TableHistory, UnifiedAuditLogSpec};
+use super::state_history::materialize_state_table_events;
 use super::{
     changed_at_text, reasons, MultiFrameDecoder, RefusalGroup, RefusalSample, TableCounts,
     VersionsReport, VersionsStatus, SAMPLES,
@@ -48,30 +49,30 @@ use crate::graph_config::{
     TableSpec, TimeSpec, TimestampUnit,
 };
 
-const WRITE_BATCH_ROWS: usize = 65_536;
+pub(super) const WRITE_BATCH_ROWS: usize = 65_536;
 const MERGE_BUF_BYTES: usize = 256 * 1024;
 const SPILL_READ_RAW_BUF_BYTES: usize = 128 * 1024;
 const SPILL_WRITE_BUF_BYTES: usize = 256 * 1024;
 const BUCKET_WRITE_BUF_BYTES: usize = 32 * 1024;
-const MAX_OPEN_BUCKET_WRITERS: usize = 256;
-const PASS2_MAX_TOTAL_FDS: usize = 256;
+pub(super) const MAX_OPEN_BUCKET_WRITERS: usize = 256;
+pub(super) const PASS2_MAX_TOTAL_FDS: usize = 256;
 const MIN_MERGE_FANIN: usize = 2;
 const MAX_MERGE_FANIN_CAP: usize = 256;
 const LZ4_DECODER_WINDOW_BYTES: usize = 64 * 1024;
-const MAX_AUTO_BUCKETS: usize = 512;
-const TARGET_BUCKET_RAM_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_AUTO_BUCKETS: usize = 512;
+pub(super) const TARGET_BUCKET_RAM_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_TABLE_SUFFIX: &str = "__events";
 
 #[derive(Debug, Clone, Copy)]
-struct Pass2IoBudget {
+pub(super) struct Pass2IoBudget {
     merge_fanin: usize,
     read_buf_bytes: usize,
     read_raw_buf_bytes: usize,
-    write_buf_bytes: usize,
+    pub(super) write_buf_bytes: usize,
 }
 
 impl Pass2IoBudget {
-    fn from_budget(per_worker_budget: usize, pass2_workers: usize) -> Self {
+    pub(super) fn from_budget(per_worker_budget: usize, pass2_workers: usize) -> Self {
         let workers = pass2_workers.max(1);
         let fd_cap = (PASS2_MAX_TOTAL_FDS.saturating_sub(workers) / (workers * 2))
             .clamp(MIN_MERGE_FANIN, MAX_MERGE_FANIN_CAP);
@@ -91,11 +92,11 @@ impl Pass2IoBudget {
     }
 }
 
-type SpillWriter = FrameEncoder<BufWriter<File>>;
-type SpillReader = BufReader<MultiFrameDecoder<BufReader<File>>>;
+pub(super) type SpillWriter = FrameEncoder<BufWriter<File>>;
+pub(super) type SpillReader = BufReader<MultiFrameDecoder<BufReader<File>>>;
 type BucketStreams = (Option<PathBuf>, Option<PathBuf>);
 
-fn open_spill_writer(path: &Path, buf_bytes: usize) -> io::Result<SpillWriter> {
+pub(super) fn open_spill_writer(path: &Path, buf_bytes: usize) -> io::Result<SpillWriter> {
     Ok(FrameEncoder::new(BufWriter::with_capacity(
         buf_bytes,
         File::create(path)?,
@@ -110,7 +111,7 @@ fn append_spill_frame(path: &Path, chunk: &[u8]) -> Result<()> {
     finish_spill_writer(w)
 }
 
-fn finish_spill_writer(w: SpillWriter) -> Result<()> {
+pub(super) fn finish_spill_writer(w: SpillWriter) -> Result<()> {
     let mut inner = w.finish().context("finish LZ4 spill frame")?;
     inner.flush()?;
     Ok(())
@@ -227,32 +228,41 @@ pub fn materialize_event_tables(
         .context("build event-table rayon thread pool")?;
 
     let mut gate_report = VersionsReport::new(String::new());
-    let (plans, audit_tasks) = pool.install(|| prescan(config, spec, options, &mut gate_report))?;
+    let PrescanResult { plans, audit_tasks, state_inputs } =
+        pool.install(|| prescan(config, spec, options, &mut gate_report))?;
     if gate_report.status == VersionsStatus::Refused {
         return Err(VersionsGateError(gate_report).into());
     }
-    if plans.is_empty() {
+    if plans.is_empty() && state_inputs.is_empty() {
         return Ok(MaterializedEventTables {
             config: config.clone(),
             report: EventTableReport { status: VersionsStatus::Ok, tables: BTreeMap::new(), refusals: BTreeMap::new() },
         });
     }
 
-    let num_buckets = choose_num_buckets(options, &plans, &audit_tasks, workers);
     let mem_budget_bytes = options
         .mem_budget_mb
         .unwrap_or(512)
         .saturating_mul(1024 * 1024);
-    let base_buf_cap =
-        (mem_budget_bytes / (2 * workers * num_buckets).max(1)).clamp(4 * 1024, 64 * 1024);
-    let audit_buf_cap = (mem_budget_bytes / (2 * workers * num_buckets * plans.len().max(1)).max(1))
-        .clamp(4 * 1024, 64 * 1024);
 
     let stage_parent = output_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(stage_parent)
         .with_context(|| format!("create parent directory {}", stage_parent.display()))?;
     let spill_dir = TempDir::new_in(stage_parent).context("create event-table spill dir")?;
     let out_stage = TempDir::new_in(stage_parent).context("create event-table output stage dir")?;
+
+    let mut updated_config = config.clone();
+    let mut summaries = BTreeMap::new();
+    let mut staged_tables = Vec::new();
+    let run_seq = AtomicU64::new(0);
+
+    if !plans.is_empty() {
+    let num_buckets = choose_num_buckets(options, &plans, &audit_tasks, workers);
+    let base_buf_cap =
+        (mem_budget_bytes / (2 * workers * num_buckets).max(1)).clamp(4 * 1024, 64 * 1024);
+    let audit_buf_cap = (mem_budget_bytes / (2 * workers * num_buckets * plans.len().max(1)).max(1))
+        .clamp(4 * 1024, 64 * 1024);
+
     for (t_idx, plan) in plans.iter().enumerate() {
         fs::create_dir_all(spill_dir.path().join(format!("t{t_idx}")))?;
         fs::create_dir_all(out_stage.path().join(&plan.event_table_name))?;
@@ -291,11 +301,6 @@ pub fn materialize_event_tables(
     };
     let io_budget = Pass2IoBudget::from_budget(per_worker_budget, pass2_workers);
     let explicit_partitions = options.partitions.is_some();
-    let run_seq = AtomicU64::new(0);
-
-    let mut updated_config = config.clone();
-    let mut summaries = BTreeMap::new();
-    let mut staged_tables = Vec::new();
 
     for (t_idx, plan) in plans.iter().enumerate() {
         let timeless_v0_ts = if plan.create_idx.is_none() {
@@ -390,6 +395,34 @@ pub fn materialize_event_tables(
         );
         staged_tables.push((stage_out, final_out));
     }
+    }
+
+    if gate_report.status == VersionsStatus::Refused {
+        return Err(VersionsGateError(gate_report).into());
+    }
+
+    for (s_idx, (table, pk_idx, history)) in state_inputs.into_iter().enumerate() {
+        let t_idx = plans.len() + s_idx;
+        materialize_state_table_events(
+            &pool,
+            workers,
+            t_idx,
+            config,
+            table,
+            pk_idx,
+            &history,
+            options,
+            mem_budget_bytes,
+            spill_dir.path(),
+            out_stage.path(),
+            output_dir,
+            &run_seq,
+            &mut updated_config,
+            &mut summaries,
+            &mut staged_tables,
+            &mut gate_report,
+        )?;
+    }
 
     if gate_report.status == VersionsStatus::Refused {
         return Err(VersionsGateError(gate_report).into());
@@ -467,28 +500,28 @@ struct BaseRgTask {
     rg_idx: usize,
 }
 
-struct TablePlan<'a> {
-    table: &'a TableSpec,
-    pk_idx: usize,
-    create_idx: Option<usize>,
-    event_table_name: String,
-    event_time_col: String,
-    event_time_unit: TimestampUnit,
-    mut_col_indices: Vec<usize>,
-    col_idx_to_mut_pos: HashMap<usize, usize>,
-    col_name_to_idx: HashMap<String, usize>,
-    mut_specs: Vec<ColumnSpec>,
-    pk_hint: RowAccessHints,
-    proj_table_indices: Vec<usize>,
-    proj_hints: Vec<RowAccessHints>,
-    create_proj_pos: Option<usize>,
-    mut_hints: Vec<RowAccessHints>,
-    decimal_meta: Vec<Option<(u8, i8)>>,
-    output_schema: Arc<Schema>,
+pub(super) struct TablePlan<'a> {
+    pub(super) table: &'a TableSpec,
+    pub(super) pk_idx: usize,
+    pub(super) create_idx: Option<usize>,
+    pub(super) event_table_name: String,
+    pub(super) event_time_col: String,
+    pub(super) event_time_unit: TimestampUnit,
+    pub(super) mut_col_indices: Vec<usize>,
+    pub(super) col_idx_to_mut_pos: HashMap<usize, usize>,
+    pub(super) col_name_to_idx: HashMap<String, usize>,
+    pub(super) mut_specs: Vec<ColumnSpec>,
+    pub(super) pk_hint: RowAccessHints,
+    pub(super) proj_table_indices: Vec<usize>,
+    pub(super) proj_hints: Vec<RowAccessHints>,
+    pub(super) create_proj_pos: Option<usize>,
+    pub(super) mut_hints: Vec<RowAccessHints>,
+    pub(super) decimal_meta: Vec<Option<(u8, i8)>>,
+    pub(super) output_schema: Arc<Schema>,
     base_tasks: Vec<BaseRgTask>,
 }
 
-fn open_rg_reader(
+pub(super) fn open_rg_reader(
     path: &str,
     metadata: &ArrowReaderMetadata,
     col_names: &[&str],
@@ -588,12 +621,20 @@ fn prescan_rg_columns(task: &AuditRgTask) -> Result<TableColCounts> {
     Ok(out)
 }
 
+type StateTableInput<'a> = (&'a TableSpec, usize, StateHistorySpec);
+
+struct PrescanResult<'a> {
+    plans: Vec<TablePlan<'a>>,
+    audit_tasks: Vec<AuditRgTask>,
+    state_inputs: Vec<StateTableInput<'a>>,
+}
+
 fn prescan<'a>(
     config: &'a GraphConfig,
     spec: &'a HistorySpec,
     options: &EventTableOptions,
     report: &mut VersionsReport,
-) -> Result<(Vec<TablePlan<'a>>, Vec<AuditRgTask>)> {
+) -> Result<PrescanResult<'a>> {
     let mut existing_ci: HashSet<String> = config.tables.iter().map(|t| t.name.to_lowercase()).collect();
     struct Discovered<'a> {
         table: &'a TableSpec,
@@ -607,6 +648,7 @@ fn prescan<'a>(
     let mut discovered: Vec<Discovered<'a>> = Vec::new();
     let mut unified_tasks: Vec<AuditRgTask> = Vec::new();
     let mut scoped_groups: Vec<Vec<AuditRgTask>> = Vec::new();
+    let mut state_inputs: Vec<(&'a TableSpec, usize, StateHistorySpec)> = Vec::new();
 
     if let Some(unified) = &spec.audit_log {
         let cols = AuditCols::from_unified(unified);
@@ -648,13 +690,42 @@ fn prescan<'a>(
     } else {
         let mut checked = Vec::new();
         for (name, history) in &spec.tables {
+            history.validate(name)?;
             match check_config(name, history, config) {
-                Ok(ok) => checked.push(ok),
+                Ok((table, pk_idx)) => match history {
+                    TableHistory::AuditLog(audit) => checked.push((table, pk_idx, audit)),
+                    TableHistory::Snapshots(snap) => {
+                        let event_table_name = format!("{}{}", table.name, options.table_suffix);
+                        ensure!(
+                            existing_ci.insert(event_table_name.to_lowercase()),
+                            "generated event table name '{event_table_name}' collides with an existing table in config"
+                        );
+                        ensure!(
+                            matches!(table.source, DataSource::Parquet { .. }),
+                            "event_table mode currently requires a local Parquet source for table '{}'",
+                            table.name
+                        );
+                        state_inputs.push((table, pk_idx, StateHistorySpec::Snapshots(snap.clone())));
+                    }
+                    TableHistory::Scd2(scd2) => {
+                        let event_table_name = format!("{}{}", table.name, options.table_suffix);
+                        ensure!(
+                            existing_ci.insert(event_table_name.to_lowercase()),
+                            "generated event table name '{event_table_name}' collides with an existing table in config"
+                        );
+                        ensure!(
+                            matches!(table.source, DataSource::Parquet { .. }),
+                            "event_table mode currently requires a local Parquet source for table '{}'",
+                            table.name
+                        );
+                        state_inputs.push((table, pk_idx, StateHistorySpec::Scd2(scd2.clone())));
+                    }
+                },
                 Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
             }
         }
         if report.status == VersionsStatus::Refused {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(PrescanResult { plans: Vec::new(), audit_tasks: Vec::new(), state_inputs: Vec::new() });
         }
         // Group entries sharing an identical AuditLogSpec with `table: Some(...)` so the shared
         // file is scanned once (matching gate.rs behavior).
@@ -766,10 +837,10 @@ fn prescan<'a>(
             }
         }
     }
-    Ok((plans, all_audit_tasks))
+    Ok(PrescanResult { plans, audit_tasks: all_audit_tasks, state_inputs })
 }
 
-fn build_table_plan<'a>(
+pub(super) fn build_table_plan<'a>(
     table: &'a TableSpec,
     pk_idx: usize,
     event_table_name: String,
@@ -844,7 +915,7 @@ fn build_table_plan<'a>(
     })
 }
 
-fn choose_event_time_column(table: &TableSpec, pk_idx: usize, mut_col_indices: &[usize], preferred: &str) -> String {
+pub(super) fn choose_event_time_column(table: &TableSpec, pk_idx: usize, mut_col_indices: &[usize], preferred: &str) -> String {
     let mut used: HashSet<&str> = mut_col_indices.iter().map(|&i| table.columns[i].name.as_str()).collect();
     used.insert(table.columns[pk_idx].name.as_str());
     for cand in [preferred, "__changed_at", "__event_time", "__kumo_event_time"] {
@@ -892,14 +963,14 @@ enum BucketWriterSlot {
     Append(bool),
 }
 
-struct SharedBucketStreams {
+pub(super) struct SharedBucketStreams {
     dir: PathBuf,
     prefix: &'static str,
     writers: Vec<Mutex<BucketWriterSlot>>,
 }
 
 impl SharedBucketStreams {
-    fn new(dir: PathBuf, prefix: &'static str, num_buckets: usize, keep_open: bool) -> Self {
+    pub(super) fn new(dir: PathBuf, prefix: &'static str, num_buckets: usize, keep_open: bool) -> Self {
         Self {
             dir,
             prefix,
@@ -919,7 +990,7 @@ impl SharedBucketStreams {
         self.dir.join(format!("{}-b{bucket:05}.bin", self.prefix))
     }
 
-    fn write_chunk(&self, bucket: usize, chunk: &[u8]) -> Result<()> {
+    pub(super) fn write_chunk(&self, bucket: usize, chunk: &[u8]) -> Result<()> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -945,7 +1016,7 @@ impl SharedBucketStreams {
         }
     }
 
-    fn finish(self) -> Result<Vec<Option<PathBuf>>> {
+    pub(super) fn finish(self) -> Result<Vec<Option<PathBuf>>> {
         let Self { dir, prefix, writers } = self;
         let mut paths = Vec::with_capacity(writers.len());
         for (b, mutex) in writers.into_iter().enumerate() {
@@ -1149,10 +1220,10 @@ fn run_audit_pass(
     Ok(AuditPassOut { streams: stream_paths, min_tick, changes, refusals })
 }
 
-struct BasePassOut {
-    streams: Vec<Option<PathBuf>>,
-    base_rows: u64,
-    refusals: BTreeMap<String, RefusalGroup>,
+pub(super) struct BasePassOut {
+    pub(super) streams: Vec<Option<PathBuf>>,
+    pub(super) base_rows: u64,
+    pub(super) refusals: BTreeMap<String, RefusalGroup>,
 }
 
 struct BaseWorker {
@@ -1164,7 +1235,7 @@ struct BaseWorker {
     values: Vec<CellValue>,
 }
 
-fn run_base_pass(
+pub(super) fn run_base_pass(
     t_idx: usize,
     plan: &TablePlan<'_>,
     spill_dir: &Path,
@@ -1269,7 +1340,7 @@ fn run_base_pass(
 // Pass 2: In-Memory Bucket Sort + External-Sort Fallback -> Event Shards
 // ---------------------------------------------------------------------------
 
-trait SpillRecord: Sized {
+pub(super) trait SpillRecord: Sized {
     fn cmp_key(&self, other: &Self) -> Ordering;
     fn approx_bytes(&self) -> usize;
     fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()>;
@@ -1304,7 +1375,7 @@ impl<T: SpillRecord> Ord for HeapEntry<T> {
     }
 }
 
-struct KWayMerge<T: SpillRecord> {
+pub(super) struct KWayMerge<T: SpillRecord> {
     readers: Vec<SpillReader>,
     run_paths: Vec<PathBuf>,
     delete_on_drop: bool,
@@ -1363,22 +1434,22 @@ impl<T: SpillRecord> Drop for KWayMerge<T> {
     }
 }
 
-enum SortedStream<T: SpillRecord> {
+pub(super) enum SortedStream<T: SpillRecord> {
     InMem(std::iter::Peekable<std::vec::IntoIter<T>>),
     External(KWayMerge<T>),
 }
 
 impl<T: SpillRecord> SortedStream<T> {
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self::InMem(Vec::new().into_iter().peekable())
     }
-    fn peek(&mut self) -> Result<Option<&T>> {
+    pub(super) fn peek(&mut self) -> Result<Option<&T>> {
         match self {
             Self::InMem(iter) => Ok(iter.peek()),
             Self::External(merge) => merge.peek(),
         }
     }
-    fn next(&mut self) -> Result<Option<T>> {
+    pub(super) fn next(&mut self) -> Result<Option<T>> {
         match self {
             Self::InMem(iter) => Ok(iter.next()),
             Self::External(merge) => merge.next(),
@@ -1444,7 +1515,7 @@ fn flush_sorted_run<T: SpillRecord>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_or_external_sort<T: SpillRecord>(
+pub(super) fn load_or_external_sort<T: SpillRecord>(
     stream_path: Option<PathBuf>,
     budget_bytes: usize,
     spill_dir: &Path,
@@ -1856,7 +1927,7 @@ fn merge_join_bucket_into_shard(
 // Config Rewriting & Refusal Helpers
 // ---------------------------------------------------------------------------
 
-fn build_event_table_spec(
+pub(super) fn build_event_table_spec(
     plan: &TablePlan<'_>,
     clock: TimeUnit,
     final_paths: Vec<String>,
@@ -1959,11 +2030,11 @@ fn normalize_event_col(col: &mut ColumnSpec) {
     }
 }
 
-fn make_sample(table: &str, column: Option<&str>, key: Option<String>, changed_at: Option<String>, detail: String) -> RefusalSample {
+pub(super) fn make_sample(table: &str, column: Option<&str>, key: Option<String>, changed_at: Option<String>, detail: String) -> RefusalSample {
     RefusalSample { table: table.to_string(), column: column.map(str::to_string), key, changed_at, detail }
 }
 
-fn record_refusal(refusals: &mut BTreeMap<String, RefusalGroup>, reason: &str, sample: RefusalSample) {
+pub(super) fn record_refusal(refusals: &mut BTreeMap<String, RefusalGroup>, reason: &str, sample: RefusalSample) {
     let group = refusals.entry(reason.to_string()).or_default();
     group.count += 1;
     if group.samples.len() < SAMPLES { group.samples.push(sample); }
@@ -1983,7 +2054,7 @@ fn refuse_n(report: &mut VersionsReport, reason: &str, count: u64, make: impl Fn
     for _ in 0..SAMPLES.saturating_sub(group.samples.len()).min(count as usize) { group.samples.push(make()); }
 }
 
-fn merge_refusal_maps(dst: &mut BTreeMap<String, RefusalGroup>, src: BTreeMap<String, RefusalGroup>) {
+pub(super) fn merge_refusal_maps(dst: &mut BTreeMap<String, RefusalGroup>, src: BTreeMap<String, RefusalGroup>) {
     for (reason, group) in src {
         let entry = dst.entry(reason).or_default();
         entry.count += group.count;
@@ -1993,7 +2064,7 @@ fn merge_refusal_maps(dst: &mut BTreeMap<String, RefusalGroup>, src: BTreeMap<St
     }
 }
 
-fn merge_refusals(report: &mut VersionsReport, part_refusals: BTreeMap<String, RefusalGroup>) {
+pub(super) fn merge_refusals(report: &mut VersionsReport, part_refusals: BTreeMap<String, RefusalGroup>) {
     if !part_refusals.is_empty() {
         report.status = VersionsStatus::Refused;
         merge_refusal_maps(&mut report.refusals, part_refusals);
