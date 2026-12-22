@@ -751,3 +751,58 @@ def test_subgraph_collector_fetches_versioned_rhs_per_distinct_seed_time(
     )
     assert df["price"].tolist() == [2200, 1100, 2100, 1200]
     assert seen_calls == [(100, [1, 2]), (200, [1, 2])]
+
+
+def test_shallow_rhs_has_versioned_features_skips_detached_feature_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In lookup-only DiskGraph mode, datamodule._data is None and accessing
+    datamodule.feature_store raises RuntimeError. _rhs_has_versioned_features
+    must read graph_index_path from task_manifest without touching feature_store.
+    """
+    seen_paths: list[str] = []
+
+    def _fake_table_has_versioned(index_path: str | None, table: str) -> bool:
+        assert index_path is not None
+        seen_paths.append(index_path)
+        return table == "items" and index_path == "/fake/versioned"
+
+    monkeypatch.setattr(
+        "kumo_core.train.shallow_rhs_link_gnn_module."
+        "table_has_versioned_features",
+        _fake_table_has_versioned,
+    )
+
+    class _DetachedDiskgraphDM:
+        _data = None
+        _stage_time_dict = {
+            TrainingStage.VAL: (1000, 2000),
+        }
+        val_time = 2000
+
+        def __init__(self, index_path: str) -> None:
+            self.task_manifest = SimpleNamespace(
+                graph_runtime_metadata={"graph_index_path": index_path},
+            )
+
+        @property
+        def feature_store(self):
+            raise RuntimeError(
+                "DiskgraphLightningDataModule.data is only populated "
+                "when runtime feature access and graph metadata are attached."
+            )
+
+    for idx_path, expected_anchor in (
+        ("/fake/unversioned", 2000),
+        ("/fake/versioned", 1000),
+    ):
+        mod = _ShallowAnchorHarness(
+            index_path=None,
+            stage_time_dict={TrainingStage.VAL: (1000, 2000)},
+            rhs_name="items",
+            task_type=TaskType.TEMPORAL_LINK_PREDICTION,
+        )
+        mod._dm = _DetachedDiskgraphDM(idx_path)
+        assert mod._rhs_feature_anchor_ns(TrainingStage.VAL) == expected_anchor
+
+    assert seen_paths == ["/fake/unversioned", "/fake/versioned"]

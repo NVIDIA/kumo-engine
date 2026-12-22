@@ -432,8 +432,24 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
         cached = getattr(self, '_rhs_versioned_cache', None)
         if cached is not None:
             return cached
-        fs = getattr(self.datamodule, 'feature_store', None)
-        index_path = getattr(fs, '_index_path', None)
+        dm = self.datamodule
+        index_path = None
+        if dm is not None:
+            # Prefer DiskgraphLightningDataModule's manifest metadata so we do
+            # not access ``dm.feature_store`` when runtime feature access is
+            # detached (e.g. lookup-only RHS mode, where ``dm.data`` raises).
+            task_manifest = getattr(dm, 'task_manifest', None)
+            runtime_meta = getattr(
+                task_manifest, 'graph_runtime_metadata', None)
+            if isinstance(runtime_meta, dict):
+                index_path = runtime_meta.get('graph_index_path')
+            if not isinstance(index_path, str):
+                data = getattr(dm, '_data', None)
+                if data is not None:
+                    index_path = getattr(data[0], '_index_path', None)
+                elif not hasattr(dm, '_data'):
+                    fs = getattr(dm, 'feature_store', None)
+                    index_path = getattr(fs, '_index_path', None)
         is_versioned = (
             table_has_versioned_features(index_path, self.rhs_name)
             if isinstance(index_path, str) else False
