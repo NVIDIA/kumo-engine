@@ -366,6 +366,8 @@ fi
 # --------------------------------------------------------------------------
 NOTICE_GENERATOR="${KUMO_REPO}/scripts/gen_third_party.py"
 [ -f "${NOTICE_GENERATOR}" ] || die "no notice generator at ${NOTICE_GENERATOR}"
+# These artifacts scope both the notice and the --wheels check: each Python
+# component they inventory must be a third-party wheel in ${WHEELS}.
 NOTICE_ARTIFACT_ARGS=(
     --artifact diskgraph-extension
     --artifact diskgraph-ingest
