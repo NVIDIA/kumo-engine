@@ -77,6 +77,8 @@ class _Replica:
         object.__setattr__(settings, "root", replace(settings.root, _uri=uri))
         self.repo = ArtifactRepository(settings)
         self.originals: dict[ArtifactHandle, Path] = {}
+        self.loaded: dict[ArtifactHandle, Any] = {}
+        self._load_lock = threading.Lock()
 
     def ready(self) -> bool:
         return True
@@ -87,12 +89,19 @@ class _Replica:
     def prepare(self, handle: ArtifactHandle, local: str | None = None) -> None:
         if local is not None:
             self.originals[handle] = Path(local)
-        self.repo.load(handle, self.originals.get(handle))
+        self._load(handle)
 
     def load(self, handle: ArtifactHandle) -> Any:
         if handle.path != self.repo._path(handle.kind, handle.key):
             raise ValueError("Artifact handle is outside the configured artifact root.")
-        return self.repo.load(handle, self.originals.get(handle))
+        return self._load(handle)
+
+    def _load(self, handle: ArtifactHandle) -> Any:
+        """Restore and verify a pinned artifact once per node, then reuse it."""
+        with self._load_lock:
+            if handle not in self.loaded:
+                self.loaded[handle] = self.repo.load(handle, self.originals.get(handle))
+            return self.loaded[handle]
 
 
 class _Producer:

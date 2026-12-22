@@ -575,7 +575,26 @@ def test_replica_rejects_artifact_paths_outside_its_root(tmp_path: Path) -> None
     replica = object.__new__(cluster_module._Replica)
     replica.repo = cluster_module.ArtifactRepository(kumo.MLOps(str(tmp_path)))
     replica.originals = {}
+    replica.loaded = {}
+    replica._load_lock = threading.Lock()
     handle = ArtifactHandle("snapshot", "graph@data", "a" * 32, "/elsewhere/snapshot")
 
     with pytest.raises(ValueError, match="outside the configured"):
         replica.load(handle)
+
+
+def test_replica_verifies_each_artifact_once(tmp_path: Path) -> None:
+    """Samplers on one node reuse the replica's verified restore."""
+    replica = object.__new__(cluster_module._Replica)
+    replica.repo = Mock()
+    replica.repo._path.return_value = "snapshots/graph/data"
+    replica.originals = {}
+    replica.loaded = {}
+    replica._load_lock = threading.Lock()
+    handle = ArtifactHandle("snapshot", "graph@data", "a" * 32, "snapshots/graph/data")
+
+    replica.prepare(handle)
+    first = replica.load(handle)
+
+    assert replica.load(handle) is first
+    replica.repo.load.assert_called_once_with(handle, None)

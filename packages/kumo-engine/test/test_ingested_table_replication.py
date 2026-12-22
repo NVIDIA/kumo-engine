@@ -4,6 +4,7 @@
 """Native extension replication preserves MLOps exports and avoids worker ingest."""
 
 import json
+import threading
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -101,6 +102,8 @@ def test_restore_ingested_table_without_generation_or_ingest(
         producer_replica = object.__new__(_Replica)
         producer_replica.repo = repo
         producer_replica.originals = {}
+        producer_replica.loaded = {}
+        producer_replica._load_lock = threading.Lock()
         producer_replica.prepare(handle, str(cached._ingested_path))
         assert producer_replica.load(handle).artifact_handle == handle
         assert ingest.call_count == 1
