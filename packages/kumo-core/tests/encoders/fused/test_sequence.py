@@ -14,6 +14,48 @@ import kumo_core.modeling.context as modeling_context
 from kumo_core.encoders.fused.sequence import FusedSequenceEncoder
 
 
+@pytest.mark.parametrize('dtype', [
+    torch.float16, torch.bfloat16, torch.float32, torch.float64,
+])
+@pytest.mark.parametrize('scaler', [None, 'standard', 'cosine'])
+@pytest.mark.parametrize('upstream', [1.0, float('nan'), float('inf'), -float('inf')])
+def test_nonfinite_gradients(
+    dtype: torch.dtype,
+    scaler: str | None,
+    upstream: float,
+) -> None:
+    config = NumericalList(scaler=scaler)
+    config._stats = {
+        ColStatType.SEQUENCE_MAX_LENGTH: 6,
+        ColStatType.SEQUENCE_MIN_LENGTH: 6,
+        ColStatType.SEQUENCE_MEAN: 0.25,
+        ColStatType.SEQUENCE_STD: 2.0,
+    }
+    encoder = FusedSequenceEncoder({'seq': config}, [], 2, 'fuse')
+    values = torch.tensor([
+        [float('nan'), float('inf'), -float('inf'), -0.0, 1.0, -2.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    ], dtype=dtype, requires_grad=True)
+    original = values.detach().clone().requires_grad_()
+    imputed = torch.where(original.isnan() | original.isinf(),
+                          encoder.impute_values, original)
+    scales = encoder.scales
+    if scaler == 'cosine':
+        norm = imputed.norm(p=2, dim=-1, keepdim=True)
+        scales = torch.where(norm < 1e-5, 1.0, norm).to(scales.dtype)
+    expected = (imputed - encoder.offsets) / scales
+    feat = MultiEmbeddingTensor(2, 1, values, torch.tensor([0, 6]))
+    actual = encoder.forward_fixed(feat).values
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual.dtype == expected.dtype
+    assert torch.equal(actual.signbit(), expected.signbit())
+    actual.backward(torch.full_like(actual, upstream))
+    expected.backward(torch.full_like(expected, upstream))
+    torch.testing.assert_close(values.grad, original.grad, rtol=0, atol=0,
+                               equal_nan=True)
+
+
 @withCUDA
 def test_forward(device: torch.device) -> None:
     tensor_list = [
