@@ -21,6 +21,33 @@ below). The names match the `--t2a` and `--t2b` pytest options and the `t2a` and
 | `flows/common.py` | What both flows share: the schema, the anchors, the caller's row lookup, the training loop |
 | `../tests/e2e/` | Tests that the generator is deterministic and its ceiling is right; the T2a and T2b checks (`test_lifecycle.py`) and what differs between the tiers (`tiers.py`) |
 
+## ATG graph replay
+
+From `packages/experimental/kumo-pytorch`, with the matching DiskGraph build and test dependencies:
+
+```bash
+python -m tests.e2e.test_atg_replay /tmp/atg-fixture
+python -m tests.e2e.atg_replay /tmp/atg-fixture --target-table pin \
+    --batch-size 2 --scratch /tmp/atg-index --output /tmp/atg-report.json
+```
+
+The synthetic fixture approximates one Pin–Pin hop through timestamped engagement rows.
+To replay another recipe, supply one serialized `DataLoaderSpec` in `contract.json`,
+one `<table>.parquet` per schema table, and an ordered `trace.parquet` with
+`entity_id`, `cutoff` for temporal contracts, and optional integer `expected_neighbors`.
+Use a single graph input named `graph`, sampled topology, fixed-size batches and
+raw projected fields. Run each root type and recipe separately. The count is target-table
+node occurrences across sampled hops, excluding each seed; repeated roots keep their
+own cutoff. Use an oracle appropriate to the configured sampling algorithm.
+
+Both paths reuse the same materialized graph and anchors. The native timer ends at the
+DiskGraph runtime record, and the loader timer at Kumo's Arrow columnar batch. JSON
+reports in-graph roots/s, neighbor occurrences/s, empty roots and per-batch latency.
+Indexing, key lookup, warmups and count verification are outside the reported times.
+Unknown roots are counted during setup and excluded from both rate denominators.
+The tiny fixture checks correctness. Use a representative extract and trace to measure
+capacity, and compare counts separately from neighbor identity and ranking quality.
+
 ## The H&M-shaped dataset
 
 ```bash
