@@ -66,7 +66,12 @@ def remote_module(
             {
                 "stage_counts": {
                     stage: seed_table_fixture["n_seeds"] for stage in runtime["stages"]
-                }
+                },
+                "stage_seed_times": {
+                    "val": [1_000_000_000_000, 1_000_000_000_000],
+                    "test": [2_000_000_000_000, 2_000_000_000_000],
+                    "predict": [3_000_000_000_000, 3_000_000_000_000],
+                },
             }
         )
     )
@@ -77,6 +82,7 @@ def remote_module(
         {
             "train_table_name": "train_seeds",
             "seed_node_type": "users",
+            "target_node_type": "orders",
             "task_type": "regression",
             "train_table_columns": {
                 "seed_id_column": "ENTITY1",
@@ -256,6 +262,82 @@ def test_remote_training_and_evaluation_batches_match_local(
             module.train_dataloader()
     finally:
         module.sampling_backend = backend
+
+
+@pytest.mark.parametrize(
+    "stage, anchor_seconds", [("val", 1000), ("test", 2000), ("predict", 3000)]
+)
+def test_remote_rhs_samples_catalog_with_active_anchor_loader(
+    remote_module: DiskgraphLightningDataModule,
+    stage: str,
+    anchor_seconds: int,
+) -> None:
+    """Sample the RHS at its stage anchor while the main loader is prefetching.
+
+    Args:
+        remote_module: DataModule with native Ray sampler actors.
+        stage: Stage that owns the main loader and RHS catalog pass.
+        anchor_seconds: Expected RHS seed time in seconds.
+    """
+    module = remote_module
+    make_rhs = getattr(module, f"rhs_{stage}_dataloader")
+    make_anchors = getattr(module, f"{stage}_dataloader")
+    backend = module.sampling_backend
+    module.sampling_backend = None
+    try:
+        local_loader = make_rhs()
+        local_source = cast(DiskgraphTaskBatchIterable, local_loader.dataset)
+        local = {
+            tuple(batch["orders"].n_id[: batch["orders"].batch_size].tolist()): batch
+            for batch in local_loader
+        }
+    finally:
+        module.sampling_backend = backend
+    anchors = make_anchors()
+    assert isinstance(anchors, RemoteDataLoader)
+
+    with (
+        anchors,
+        patch("diskgraph.RuntimeIndex", side_effect=AssertionError("driver sampling")),
+        patch(
+            "kumo_core.diskgraph.lightning_data.runtime_batch_to_hetero",
+            side_effect=AssertionError("driver encoding"),
+        ),
+    ):
+        anchor_iter = iter(anchors)
+        rhs = make_rhs()
+        assert isinstance(rhs, RemoteDataLoader)
+        assert rhs.num_workers == 0 and not rhs.in_order
+        assert rhs._batch_dataset.sampling_prefetch_factor == module.prefetch_factor
+        requests = list(rhs._batch_dataset.iter_requests())
+        assert requests
+        for request in requests:
+            assert not request.attach_pkeys
+            projections = request.options.projections
+            assert projections is not None
+            assert projections == local_source.projections
+            assert "user_id" not in projections["users"]
+            assert "order_id" in projections["orders"]  # Also a model feature.
+            assert "order_time" in projections["orders"]
+        with rhs:
+            received = list(rhs)
+        anchor_batches = list(anchor_iter)
+        assert len(anchor_batches) == len(anchors)
+        assert all("pkey" in batch["users"] for batch in anchor_batches)
+
+    assert len(received) == len(local) > 1
+    seen = set()
+    for batch in received:
+        target = batch["orders"]
+        key = tuple(target.n_id[: target.batch_size].tolist())
+        assert key not in seen
+        seen.add(key)
+        reference = local[key]["orders"]
+        assert "pkey" not in reference
+        assert "pkey" not in target
+        torch.testing.assert_close(target.seed_time, reference.seed_time)
+        torch.testing.assert_close(target.tf.feat_dict, reference.tf.feat_dict)
+        assert torch.all(target.seed_time == anchor_seconds * 10**9)
 
 
 class _Model(pl.LightningModule):

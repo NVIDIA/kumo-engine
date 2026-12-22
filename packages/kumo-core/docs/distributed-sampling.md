@@ -146,8 +146,8 @@ can set `sampling_prefetch_factor` with the same meaning.
 The receiver reserves a buffer slot before fetching/deserializing a result and
 holds it until delivery to DataLoader. It checks readiness with
 `ray.wait(fetch_local=False)`, leaving completed large results on sampler nodes
-until a slot is available. One outstanding sampling request per actor keeps the
-pool concurrent. At the default, each loader holds at most two prefetched graphs
+until a slot is available. Each loader can keep one request outstanding per
+actor. At the default, each loader holds at most two prefetched graphs
 plus the graph being processed; multiple active loaders each have their own
 limit. This caps batch count rather than bytes, and distributed object-store
 storage still scales with the actor pool. Batches arrive in completion order,
@@ -162,10 +162,12 @@ teardown, and existing Lightning lifecycle callbacks also close remote loaders,
 including when Lightning stops before the dataset's natural end.
 
 Evaluation and prediction return batches in completion order, carrying their
-primary keys and timestamps alongside model inputs. Auxiliary RHS loaders retain
-their local ordered path, and explanation loaders remain local. Their graph
-artifacts must still be available on the trainer. Remote explanation capture is
-rejected explicitly. Without a remote backend, local worker settings are preserved.
+primary keys and timestamps alongside model inputs. Two-tower RHS catalog batches
+share the stage's sampler actors and use the fixed stage anchor. The retrieval
+index places embeddings by catalog ID so it works with completion-order delivery.
+Explanation loaders run locally and require graph artifacts on the trainer.
+Remote explanation capture is rejected explicitly. Without a remote backend,
+local worker settings are preserved.
 The SDK's `ComputeCluster` supplies sampler ownership to fits, refits, standalone
 validation/test, and prediction. Prediction publishes its own native extension
 rather than reusing training rows. Cluster prediction requires one scorer process
