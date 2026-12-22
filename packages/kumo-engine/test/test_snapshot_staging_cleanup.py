@@ -564,9 +564,11 @@ def test_training_table_and_trainer_preserve_and_validate_history_semantics(
     )
     from kumo.engine.trainer.trainer import Trainer
 
-    # 1. TrainingTableManifest defaults to window_end and validates values.
+    # 1. TrainingTableManifest omits unset history_semantics on legacy/stub
+    #    manifests and validates explicit values.
     legacy = TrainingTableManifest.from_dict({'id': 'tt-legacy', 'query': 'q'})
-    assert legacy.history_semantics == 'window_end'
+    assert legacy.history_semantics is None
+    assert 'history_semantics' not in legacy.to_dict()
     fact = TrainingTableManifest(
         id='tt-fact',
         query='q',

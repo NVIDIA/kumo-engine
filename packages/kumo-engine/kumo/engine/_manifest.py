@@ -361,20 +361,19 @@ class TrainingTableManifest(Manifest):
     generation_plan: Optional[Dict[str, Any]] = None
     task_type: Optional[str] = None
     split_seed: Optional[int] = None
-    history_semantics: str = 'window_end'
+    history_semantics: Optional[str] = omit_none()
     build: Optional[BuildCost] = omit_none()
     prepared_bundle: Optional[PreparedTrainingTableBundle] = omit_none()
 
     def __post_init__(self) -> None:
-        from kumo_core.pquery import validate_history_semantics
+        if self.history_semantics is not None:
+            from kumo_core.pquery import validate_history_semantics
 
-        value = (
-            'window_end'
-            if self.history_semantics is None
-            else self.history_semantics
-        )
-        object.__setattr__(
-            self, 'history_semantics', validate_history_semantics(value))
+            object.__setattr__(
+                self,
+                'history_semantics',
+                validate_history_semantics(self.history_semantics),
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
