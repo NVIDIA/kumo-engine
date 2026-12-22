@@ -27,45 +27,55 @@ _TENSOR_CONTAINERS = (
 )
 
 
-def _map_tensors(data: HeteroData, transform: Callable[[Tensor], Tensor]) -> None:
-    """Transform tensor leaves once, preserving shared containers and aliases."""
-    memo: dict[int, tuple[object, object]] = {}
+def _map_tensor_value(
+    value: object,
+    transform: Callable[[Tensor], Tensor],
+    memo: dict[int, tuple[object, object]],
+) -> object:
+    """Visit graph state without a recursive closure retaining tensor buffers.
 
-    def visit(value: object) -> object:
-        identity = id(value)
+    Args:
+        value: Tensor, supported container, or metadata leaf to traverse.
+        transform: Transformation applied once to each distinct tensor object.
+        memo: Visited objects and replacements, preserving aliases and cycles.
+
+    Returns:
+        The transformed tensor or container, or the unchanged metadata leaf.
+    """
+    identity = id(value)
+    if identity in memo:
+        return memo[identity][1]
+    if isinstance(value, Tensor):
+        result = transform(value)
+        memo[identity] = (value, result)
+        return result
+    if isinstance(value, dict):
+        memo[identity] = (value, value)
+        for key, item in value.items():
+            value[key] = _map_tensor_value(item, transform, memo)
+    elif isinstance(value, list):
+        memo[identity] = (value, value)
+        for index, item in enumerate(value):
+            value[index] = _map_tensor_value(item, transform, memo)
+    elif type(value) is tuple:
+        items = tuple(_map_tensor_value(item, transform, memo) for item in value)
+        # A mutable child may have visited this tuple through a cycle.
         if identity in memo:
             return memo[identity][1]
-        if isinstance(value, Tensor):
-            result = transform(value)
-            memo[identity] = (value, result)
-            return result
-        if isinstance(value, dict):
-            memo[identity] = (value, value)
-            for key, item in value.items():
-                value[key] = visit(item)
-        elif isinstance(value, list):
-            memo[identity] = (value, value)
-            for index, item in enumerate(value):
-                value[index] = visit(item)
-        elif type(value) is tuple:
-            items = tuple(visit(item) for item in value)
-            # A mutable child may have visited this tuple through a cycle.
-            if identity in memo:
-                return memo[identity][1]
-            result_tuple = (
-                value
-                if all(a is b for a, b in zip(items, value, strict=True))
-                else items
-            )
-            memo[identity] = (value, result_tuple)
-            return result_tuple
-        elif isinstance(value, _TENSOR_CONTAINERS):
-            memo[identity] = (value, value)
-            visit(vars(value))
-        return value
+        result_tuple = (
+            value if all(a is b for a, b in zip(items, value, strict=True)) else items
+        )
+        memo[identity] = (value, result_tuple)
+        return result_tuple
+    elif isinstance(value, _TENSOR_CONTAINERS):
+        memo[identity] = (value, value)
+        _map_tensor_value(vars(value), transform, memo)
+    return value
 
-    # Traversing graph/store state also covers private runtime tensor fields.
-    visit(data)
+
+def _map_tensors(data: HeteroData, transform: Callable[[Tensor], Tensor]) -> None:
+    """Transform tensor leaves once, preserving shared containers and aliases."""
+    _map_tensor_value(data, transform, {})
 
 
 def coalesce_hetero_batch(

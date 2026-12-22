@@ -102,20 +102,26 @@ until asynchronous delivery completes. Tensor views own the backing storage,
 so there is no external catalog or buffer lease.
 
 The main process marks received batches as `_PackedHeteroData` and records
-receiver-local CPU storage identities. With `pin_memory=True`, PyTorch's
+receiver-local storage identities. With `pin_memory=True`, PyTorch's
 main-process pinning thread copies each backing storage once and rebinds its
 views, including ragged offsets and original directional edges. This preserves
 aliases without pinning each logical tensor separately. Ownership records are
-refreshed after pinning.
+refreshed after pinning. Non-blocking CUDA transfers copy each backing buffer
+once and reconstruct its tensor views on the device. Transfers use the current
+CUDA stream; they do not add a separate next-batch prefetch stream.
 
-Metrics and saved evaluation/prediction outputs copy CPU tensors only when
+Metrics copy retained tensors only when
 they still reference packed input storage. This prevents a small retained target,
 timestamp or ID tensor from keeping an entire batch buffer alive. Ordinary
-batches, independently computed tensors and GPU tensors avoid this copy.
+batches and independently computed tensors avoid this copy. Saved CPU outputs
+copy GPU values directly to CPU without an intermediate GPU clone.
 
 Training, validation, test and prediction loaders use coalescing when workers
 are enabled. Zero-worker and explanation loaders retain their direct path.
-Pinning remains opt-in. Direct encoder writes into shared buffers and buffer
+Pinning is enabled by default; PyTorch disables it when no accelerator is
+available. Set `pin_memory=False` to opt out. Pinned allocations use PyTorch's
+caching allocator and ordinary tensor lifetimes, without manually recycled
+main-process slots. Direct encoder writes into shared buffers and worker buffer
 pooling are separate optimizations.
 
 On Linux, each worker pool snapshots free `/dev/shm` at iterator startup and
@@ -137,13 +143,17 @@ packing operation in the feeder from silently dropping a queued result.
 ## Distributed sampling
 
 The optional [Ray Core sampling backend](docs/distributed-sampling.md) shares
-native seed schedules across explicitly placed sampler actors. Every actor samples
-and encodes; the trainer receives HeteroData directly through Ray, using a custom
-CPU tensor codec backed by Ray's NumPy transport. Each received tensor owns
-private, writable storage, so retained metric targets cannot pin a whole Ray
-batch. `DiskgraphLightningDataModule` can use an asynchronous
-in-process loader for remote training, validation, test, and prediction.
-Auxiliary RHS and explanation loaders retain their local paths.
+native seed schedules across explicitly placed sampler actors. Each actor samples
+and encodes and returns a native HeteroData graph. Ray's tensor codec sends each
+tensor's logical bytes as a NumPy buffer. The receiver copies the bytes into
+private, writable CPU storage.
+
+With pinning enabled and CUDA available, `RemoteDataLoader` decodes directly
+into pinned CPU tensors on its receiver thread. Lightning then enqueues
+non-blocking per-tensor CUDA transfers on the current stream.
+`DiskgraphLightningDataModule` uses this in-process loader for remote training,
+validation, test and prediction. Auxiliary RHS and explanation loaders retain
+their local paths.
 
 ## Development and validation
 
