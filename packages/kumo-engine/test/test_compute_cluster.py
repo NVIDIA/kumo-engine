@@ -20,6 +20,14 @@ from kumo.engine._artifact_repository import ArtifactEvent, ArtifactHandle
 from kumo.engine._scratch import get_scratch_dir
 
 
+def test_startup_timeout_defaults_to_no_limit(tmp_path: Path) -> None:
+    """Sampler startup is unbounded by default; a limit must be positive."""
+    settings = kumo.MLOps(str(tmp_path))
+    assert kumo.ComputeClusterConfig(settings).startup_timeout is None
+    with pytest.raises(ValueError, match="startup_timeout"):
+        kumo.ComputeClusterConfig(settings, startup_timeout=0)
+
+
 def test_cluster_requires_both_storage_kinds(tmp_path: Path) -> None:
     """Incomplete MLOps settings fail before actor allocation."""
     with pytest.raises(ValueError, match="snapshot and training_table"):

@@ -41,6 +41,8 @@ class ComputeClusterConfig:
         mlops: Shared artifact settings with snapshots and training tables enabled.
         sampling_threads: Native threads per sampler, defaulting to two.
             None also uses two. Each actor reserves one Ray CPU.
+        startup_timeout: Seconds to wait for samplers to start. None, the
+            default, waits without a limit.
 
     Raises:
         ValueError: Required artifact storage is disabled.
@@ -49,8 +51,13 @@ class ComputeClusterConfig:
 
     mlops: MLOps
     sampling_threads: int | None = _DEFAULT_SAMPLING_THREADS
+    startup_timeout: float | None = None
 
     def __post_init__(self) -> None:
+        if self.startup_timeout is not None and (
+            type(self.startup_timeout) not in (int, float) or self.startup_timeout <= 0
+        ):
+            raise ValueError("startup_timeout must be a positive number or None.")
         if self.sampling_threads is not None and (
             type(self.sampling_threads) is not int or self.sampling_threads < 1
         ):
