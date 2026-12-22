@@ -1923,6 +1923,7 @@ mod tests_resume_phase {
         fs::create_dir_all(&shard).unwrap();
         fs::write(shard.join("offsets.bin"), b"stale").unwrap();
         fs::write(shard.join("edges.bin"), b"stale").unwrap();
+        fs::write(shard.join("features.bin"), b"stale").unwrap();
         fs::write(shard.join("build_stats.json"), b"{}").unwrap();
         fs::write(shard.join("keep.bin"), b"keep").unwrap();
         fs::write(root.join("index_metadata.json"), b"{}").unwrap();
@@ -1931,6 +1932,7 @@ mod tests_resume_phase {
         assert!(!root.join("index_metadata.json").exists());
         assert!(!shard.join("offsets.bin").exists());
         assert!(!shard.join("edges.bin").exists());
+        assert!(!shard.join("features.bin").exists());
         assert!(!shard.join("build_stats.json").exists());
         assert!(shard.join("keep.bin").exists());
         assert!(table_dir.join("node_data.ctx").exists());
@@ -13590,7 +13592,7 @@ fn wipe_phase_outputs(root: &Path, phase: &str) -> Result<()> {
         }
 
         // index writes index_metadata.json at the root and
-        // offsets.bin / edges.bin / build_stats.json into each
+        // offsets.bin, edges.bin, optional features.bin and build_stats.json into each
         // nodes/<table>/shard-NNNNN/. Preserve everything else.
         "index" => {
             let meta = root.join("index_metadata.json");
@@ -13630,7 +13632,12 @@ fn wipe_phase_outputs(root: &Path, phase: &str) -> Result<()> {
                         if shard_output_is_committed(&shard_dir, &commit_path, None, None)? {
                             continue;
                         }
-                        for f in ["offsets.bin", "edges.bin", "build_stats.json"] {
+                        for f in [
+                            diskgraph_index::layout::OFFSETS_FILENAME,
+                            diskgraph_index::layout::EDGES_FILENAME,
+                            diskgraph_index::layout::FEATURES_FILENAME,
+                            "build_stats.json",
+                        ] {
                             let p = shard_dir.join(f);
                             if p.exists() {
                                 fs::remove_file(&p)

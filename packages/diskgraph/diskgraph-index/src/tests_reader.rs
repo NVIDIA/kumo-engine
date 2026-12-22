@@ -148,6 +148,74 @@ fn truncated_offsets_fail_on_the_same_indices_as_legacy() {
 }
 
 #[test]
+fn split_reader_rejects_one_byte_deltas() {
+    use crate::layout::{FEATURES_FILENAME, SPLIT_LAYOUT_VERSION};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut header = OffsetFileHeader::new(1, 2);
+    header.version = SPLIT_LAYOUT_VERSION;
+    header.node_data_len_bytes = 0;
+    header.delta_bytes = 1;
+    let mut bytes = bincode::serialize(&header).unwrap();
+    // Each stream starts at zero and contains a single one-byte record.
+    for _ in 0..2 {
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(1);
+    }
+    std::fs::write(dir.path().join(OFFSETS_FILENAME), bytes).unwrap();
+    std::fs::write(dir.path().join(EDGES_FILENAME), [0]).unwrap();
+    std::fs::write(dir.path().join(FEATURES_FILENAME), [0]).unwrap();
+    assert!(ShardReader::open(dir.path(), Arc::new(Vec::new()), true).is_err());
+}
+
+#[test]
+fn split_reader_handles_partial_and_full_chunk_pairs() {
+    use crate::layout::{FEATURES_FILENAME, SPLIT_LAYOUT_VERSION};
+
+    for width in 2..=4 {
+        for n in [0, 1, 63, 64, 65, 127, 128] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut header = OffsetFileHeader::new(n, n + 1);
+            header.version = SPLIT_LAYOUT_VERSION;
+            header.node_data_len_bytes = 0;
+            header.delta_bytes = width;
+            let mut bytes = bincode::serialize(&header).unwrap();
+            let positions: Vec<_> = (0..=n).collect();
+            for chunk in positions.chunks(DELTA_CHUNK) {
+                delta_encode_offsets_into(chunk, &mut bytes, width).unwrap();
+                let rows: Vec<_> = chunk.iter().map(|i| i / 2).collect();
+                delta_encode_offsets_into(&rows, &mut bytes, width).unwrap();
+            }
+            std::fs::write(dir.path().join(OFFSETS_FILENAME), bytes).unwrap();
+            std::fs::write(
+                dir.path().join(EDGES_FILENAME),
+                (0..n as u8).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let features = dir.path().join(FEATURES_FILENAME);
+            let open = || ShardReader::open(dir.path(), Arc::new(Vec::new()), true);
+            assert!(open().is_err());
+            std::fs::write(&features, (0..(n / 2) as u8).collect::<Vec<_>>()).unwrap();
+            let reader = open().unwrap();
+            for i in 0..n {
+                let view = reader.edges_for_node(i).unwrap();
+                assert_eq!(view.raw, &[i as u8]);
+                let expected = [(i / 2) as u8];
+                assert_eq!(
+                    view.node_data().unwrap().unwrap(),
+                    &expected[..(i % 2) as usize]
+                );
+            }
+            assert!(reader.edges_for_node(n).is_err());
+            drop(reader);
+            std::fs::write(&features, b"wrong size").unwrap();
+            assert!(open().is_err());
+        }
+    }
+}
+
+#[test]
 fn shard_reader_slices_match_offsets() {
     let mut rng = Rng(7);
     for delta_bytes in 2..=4u8 {

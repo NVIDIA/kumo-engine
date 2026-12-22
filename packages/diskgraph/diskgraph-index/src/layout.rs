@@ -15,10 +15,14 @@ use serde::{Deserialize, Serialize};
 /// v3: compact count varints (1–2 bytes, capped at 10k per relation per node).
 /// v2: zero-edge nodes write no counts or data; offsets may repeat (delta 0).
 pub const LAYOUT_VERSION: u32 = 4;
+/// v5 pairs each edge-offset chunk with a feature-offset chunk in the same file.
+/// RowPack bytes live in features.bin, with no in-record length prefix.
+pub const SPLIT_LAYOUT_VERSION: u32 = 5;
 
 /// Filename conventions for artifacts emitted per shard.
 pub const OFFSETS_FILENAME: &str = "offsets.bin";
 pub const EDGES_FILENAME: &str = "edges.bin";
+pub const FEATURES_FILENAME: &str = "features.bin";
 
 /// Number of offsets to delta-pack in a chunk.
 pub const DELTA_CHUNK: usize = 64;
@@ -34,7 +38,7 @@ pub struct OffsetFileHeader {
     pub edge_blob_word_size: u16,
     /// Number of bytes per delta in offsets.bin (2, 3, or 4).
     pub delta_bytes: u8,
-    /// Number of bytes used to store node_data_len in edges.bin (2, 3, or 4).
+    /// Width of node_data_len in edges.bin (2, 3, or 4). Zero for split shards.
     pub node_data_len_bytes: u8,
     /// Total edges encoded across all relations (optional; may be zero if not set).
     pub edge_count: u64,
@@ -81,6 +85,9 @@ pub struct EdgeListView<'a> {
     pub raw: &'a [u8],
     pub layouts: &'a [RelationLayout],
     pub has_node_data: bool,
+    // Forming the slice needs only the offsets. The payload stays untouched
+    // until a caller reads the node's features.
+    pub(crate) split_data: Option<&'a [u8]>,
     pub node_data_len_bytes: u8,
 }
 
@@ -109,6 +116,9 @@ impl<'a> EdgeListView<'a> {
     }
 
     pub fn node_data(&self) -> Result<Option<&'a [u8]>, std::io::Error> {
+        if let Some(data) = self.split_data {
+            return Ok(Some(data));
+        }
         Ok(self.walk_record(|_, _, _| {})?.1)
     }
 
@@ -141,14 +151,15 @@ impl<'a> EdgeListView<'a> {
         mut segment: impl FnMut(&RelationLayout, u32, std::ops::Range<usize>),
     ) -> Result<(&'a [u8], Option<&'a [u8]>), std::io::Error> {
         use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+        let inline = self.has_node_data && self.split_data.is_none();
         if self.raw.is_empty() {
-            if self.has_node_data {
+            if inline {
                 return Err(InvalidData.into());
             }
             for layout in self.layouts.iter() {
                 segment(layout, 0, 0..0);
             }
-            return Ok((&[], None));
+            return Ok((&[], self.split_data));
         }
         let mut cursor = 0usize;
         let mut edge_bytes = 0usize;
@@ -162,7 +173,7 @@ impl<'a> EdgeListView<'a> {
             segment(layout, count, edge_bytes..end);
             edge_bytes = end;
         }
-        let node_data_len = if self.has_node_data {
+        let node_data_len = if inline {
             let width = self.node_data_len_bytes as usize;
             if width == 0 || width > 4 {
                 return Err(InvalidData.into());
@@ -184,7 +195,8 @@ impl<'a> EdgeListView<'a> {
         }
         Ok((
             &self.raw[cursor..edge_end],
-            self.has_node_data.then_some(&self.raw[edge_end..end]),
+            self.split_data
+                .or(inline.then_some(&self.raw[edge_end..end])),
         ))
     }
 }
@@ -556,6 +568,7 @@ mod record_walk_tests {
             raw: &[],
             layouts: &layouts,
             has_node_data: true,
+            split_data: None,
             node_data_len_bytes: 2,
         };
         // Two counts, feature length, two relation payloads, then feature bytes.

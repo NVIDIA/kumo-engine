@@ -18,8 +18,13 @@ from conftest import _append_portable_rustflags
 NUM_ITEMS = 1000
 
 
-@pytest.mark.parametrize("pad_len,delta_bytes", [(0, 2), (300_000, 3), (17_000_000, 4)])
-def test_fetch_features_across_offset_chunks(tmp_path, pad_len, delta_bytes):
+@pytest.mark.parametrize(
+    "pad_len,delta_bytes", [(0, 2), (1024, 2), (300_000, 3), (17_000_000, 4)]
+)
+@pytest.mark.parametrize("layout", ["fused", "split"])
+def test_fetch_features_across_offset_chunks(
+    tmp_path, pad_len, delta_bytes, layout, monkeypatch,
+):
     ids = list(range(NUM_ITEMS))
     pad = random.Random(0).randbytes(pad_len // 2).hex()
     pads = [pad if i == 500 else f"p{i}" for i in ids]
@@ -49,10 +54,15 @@ def test_fetch_features_across_offset_chunks(tmp_path, pad_len, delta_bytes):
         ["cargo", "run", "--release", "--bin", "ingest", "--", "--source", str(config),
          "--dest", "local", "--output", str(index)],
         cwd=Path(__file__).resolve().parents[3], check=True,
-        env=_append_portable_rustflags(dict(os.environ)),
+        env=_append_portable_rustflags(dict(os.environ, DISKGRAPH_INDEX_LAYOUT=layout)),
     )
     [offsets] = list(index.rglob("offsets.bin"))
+    split = layout == "split"
+    assert offsets.with_name("features.bin").is_file() == split
     assert offsets.read_bytes()[24] == delta_bytes
+
+    # Readers discover the layout even when the process would build the other one.
+    monkeypatch.setenv("DISKGRAPH_INDEX_LAYOUT", "fused" if split else "split")
 
     dg = diskgraph_py.SamplerEngine(str(index))
     req = [{"node_type": "items", "node_ids": ids, "feature_names": []}]

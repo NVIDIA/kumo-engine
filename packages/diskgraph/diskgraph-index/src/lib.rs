@@ -6,7 +6,7 @@
 //!
 //! This crate focuses on per-shard ingestion and lookup:
 //! - `ShardBuilder` ingests a node shard range (from metadata) and its edge shards into a compact
-//!   on-disk representation (offset file + edge data file).
+//!   on-disk representation (offsets, edge data and optional separate feature data).
 //! - `ShardReader` mmaps the on-disk representation and provides zero-copy
 //!   edge list views for lookup.
 //!

@@ -124,6 +124,18 @@ This writes `/mnt/localssd/datasets/hnm100/diskgraph_config.json`.
 
 By default the output goes to `/mnt/localssd/diskgraph-index/hnm100`.
 
+#### Optional split index
+
+Set `DISKGRAPH_INDEX_LAYOUT=split` during ingestion to write topology to
+`edges.bin` and packed node rows to `features.bin` in each shard. Both use
+the same node IDs and share `offsets.bin`. Shards without node data keep the
+ordinary layout. The default (`fused`) stores both payloads in `edges.bin`.
+
+Readers detect the layout per shard. Existing indexes stay readable and
+unchanged. To try the split format, build a new index and use a reader
+that supports version 5. Keep the layout setting consistent when resuming
+an interrupted build. The setting also applies to newly built task indexes.
+
 ### 5) Explore (and optionally benchmark)
 
 ```bash

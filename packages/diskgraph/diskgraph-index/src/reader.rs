@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::layout::{
-    EdgeListView, OffsetFileHeader, RelationLayout, DELTA_CHUNK, EDGES_FILENAME, OFFSETS_FILENAME,
+    EdgeListView, OffsetFileHeader, RelationLayout, DELTA_CHUNK, EDGES_FILENAME, FEATURES_FILENAME,
+    OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
 };
 use anyhow::Result;
 use diskgraph_core::errors::DiskgraphError;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 pub struct ShardReader {
     offsets_mmap: Mmap,
     edges: Mmap,
+    features: Option<Mmap>,
     header: OffsetFileHeader,
     header_len: usize,
     layouts: Arc<Vec<RelationLayout>>,
@@ -47,12 +49,31 @@ impl ShardReader {
         }
         let header: OffsetFileHeader = bincode::deserialize(&offsets[..header_len])
             .map_err(|_| DiskgraphError::InvalidMetadata("invalid offsets header".into()))?;
+        let split = header.version == SPLIT_LAYOUT_VERSION;
         if !matches!(header.delta_bytes, 2..=4) {
             return Err(
                 DiskgraphError::InvalidMetadata("offset delta width invalid".into()).into(),
             );
         }
-        if !matches!(header.node_data_len_bytes, 2..=4) {
+        let features = if split {
+            if !has_node_data
+                || header.node_data_len_bytes != 0
+                || header.delta_chunk as usize != DELTA_CHUNK
+                || header.nodes.checked_add(1) != Some(header.total_offsets)
+                || header.nodes > offsets.len() as u64
+            {
+                return Err(
+                    DiskgraphError::InvalidMetadata("invalid split offsets header".into()).into(),
+                );
+            }
+            let file = File::open(dir.join(FEATURES_FILENAME))?;
+            let data = unsafe { Mmap::map(&file)? };
+            advise_random(&data);
+            Some(data)
+        } else {
+            None
+        };
+        if features.is_none() && !matches!(header.node_data_len_bytes, 2..=4) {
             return Err(
                 DiskgraphError::InvalidMetadata("node data len width invalid".into()).into(),
             );
@@ -66,15 +87,28 @@ impl ShardReader {
             node_data_len_bytes = header.node_data_len_bytes,
             "Shard reader opened"
         );
-        Ok(Self {
+        let reader = Self {
             offsets_mmap: offsets,
+            features,
             edges,
             header,
             header_len,
             layouts,
             edge_count,
             has_node_data,
-        })
+        };
+        if let Some(data) = &reader.features {
+            if reader.split_offsets(header.nodes)? != (reader.edges.len(), data.len()) {
+                return Err(
+                    DiskgraphError::InvalidMetadata("split shard size mismatch".into()).into(),
+                );
+            }
+        }
+        Ok(reader)
+    }
+
+    pub fn has_separate_features(&self) -> bool {
+        self.features.is_some()
     }
 
     pub fn header(&self) -> &OffsetFileHeader {
@@ -93,10 +127,42 @@ impl ShardReader {
         self.edges.len() as u64
     }
 
+    /// Total mapped payload, including node data in either layout.
+    pub fn data_len(&self) -> u64 {
+        self.edges_len() + self.features.as_ref().map_or(0, |data| data.len() as u64)
+    }
+
+    /// Split shards store two ordinary delta chunks side by side, including
+    /// the final (possibly short) pair. Both are indexed by the same local ID.
+    fn split_offsets(&self, idx: u64) -> Result<(usize, usize)> {
+        let width = self.header.delta_bytes;
+        let chunk = idx as usize / DELTA_CHUNK;
+        let within = idx % DELTA_CHUNK as u64;
+        let count = (self.header.total_offsets as usize - chunk * DELTA_CHUNK).min(DELTA_CHUNK);
+        let start = self.header_len + 2 * chunk * chunk_bytes(DELTA_CHUNK, width);
+        let second = start + chunk_bytes(count, width);
+        Ok((
+            decode_offset(&self.offsets_mmap, width, start, within)? as usize,
+            decode_offset(&self.offsets_mmap, width, second, within)? as usize,
+        ))
+    }
+
     /// Lookup a node's edge list by index within the shard.
     pub fn edges_for_node(&self, node_idx: u64) -> Result<EdgeListView<'_>> {
-        if node_idx + 1 >= self.header.total_offsets {
+        if node_idx >= self.header.total_offsets.saturating_sub(1) {
             return Err(DiskgraphError::InvalidMetadata("node index out of range".into()).into());
+        }
+        if let Some(features) = &self.features {
+            let (start, from) = self.split_offsets(node_idx)?;
+            let (end, to) = self.split_offsets(node_idx + 1)?;
+            let invalid = || DiskgraphError::InvalidMetadata("split offset outside blob".into());
+            return Ok(EdgeListView {
+                raw: self.edges.get(start..end).ok_or_else(invalid)?,
+                split_data: Some(features.get(from..to).ok_or_else(invalid)?),
+                layouts: &self.layouts,
+                has_node_data: true,
+                node_data_len_bytes: 0,
+            });
         }
         let start = decode_offset(
             &self.offsets_mmap,
@@ -120,6 +186,7 @@ impl ShardReader {
         let raw = &self.edges[start_byte..end_byte];
         Ok(EdgeListView {
             raw,
+            split_data: None,
             layouts: self.layouts.as_slice(),
             has_node_data: self.has_node_data,
             node_data_len_bytes: self.header.node_data_len_bytes,
@@ -242,6 +309,10 @@ pub(crate) fn decode_offset(
     Ok(acc)
 }
 
+fn chunk_bytes(count: usize, width: u8) -> usize {
+    10 + (count - 1) * width as usize
+}
+
 /// Chunks are fixed-size (`DELTA_CHUNK` offsets, last one partial), so a
 /// chunk's byte position follows from its index without a directory.
 fn locate_chunk(
@@ -252,7 +323,7 @@ fn locate_chunk(
 ) -> Result<(usize, u64)> {
     let chunk = DELTA_CHUNK as u64;
     let chunk_idx = idx / chunk;
-    let stride = 10 + (chunk - 1) * delta_bytes as u64;
+    let stride = chunk_bytes(DELTA_CHUNK, delta_bytes) as u64;
     let cursor = header_len as u64 + chunk_idx * stride;
     if cursor + 10 > offsets.len() as u64 {
         return Err(DiskgraphError::InvalidMetadata("offset chunk missing".into()).into());

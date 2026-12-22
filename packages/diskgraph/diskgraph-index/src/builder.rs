@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::layout::{
-    NodeEdgeStats, OffsetFileHeader, RelationLayout, DELTA_CHUNK, EDGES_FILENAME, OFFSETS_FILENAME,
+    NodeEdgeStats, OffsetFileHeader, RelationLayout, DELTA_CHUNK, EDGES_FILENAME,
+    FEATURES_FILENAME, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
 };
 use crate::streaming::EdgeShardInput;
 use crate::truncate::truncate_count_vector;
@@ -717,8 +718,17 @@ pub struct ShardBuildParams {
     pub edge_buffer_pool: Option<Arc<EdgeBufferPool>>,
 }
 
-/// Consumes node shard metadata and all aligned edge shards (across relations) and emits two files:
-/// - offsets.bin: delta-encoded byte offsets into edges.bin
+pub(crate) fn split_requested() -> Result<bool> {
+    match std::env::var("DISKGRAPH_INDEX_LAYOUT").as_deref() {
+        Ok("split") => Ok(true),
+        Ok("fused") | Err(std::env::VarError::NotPresent) => Ok(false),
+        _ => anyhow::bail!("DISKGRAPH_INDEX_LAYOUT must be fused or split"),
+    }
+}
+
+/// Consumes aligned node and edge shards in a single pass.
+/// - features.bin (split only): packed node data in the same node order
+/// - offsets.bin: delta-encoded offsets into edges.bin and, when split, features.bin
 /// - edges.bin: packed edge payload blobs (relation id + dst id + optional dest_sort_key)
 ///
 /// Entry layout:
@@ -801,7 +811,17 @@ impl ShardBuilder {
             node_data_max_len,
             self.params.node_meta.has_node_data,
         )?;
-        let node_data_len_bytes = delta_bytes;
+        let split = split_requested()? && self.params.node_meta.has_node_data;
+        let mut features = if split {
+            Some(BufWriter::with_capacity(
+                1024 * 1024,
+                File::create(self.params.output_dir.join(FEATURES_FILENAME))?,
+            ))
+        } else {
+            None
+        };
+        let mut feature_bytes = 0u64;
+        let node_data_len_bytes = if split { 0 } else { delta_bytes };
         let max_delta = max_delta_for_bytes(delta_bytes);
 
         let mut offsets_writer =
@@ -819,7 +839,7 @@ impl ShardBuilder {
         let mut last_progress_at: u64 = 0;
         // Seed offsets with the start of the first node (0) to make start/end
         // lookups simpler on the read path.
-        offsets_writer.push(edges_writer.byte_offset())?;
+        offsets_writer.push(edges_writer.byte_offset(), feature_bytes)?;
         // Reuse allocations for buckets and counts to avoid per-node Vec allocations.
         let mut buckets: Vec<Vec<EdgeRec>> = vec![Vec::new(); rel_count];
         let mut counts: Vec<usize> = vec![0; rel_count];
@@ -876,8 +896,9 @@ impl ShardBuilder {
                 for (retained, observed) in counts.iter_mut().zip(&original_counts) {
                     *retained = (*observed).min(MAX_VARINT_COUNT);
                 }
+                // Keep the fused truncation budget so layout never changes which edges survive.
                 let extra_bytes = node_data_len
-                    .map(|len| node_data_len_bytes as u64 + len as u64)
+                    .map(|len| delta_bytes as u64 + len as u64)
                     .unwrap_or(0);
                 truncate_count_vector(
                     &mut counts,
@@ -938,11 +959,17 @@ impl ShardBuilder {
                 if total_edges == 0 && node_data_len.is_none() {
                     // No retained edges for this node; the source was still
                     // fully consumed by `drain_for_node` above.
-                    offsets_writer.push(start_offset)?;
+                    offsets_writer.push(start_offset, feature_bytes)?;
                     prev_offset = start_offset;
                     continue;
                 }
-                let node_data_slice = node_data_len.map(|_| node_data_buf.as_slice());
+                let node_data_slice = if let Some(writer) = &mut features {
+                    writer.write_all(&node_data_buf)?;
+                    feature_bytes += node_data_buf.len() as u64;
+                    None
+                } else {
+                    node_data_len.map(|_| node_data_buf.as_slice())
+                };
                 edges_writer.write_node(
                     &counts,
                     &buckets,
@@ -953,7 +980,7 @@ impl ShardBuilder {
                 build_stats.edges_ingested = build_stats
                     .edges_ingested
                     .saturating_add(total_edges as u64);
-                offsets_writer.push(edges_writer.byte_offset())?;
+                offsets_writer.push(edges_writer.byte_offset(), feature_bytes)?;
                 prev_offset = edges_writer.byte_offset();
                 last_counts.copy_from_slice(&counts);
             }
@@ -970,10 +997,13 @@ impl ShardBuilder {
                 return Err(IndexBuildError::DanglingEdges.into());
             }
 
+            if let Some(mut writer) = features {
+                writer.flush()?;
+            }
             offsets_writer.finish(nodes_seen, edges_writer.edge_count)?;
             let stats = NodeEdgeStats {
                 edge_count: edges_writer.edge_count,
-                byte_len: edges_writer.bytes_written,
+                byte_len: edges_writer.bytes_written + feature_bytes,
             };
             edges_writer.finish()?;
             let report = BuildReport {
@@ -1134,6 +1164,7 @@ pub(crate) fn delta_encode_offsets_into(
 struct OffsetChunkWriter {
     pub(crate) writer: BufWriter<File>,
     chunk_buf: Vec<u64>,
+    feature_offsets: Vec<u64>,
     scratch: Vec<u8>,
     total_offsets: u64,
     delta_bytes: u8,
@@ -1152,6 +1183,7 @@ impl OffsetChunkWriter {
         Ok(Self {
             writer,
             chunk_buf: Vec::with_capacity(DELTA_CHUNK),
+            feature_offsets: Vec::new(),
             scratch,
             total_offsets: 0,
             delta_bytes,
@@ -1159,7 +1191,10 @@ impl OffsetChunkWriter {
         })
     }
 
-    fn push(&mut self, offset: u64) -> Result<()> {
+    fn push(&mut self, offset: u64, feature_offset: u64) -> Result<()> {
+        if self.node_data_len_bytes == 0 {
+            self.feature_offsets.push(feature_offset);
+        }
         self.chunk_buf.push(offset);
         self.total_offsets += 1;
         if self.chunk_buf.len() == DELTA_CHUNK {
@@ -1174,6 +1209,10 @@ impl OffsetChunkWriter {
         }
         self.scratch.clear();
         delta_encode_offsets_into(&self.chunk_buf, &mut self.scratch, self.delta_bytes)?;
+        if !self.feature_offsets.is_empty() {
+            delta_encode_offsets_into(&self.feature_offsets, &mut self.scratch, self.delta_bytes)?;
+            self.feature_offsets.clear();
+        }
         self.writer.write_all(&self.scratch)?;
         self.chunk_buf.clear();
         Ok(())
@@ -1185,6 +1224,9 @@ impl OffsetChunkWriter {
         let mut header = OffsetFileHeader::new(node_count, self.total_offsets);
         header.delta_bytes = self.delta_bytes;
         header.node_data_len_bytes = self.node_data_len_bytes;
+        if self.node_data_len_bytes == 0 {
+            header.version = SPLIT_LAYOUT_VERSION;
+        }
         header.edge_count = edge_count;
         let mut file = self.writer.into_inner()?;
         file.seek(SeekFrom::Start(0))?;
