@@ -234,7 +234,7 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
         elif isinstance(self.loss, MultiQuantileLoss):
             out = self.loss.to_prediction(out)
 
-        self.update_metrics(TrainingStage.TRAIN, out, y)
+        self.update_metrics(TrainingStage.TRAIN, out, y, batch=batch)
 
         return loss
 
@@ -265,8 +265,12 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
         if not self.disable_eval_metrics:
             self.update_metrics(
                 stage,
-                self.loss.to_prediction(out) if isinstance(
-                    self.loss, MultiQuantileLoss) else out, y)
+                self.loss.to_prediction(out)
+                if isinstance(self.loss, MultiQuantileLoss)
+                else out,
+                y,
+                batch=batch,
+            )
 
         return dict(pkey=pkey, time=time, logits=out, target=y,
                     prob=distribution)

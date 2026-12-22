@@ -48,6 +48,7 @@ from .task_dataset import (
     write_thin_manifest,
 )
 from .train.autoregression import FUTURE_LABELS_COL
+from .training.runtime import DiskgraphTrainingRuntime
 from .training.table import (
     apply_reference_resolution,
     validate_history_semantics,
@@ -568,6 +569,7 @@ def _score_prediction_shard(
     config: _PredictionWorkerConfig,
     manifest: Any = None,
     encoders: Any = None,
+    diskgraph_runtime: DiskgraphTrainingRuntime | None = None,
 ) -> Any:
     r"""Load and score one prediction-table shard in its worker process.
 
@@ -590,6 +592,7 @@ def _score_prediction_shard(
         embedding_models=config.embedding_models,
         accelerator=config.accelerator,
         device=config.devices[worker_id],
+        diskgraph_runtime=diskgraph_runtime,
     )
     task = trainer.task
     if manifest.task_type == "forecasting":
@@ -660,6 +663,7 @@ def score_prediction(
     encoders: Any = None,
     accelerator: str = 'auto',
     count_edges: Mapping[str, Tuple[float, ...]] | None = None,
+    diskgraph_runtime: DiskgraphTrainingRuntime | None = None,
 ) -> Any:
     """Score partitions and publish bounded metadata using the hosted protocol.
 
@@ -668,9 +672,13 @@ def score_prediction(
     ``encoders`` are the model's, if the caller already loaded them; only an
     in-process scorer reuses them. With ``count_edges``, scores are counted
     into ``COUNTS_FILE``.
+    ``diskgraph_runtime`` supplies caller-owned sampling for an in-process scorer;
+    it cannot be transferred to spawned scorer processes.
     """
     from .prediction_options import validate_prediction_workers
     validate_prediction_workers(num_workers)
+    if diskgraph_runtime is not None and num_workers != 1:
+        raise ValueError("Cluster sampling requires prediction num_workers=1.")
     from .task_dataset import DiskgraphTaskManifest
 
     prediction_dir = Path(output_dir) if output_dir is not None else (
@@ -739,7 +747,8 @@ def score_prediction(
     if worker_count == 1:
         references = [
             _score_prediction_shard(worker_id=0, config=config,
-                                    manifest=manifest, encoders=encoders)
+                                    manifest=manifest, encoders=encoders,
+                                    diskgraph_runtime=diskgraph_runtime)
         ]
     else:
         # Spawned scorers load their own copies.

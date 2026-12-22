@@ -92,7 +92,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
         ray = Mock()
         ray.get.side_effect = lambda value: value
         with monkeypatch.context() as patch:
-            patch.setattr(cluster_module, "_ray", lambda: ray)
+            patch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
             with pytest.raises(AssertionError, match="generation executed"):
                 producer.table(query, snapshot.artifact_handle, None)
         cached = repo.load(handle)

@@ -77,7 +77,7 @@ def test_wheel_owns_training_dependency_closure(tmp_path: Path) -> None:
     assert Version("3.0.0") not in torch_versions
     assert str(requirements["numpy"].specifier) == "<3,>=1.26"
     assert str(requirements["pandas"].specifier) == "<3,>=1.5"
-    assert str(requirements["pyarrow"].specifier) == "<25,>=15"
+    assert str(requirements["pyarrow"].specifier) == "<27,>=15"
     assert Version("3.13.1") in requirements["filelock"].specifier
     assert Version("1.6.1") in requirements["scikit-learn"].specifier
     fsspec_versions = requirements["fsspec"].specifier

@@ -283,7 +283,7 @@ def test_restored_rows_preserve_labels_when_fit_snapshot_changes(
             get=lambda value: value,
             get_runtime_context=lambda: SimpleNamespace(get_node_id=lambda: "producer"),
         )
-        monkeypatch.setattr(cluster, "_ray", lambda: ray)
+        monkeypatch.setattr(cluster, "get_ray", lambda **kwargs: ray)
         results = []
         for name in ("warm", "cold", "reprocessed"):
             if name == "reprocessed":

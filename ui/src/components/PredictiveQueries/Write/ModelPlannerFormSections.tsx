@@ -219,10 +219,7 @@ const EXPERIMENT_OPTIONS = Array.from({ length: 10 }, (_, i) => ({
     label: String(i + 1)
 }));
 
-const MODEL_TYPE_OPTIONS = [
-    { value: "GNN", label: "GNN" },
-    { value: "GraphTransformer", label: "GraphTransformer" }
-];
+const MODEL_TYPE_OPTIONS = [{ value: "GNN", label: "GNN" }];
 
 // Per-encoder na_strategy options (NumericalNaStrategy enum)
 // These stay in local state only — not emitted to column_processing.na_strategy

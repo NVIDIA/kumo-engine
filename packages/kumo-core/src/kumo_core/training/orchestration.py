@@ -13,7 +13,11 @@ from typing import Any, Callable, Mapping, Protocol
 
 import kumo_core.resolved_task as resolved_task
 from kumo_core.automl.auto_trainer import AutoTrainer
-from kumo_core.automl.runtime import AutoTrainingRuntime, resolve_warm_start
+from kumo_core.automl.runtime import (
+    AutoTrainingRuntime,
+    reject_graph_transformer_models,
+    resolve_warm_start,
+)
 from kumo_core.instrumentation import TrainingInstrumentation
 from kumo_core.io.json import save_json
 from kumo_core.job_config import BestTrainerConfig
@@ -282,6 +286,7 @@ def _create_auto_trainer(
                      or training_input.warm_start_trainer_dir),
         artifacts=training_input.warm_start_artifacts,
     )
+    reject_graph_transformer_models(model_plan)
 
     return AutoTrainer(
         space=model_plan,

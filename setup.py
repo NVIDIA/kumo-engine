@@ -102,10 +102,8 @@ install_requires = major_dependencies + observability_requires + [
     "smart-open==5.2.1",
     # pyarrow version must be kept in sync with snowflake-connector-python.
     # pyarrow <18 has no cp314 wheel and still ships the legacy ParquetDataset
-    # API; >=18 is the cp314-capable floor. PyArrow 25 is not yet compatible
-    # with the DiskGraph extension's parquet statistics path (it raises
-    # ImportError while computing BP column stats).
-    "pyarrow>=18,<25",
+    # API; >=18 is the cp314-capable floor.
+    "pyarrow>=18,<27",
     "kubernetes==24.2.0",
     "filelock==4.3.0",
     # cryptography 50 clears CVE-2026-27459 (critical) and the cryptography
@@ -279,6 +277,7 @@ test_requires = [
     "pytest-mock",
     "pytest-timeout",
     "pytest-split",
+    "ray>=2.40,<3",
     "coverage",
     "pytorch-frame==0.3.0",
     "pytorch-lightning==2.6.6",

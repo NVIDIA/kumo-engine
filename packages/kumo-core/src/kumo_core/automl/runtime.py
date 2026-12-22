@@ -13,8 +13,9 @@ from collections import defaultdict
 from collections.abc import Collection, Mapping
 from typing import Any, Protocol, get_args, get_type_hints
 
+from kumo_core.errors import TrainingValidationError
 from kumo_core.io.json import load_json
-from kumo_core.model_plan import ModelPlan
+from kumo_core.model_plan import GraphTransformerModelPlan, ModelPlan
 from kumo_core.types import TaskType
 from kumo_core.resolved_task import ResolvedEncoderInput, ResolvedNumericalTask
 from kumoapi.encoder import EncoderType, NAStrategy
@@ -175,6 +176,17 @@ def validate_warm_start_task_type(
                          f"is different from the current task type {current}")
 
 
+def reject_graph_transformer_models(
+    plan: ModelPlan,
+    message: str = ("GraphTransformer models are not supported. Use "
+                    "GNNModelPlan in 'model_architecture.model' instead."),
+) -> None:
+    models = plan.model_architecture.model
+    if isinstance(models, list) and any(
+            isinstance(model, GraphTransformerModelPlan) for model in models):
+        raise TrainingValidationError(message=message)
+
+
 def inherit_warm_start_model_plan(space: ModelPlan, source: ModelPlan) -> None:
     """Keep destination training controls and inherit fitted model structure."""
     space.column_processing = source.column_processing
@@ -216,7 +228,11 @@ def resolve_warm_start(
         encoder_dir = None
     else:
         return None, None
-    inherit_warm_start_model_plan(space, load_json(plan_path, ModelPlan))
+    source = load_json(plan_path, ModelPlan)
+    reject_graph_transformer_models(
+        source, "Warm start from a GraphTransformer model is not supported. "
+        "Train a new model with GNNModelPlan instead.")
+    inherit_warm_start_model_plan(space, source)
     return checkpoint, encoder_dir
 
 

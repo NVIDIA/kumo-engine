@@ -25,6 +25,7 @@ from pytorch_lightning.trainer.states import TrainerFn
 from torch import Tensor
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import _LRScheduler as LRScheduler
+from torch.utils._pytree import tree_map_only
 from torch.utils.hooks import RemovableHandle
 from torch_geometric.data import HeteroData
 from torch_geometric.nn.resolver import (
@@ -35,6 +36,7 @@ from torchmetrics import MetricCollection
 from torchmetrics.utilities.data import dim_zero_cat
 
 import kumo_core.modeling.context as modeling_context
+from kumo_core.diskgraph.packed_loader import _copy_packed_tensors
 from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.evaluation.suite import MetricStore
 from kumo_core.explain.base import Explainer
@@ -68,11 +70,21 @@ def _config_hparams(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
-def _to_cpu(out: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value.detach().cpu() if isinstance(value, Tensor) else value
-        for key, value in out.items()
-    }
+def _to_cpu(out: dict[str, Any], batch: object = None) -> dict[str, Any]:
+    """Detach retained outputs, copying only CPU views into packed batch buffers.
+
+    Args:
+        out: Output values, including nested distribution tensors.
+        batch: Input graph or graphs whose packed buffers must be released.
+
+    Returns:
+        CPU outputs with independent storage for any packed input views.
+    """
+    return tree_map_only(
+        Tensor,
+        lambda value: value.detach().cpu(),
+        _copy_packed_tensors(out, batch),
+    )
 
 
 class BaseLightningModule(pl.LightningModule, ABC):
@@ -615,6 +627,8 @@ class BaseLightningModule(pl.LightningModule, ABC):
         stage: TrainingStage,
         pred: Tensor,
         target: Tensor | tuple[Tensor, Tensor],
+        *,
+        batch: object = None,
         **kwargs,
     ) -> None:
         r"""Accumulates all defined metrics for a given mini-batch prediction.
@@ -623,6 +637,7 @@ class BaseLightningModule(pl.LightningModule, ABC):
             stage (TrainingStage): The split for which metrics are updated.
             pred (torch.Tensor): The prediction.
             target (torch.Tensor): The target.
+            batch: Input graph or graphs owning any packed target buffers.
             kwargs: Any additional information passed to the metric, *e.g.*,
                 weighting coefficients.
         """
@@ -636,6 +651,7 @@ class BaseLightningModule(pl.LightningModule, ABC):
             target = target.nonzero().t()
             _, pred = pred.topk(min(metric.max_k, pred.size(-1)), dim=-1)
 
+        pred, target, kwargs = _copy_packed_tensors((pred, target, kwargs), batch)
         metric.update(pred, target, **kwargs)  # type: ignore
 
     @torch.no_grad()
@@ -961,7 +977,7 @@ class BaseLightningModule(pl.LightningModule, ABC):
             )
 
         if self.explainers or not self.is_fitting:
-            self._validation_step_outputs.append(_to_cpu(out))
+            self._validation_step_outputs.append(_to_cpu(out, batch))
 
     def on_validation_epoch_end(self):
         outputs = self.evaluation_epoch_end(
@@ -1042,7 +1058,7 @@ class BaseLightningModule(pl.LightningModule, ABC):
                 batch_idx=batch_idx,
             )
 
-        self._test_step_outputs.append(_to_cpu(out))
+        self._test_step_outputs.append(_to_cpu(out, batch))
 
     def on_test_epoch_end(self):
         outputs = self.evaluation_epoch_end(
@@ -1130,6 +1146,8 @@ class BaseLightningModule(pl.LightningModule, ABC):
                 stage=TrainingStage.PRED,
                 batch_idx=batch_idx,
             )
+
+        out.update(_copy_packed_tensors(out, batch))
 
         torch.set_grad_enabled(False)
 

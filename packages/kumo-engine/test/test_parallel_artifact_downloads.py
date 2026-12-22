@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Parallel replica transfers preserve deduplication and atomic finalization."""
 
-import os
 import threading
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +24,7 @@ from kumo.engine._artifact_repository import (
     ArtifactRepository,
 )
 from kumo.engine._scratch import scoped_scratch_dir
+from kumo.engine.connector import file as file_connector
 from kumo.engine.connector.base import Connector
 
 
@@ -53,6 +53,36 @@ def test_file_lock_count_is_bounded(tmp_path: Path) -> None:
             len(list(cache.with_suffix(".file-locks").iterdir()))
             == artifacts._DOWNLOAD_LOCKS
         )
+
+
+@pytest.mark.parametrize("kind", ["snapshot", "ingested_training_table"])
+def test_fetch_validates_only_the_payload_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: artifacts.ArtifactKind
+) -> None:
+    """Fetching a file must not recursively inspect its sibling payloads."""
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    repo = ArtifactRepository(kumo.MLOps(str(storage), store=False))
+    handle = ArtifactHandle(kind, "example", "a" * 32, "artifacts/example")
+    folder = "index" if kind == "snapshot" else "files"
+    payload = storage / handle.path / handle.generation / folder / "part.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"verified payload")
+    (payload.parent / "unrelated").mkdir()
+    original_check = file_connector._check_tree
+    checks: list[Path] = []
+
+    def check_tree(root: Path, path: Path) -> None:
+        checks.append(path)
+        assert path == payload
+        original_check(root, path)
+
+    monkeypatch.setattr(file_connector, "_check_tree", check_tree)
+    staging = tmp_path / "staging"
+    repo._fetch(handle, "part.bin", payload.stat().st_size, staging)
+
+    assert (staging / "part.bin").read_bytes() == payload.read_bytes()
+    assert checks == [payload]
 
 
 def test_parallel_materialization_shares_node_download_limit(
@@ -211,10 +241,6 @@ def test_streaming_and_finalization_share_file_locks(
         ).read_bytes()
 
 
-@pytest.mark.skipif(
-    os.environ.get("KUMO_RAY_INTEGRATION") != "1",
-    reason="opt-in Ray receiver concurrency test",
-)
 def test_ray_replica_receives_files_in_parallel(
     published: tuple[ArtifactRepository, ArtifactHandle, Path],
     tmp_path: Path,
@@ -256,13 +282,18 @@ def test_ray_replica_receives_files_in_parallel(
                     with self.meter_lock:
                         self.active -= 1
 
-            self.repo._fetch = fetch
+            object.__setattr__(self.repo, "_fetch", fetch)
 
         def concurrency(self) -> tuple[int, int]:
             """Return peak and current file-transfer counts."""
             return self.maximum, self.active
 
-    ray.init(num_cpus=1, include_dashboard=False, log_to_driver=False)
+    ray.init(
+        num_cpus=1,
+        include_dashboard=False,
+        log_to_driver=False,
+        object_store_memory=100 * 1024**2,
+    )
     producer = object.__new__(clusters._Producer)
     producer.settings = repo.settings
     producer.scratch = str(tmp_path / "ray-replica")

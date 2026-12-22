@@ -14,8 +14,13 @@ import kumo_core.automl.runtime as automl_runtime
 from kumo_core.train.trainer import Trainer as CoreTrainer
 import pytest
 from kumo_core.artifacts import VitalArtifactSources
+from kumo_core.errors import TrainingValidationError
 from kumo_core.io.json import load_json, save_json
-from kumo_core.model_plan import ModelPlan
+from kumo_core.model_plan import (
+    GNNModelPlan,
+    GraphTransformerModelPlan,
+    ModelPlan,
+)
 from kumo_core.resolved_task import (
     ResolvedNumericalTask,
     ResolvedTaskGraph,
@@ -312,6 +317,48 @@ def test_callable_flow_omits_non_finite_metrics(monkeypatch):
     json.dumps(result.to_stage_output(), allow_nan=False)
 
 
+def test_callable_training_rejects_graph_transformer_plan(monkeypatch):
+    calls = []
+    task = SimpleNamespace(task_type="binary_classification")
+    training_input = resolved(task)
+    training_input.model_plan.model_architecture.model = [
+        GraphTransformerModelPlan()
+    ]
+
+    with pytest.raises(TrainingValidationError,
+                       match="GraphTransformer models are not"):
+        run_callable_training(
+            training_input,
+            bindings=make_bindings(task, AutoTrainer(Trainer()), calls,
+                                   monkeypatch),
+        )
+
+    assert not any(call[0] == "publish" for call in calls)
+
+
+def test_warm_start_from_gnn_replaces_graph_transformer_destination(
+        monkeypatch):
+    calls = []
+    task = SimpleNamespace(task_type="binary_classification")
+    auto_trainer = AutoTrainer(Trainer())
+    training_input = resolved(task, warm_start_trainer_dir="/warm/trainer")
+    training_input.model_plan.model_architecture.model = [
+        GraphTransformerModelPlan()
+    ]
+
+    bindings = make_bindings(task, auto_trainer, calls, monkeypatch)
+    source = ModelPlan()
+    source.model_architecture.model = [GNNModelPlan()]
+    monkeypatch.setattr(automl_runtime, "load_json", lambda path, cls: source)
+
+    run_callable_training(training_input, bindings=bindings)
+
+    assert auto_trainer.run_calls
+    assert training_input.model_plan.model_architecture.model == [
+        GNNModelPlan()
+    ]
+
+
 def test_failed_training_does_not_publish_artifacts(monkeypatch):
     calls = []
     task = SimpleNamespace(task_type="binary_classification")
@@ -513,6 +560,28 @@ def test_warm_start_resolves_selected_model_without_copying_training_controls(
     assert destination.model_architecture.channels == [16]
     assert destination.optimization.max_epochs == 7
     assert destination.training_job.refit_full is False
+
+
+def test_warm_start_rejects_graph_transformer_source(tmp_path):
+    source = ModelPlan()
+    source.model_architecture.model = [GraphTransformerModelPlan()]
+    plan_path = tmp_path / 'model_plan.json'
+    save_json(source, str(plan_path))
+    schema_path = tmp_path / 'prediction_schema.json'
+    save_json({'task_type': TaskType.BINARY_CLASSIFICATION.value},
+              str(schema_path))
+    artifacts = {
+        'prediction_schema': str(schema_path),
+        'selected_checkpoint': str(tmp_path / 'checkpoint'),
+        'resolved_model_plan': str(plan_path),
+        'encoders': str(tmp_path / 'encoders.json'),
+    }
+    destination = ModelPlan()
+    with pytest.raises(ValueError, match='GraphTransformer model is not'):
+        automl_runtime.resolve_warm_start(
+            destination, numerical_task(TaskType.BINARY_CLASSIFICATION),
+            Runtime(), artifacts=artifacts)
+    assert destination.model_architecture == ModelPlan().model_architecture
 
 
 @pytest.mark.parametrize('current,source,message', [
