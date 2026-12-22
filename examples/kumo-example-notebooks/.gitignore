@@ -1,4 +1,6 @@
 kumo_example_runs/
+kumo-visualizer-demo-*/
+kumo-query-choice-*/
 .ipynb_checkpoints/
 
 # This collection intentionally tracks notebooks.

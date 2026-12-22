@@ -15,7 +15,7 @@ The synthetic industry notebooks below generate their own related tables and use
 | [Build a custom training table](cross-industry/notebooks/local_kumo_engine_custom_training_table.ipynb) | Local | Focused workflow |
 | [Choose a static or temporal query](cross-industry/notebooks/local_kumo_engine_static_and_temporal_queries.ipynb) | Local | Focused workflow |
 | [Choose the customers to score](cross-industry/notebooks/databricks_kumo_engine_custom_prediction_population.ipynb) | Databricks | Focused workflow |
-| [Preview graph visualization](cross-industry/notebooks/local_kumo_engine_graph_visualization_preview.ipynb) | Local | Commented preview |
+| [Visualize a graph with Kumo Engine](cross-industry/notebooks/local_kumo_engine_graph_visualization.ipynb) | Local | Focused workflow |
 
 ### SDK code examples
 
