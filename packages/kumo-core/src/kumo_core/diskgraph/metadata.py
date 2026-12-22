@@ -39,7 +39,7 @@ def _read_json_object(path: Path) -> dict[str, Any]:
         ) from exc
     if not isinstance(data, dict):
         raise ValueError(
-            f"Expected JSON object in DiskGraph metadata {path}, "
+            f"DiskGraph metadata {path} must contain a JSON object, "
             f"got {type(data).__name__}"
         )
     return data

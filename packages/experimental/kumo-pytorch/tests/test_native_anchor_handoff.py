@@ -10,6 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
+
 from kumo.pytorch import api
 from kumo.pytorch.engines.native_anchors import NativeAnchors
 
@@ -1156,4 +1157,3 @@ def test_native_fallback_assemble_clears_runtime_batch_across_yield(native_task)
     assert getattr(source, "_runtime_batch", None) is None
     list(iterator)
     assert getattr(source, "_runtime_batch", None) is None
-

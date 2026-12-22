@@ -138,9 +138,7 @@ def read_versioned_info(root: str | Path) -> tuple[frozenset[str], frozenset[str
             )
         versioned_tables.update(str(name) for name in tables)
     elif "versions/v2" in required_features:
-        raise ValueError(
-            f"index requires feature 'versions/v2' but {versions_manifest} is missing"
-        )
+        raise ValueError(f"index requires feature 'versions/v2' but {versions_manifest} is missing")
 
     versioned_relations: set[str] = set()
     edge_manifest = directory / _EDGE_VERSIONS_MANIFEST
@@ -182,9 +180,7 @@ def _validate_history_options(
     ):
         raise ValueError("max_versions_per_node must be None or a positive integer")
     if mem_budget_mb is not None and (
-        isinstance(mem_budget_mb, bool)
-        or not isinstance(mem_budget_mb, int)
-        or mem_budget_mb <= 0
+        isinstance(mem_budget_mb, bool) or not isinstance(mem_budget_mb, int) or mem_budget_mb <= 0
     ):
         raise ValueError("mem_budget_mb must be None or a positive integer")
 

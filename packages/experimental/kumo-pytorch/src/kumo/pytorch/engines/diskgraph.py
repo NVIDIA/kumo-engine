@@ -2522,8 +2522,7 @@ class DiskGraphSource:
                         "reject_plan",
                     )
                 elif (
-                    physical in self._versioned_relations
-                    or target_table in self._versioned_tables
+                    physical in self._versioned_relations or target_table in self._versioned_tables
                 ):
                     if clock is not None:
                         raise ValueError(

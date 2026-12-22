@@ -260,9 +260,8 @@ def _ensure_v2_metadata_layout(index: Path) -> None:
     if (index / "versions" / "manifest.json").is_file() and "versions/v2" not in required_features:
         required_features.append("versions/v2")
     if (
-        (index / "versions" / "_edges" / "manifest.json").is_file()
-        and "edge_versions/v1" not in required_features
-    ):
+        index / "versions" / "_edges" / "manifest.json"
+    ).is_file() and "edge_versions/v1" not in required_features:
         required_features.append("edge_versions/v1")
     meta["required_features"] = required_features
     v2_path.write_text(json.dumps(meta, indent=2) + "\n")
@@ -1064,9 +1063,7 @@ def test_versioned_metadata_properties_and_sampling_plan_fallback(tmp_path):
 
     with api.prepare(contract, dataset, engine) as plan:
         # Promoted traversal to NON_TEMPORAL target uses TemporalMostRecent + UniformFallback.
-        versioned_sp, _ = plan._source._sampling_plan(
-            plan.contract.sample.neighborhoods["nbhd"]
-        )
+        versioned_sp, _ = plan._source._sampling_plan(plan.contract.sample.neighborhoods["nbhd"])
         assert "TemporalMostRecent" in repr(versioned_sp)
         assert "UniformFallback" in repr(versioned_sp)
 
@@ -1653,9 +1650,7 @@ _EXPECTED_PIT_STATE = {
 
 @pytest.mark.parametrize("kind", ["snapshots_times", "snapshots_column", "scd2"])
 @pytest.mark.parametrize("output_format", ["columnar", "inspectable"])
-def test_state_history_versions_mode_pit_features_and_mutable_fkeys(
-    tmp_path, kind, output_format
-):
+def test_state_history_versions_mode_pit_features_and_mutable_fkeys(tmp_path, kind, output_format):
     schema, dataset, history = _build_state_history_fixture(tmp_path, kind, use_pathlike=True)
     contract = _graph_contract(
         schema, root_table="change_request", direction="forward", max_samples=5
@@ -1752,9 +1747,7 @@ def test_state_history_event_table_mode_via_from_snapshot_pit_and_mutable_fkeys(
         allow_mutable_fkeys=True,
         max_versions_per_node=50,
     )
-    config, _, _ = _compile_diskgraph_config(
-        schema, dataset, num_shards=1, dataset_name="default"
-    )
+    config, _, _ = _compile_diskgraph_config(schema, dataset, num_shards=1, dataset_name="default")
     config_json = json.dumps(config, sort_keys=True, separators=(",", ":"))
     history_json = json.dumps(normalized_history, sort_keys=True, separators=(",", ":"))
 
@@ -2344,4 +2337,3 @@ def test_sidecar_manifest_verification_and_history_path_validation(tmp_path, mon
     assert normalized["tables"]["change_request"]["audit_log"]["paths"] == [
         str(audit_path.resolve())
     ]
-

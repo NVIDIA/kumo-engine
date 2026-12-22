@@ -16,7 +16,7 @@ license-files = ["LICENSE"]
 dependencies = [
   "kumo-pytorch>=0.1.0a1",
   "numpy>=1.26,<3",
-  "pyarrow==24.0.0",
+  "pyarrow>=16,<27",
 ]
 
 [project.optional-dependencies]

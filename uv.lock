@@ -3707,7 +3707,7 @@ test = [
 requires-dist = [
     { name = "kumo-pytorch", editable = "packages/experimental/kumo-pytorch" },
     { name = "numpy", specifier = ">=1.26,<3" },
-    { name = "pyarrow", specifier = "==24.0.0" },
+    { name = "pyarrow", specifier = ">=16,<27" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8,<10" },
 ]
 provides-extras = ["test"]
