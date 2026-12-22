@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::layout::{
-    EdgeListView, OffsetFileHeader, RelationLayout, DELTA_CHUNK, EDGES_FILENAME, FEATURES_FILENAME,
-    OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
+    EdgeListView, OffsetFileHeader, RelationLayout, RelationSegment, DELTA_CHUNK, EDGES_FILENAME,
+    FEATURES_FILENAME, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
 };
 use anyhow::Result;
 use diskgraph_core::errors::DiskgraphError;
@@ -14,6 +14,12 @@ use memmap2::Mmap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+enum SplitStream {
+    Topology,
+    Features,
+}
 
 /// Memory-mapped shard reader. Provides zero-copy edge list access by decoding
 /// offsets and slicing into the edge data file.
@@ -98,7 +104,9 @@ impl ShardReader {
             has_node_data,
         };
         if let Some(data) = &reader.features {
-            if reader.split_offsets(header.nodes)? != (reader.edges.len(), data.len()) {
+            if reader.split_offset(header.nodes, SplitStream::Topology)? != reader.edges.len()
+                || reader.split_offset(header.nodes, SplitStream::Features)? != data.len()
+            {
                 return Err(
                     DiskgraphError::InvalidMetadata("split shard size mismatch".into()).into(),
                 );
@@ -134,33 +142,73 @@ impl ShardReader {
 
     /// Split shards store two ordinary delta chunks side by side, including
     /// the final (possibly short) pair. Both are indexed by the same local ID.
-    fn split_offsets(&self, idx: u64) -> Result<(usize, usize)> {
+    fn split_offset(&self, idx: u64, stream: SplitStream) -> Result<usize> {
         let width = self.header.delta_bytes;
         let chunk = idx as usize / DELTA_CHUNK;
         let within = idx % DELTA_CHUNK as u64;
-        let count = (self.header.total_offsets as usize - chunk * DELTA_CHUNK).min(DELTA_CHUNK);
-        let start = self.header_len + 2 * chunk * chunk_bytes(DELTA_CHUNK, width);
-        let second = start + chunk_bytes(count, width);
-        Ok((
-            decode_offset(&self.offsets_mmap, width, start, within)? as usize,
-            decode_offset(&self.offsets_mmap, width, second, within)? as usize,
-        ))
+        let mut start = self.header_len + 2 * chunk * chunk_bytes(DELTA_CHUNK, width);
+        if matches!(stream, SplitStream::Features) {
+            let count = (self.header.total_offsets as usize - chunk * DELTA_CHUNK).min(DELTA_CHUNK);
+            start += chunk_bytes(count, width);
+        }
+        Ok(decode_offset(&self.offsets_mmap, width, start, within)? as usize)
     }
 
-    /// Lookup a node's edge list by index within the shard.
-    pub fn edges_for_node(&self, node_idx: u64) -> Result<EdgeListView<'_>> {
+    fn split_slice<'a>(
+        &self,
+        node_idx: u64,
+        stream: SplitStream,
+        data: &'a [u8],
+    ) -> Result<&'a [u8]> {
+        let start = self.split_offset(node_idx, stream)?;
+        let end = self.split_offset(node_idx + 1, stream)?;
+        data.get(start..end).ok_or_else(|| {
+            DiskgraphError::InvalidMetadata("split offset outside blob".into()).into()
+        })
+    }
+
+    fn check_node(&self, node_idx: u64) -> Result<()> {
         if node_idx >= self.header.total_offsets.saturating_sub(1) {
             return Err(DiskgraphError::InvalidMetadata("node index out of range".into()).into());
         }
+        Ok(())
+    }
+
+    /// Borrow the packed row without decoding topology offsets on split shards.
+    pub fn features_for_node(&self, node_idx: u64) -> Result<Option<&[u8]>> {
         if let Some(features) = &self.features {
-            let (start, from) = self.split_offsets(node_idx)?;
-            let (end, to) = self.split_offsets(node_idx + 1)?;
-            let invalid = || DiskgraphError::InvalidMetadata("split offset outside blob".into());
+            self.check_node(node_idx)?;
+            return self
+                .split_slice(node_idx, SplitStream::Features, features)
+                .map(Some);
+        }
+        Ok(self.edges_for_node(node_idx)?.node_data()?)
+    }
+
+    /// Traverse relations without decoding feature offsets on split shards.
+    pub fn topology_for_node(&self, node_idx: u64) -> Result<Vec<RelationSegment<'_>>> {
+        Ok(self.edge_view(node_idx, false)?.relation_segments()?)
+    }
+
+    /// Look up the complete record for callers that consume both parts.
+    pub fn edges_for_node(&self, node_idx: u64) -> Result<EdgeListView<'_>> {
+        self.edge_view(node_idx, true)
+    }
+
+    fn edge_view(&self, node_idx: u64, include_features: bool) -> Result<EdgeListView<'_>> {
+        self.check_node(node_idx)?;
+        if let Some(features) = &self.features {
+            let raw = self.split_slice(node_idx, SplitStream::Topology, &self.edges)?;
+            let split_data = if include_features {
+                Some(self.split_slice(node_idx, SplitStream::Features, features)?)
+            } else {
+                None
+            };
             return Ok(EdgeListView {
-                raw: self.edges.get(start..end).ok_or_else(invalid)?,
-                split_data: Some(features.get(from..to).ok_or_else(invalid)?),
+                raw,
+                split_data,
                 layouts: &self.layouts,
-                has_node_data: true,
+                has_node_data: include_features,
                 node_data_len_bytes: 0,
             });
         }

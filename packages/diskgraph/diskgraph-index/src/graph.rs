@@ -7,8 +7,8 @@ use crate::builder::{
     EdgeBufferPool, MemoryBudget, ShardBuildParams, ShardBuilder,
 };
 use crate::layout::{
-    OffsetFileHeader, RelationLayout, EDGES_FILENAME, FEATURES_FILENAME, LAYOUT_VERSION,
-    OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
+    OffsetFileHeader, RelationLayout, RelationSegment, EDGES_FILENAME, FEATURES_FILENAME,
+    LAYOUT_VERSION, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
 };
 use crate::pkmap::{self, Key, PkHashTable};
 use crate::reader::ShardReader;
@@ -1612,7 +1612,7 @@ impl TableReader {
             .map(|r| (r.min_id, r.max_id))
     }
 
-    pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {
+    fn node_shard(&self, node_id: u64) -> Result<(&ShardReader, u64)> {
         let (shard_idx, local_idx) = self
             .shard_for_node(node_id)
             .ok_or_else(|| anyhow!("node id {node_id} not in shard ranges"))?;
@@ -1620,7 +1620,22 @@ impl TableReader {
             .shards
             .get(shard_idx)
             .ok_or_else(|| anyhow!("missing shard reader {shard_idx}"))?;
+        Ok((reader, local_idx))
+    }
+
+    pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {
+        let (reader, local_idx) = self.node_shard(node_id)?;
         reader.edges_for_node(local_idx)
+    }
+
+    pub fn topology_for_node(&self, node_id: u64) -> Result<Vec<RelationSegment<'_>>> {
+        let (reader, local_idx) = self.node_shard(node_id)?;
+        reader.topology_for_node(local_idx)
+    }
+
+    pub fn features_for_node(&self, node_id: u64) -> Result<Option<&[u8]>> {
+        let (reader, local_idx) = self.node_shard(node_id)?;
+        reader.features_for_node(local_idx)
     }
 
     pub fn decode_node_data(
@@ -1914,8 +1929,7 @@ impl TableReader {
         if create_col_idx.is_none() && end_col_idx.is_none() {
             return Ok(true);
         }
-        let view = self.edges_for_node(node_id)?;
-        let Some(raw) = view.node_data()? else {
+        let Some(raw) = self.features_for_node(node_id)? else {
             // No node data → can't check → conservatively include
             return Ok(true);
         };

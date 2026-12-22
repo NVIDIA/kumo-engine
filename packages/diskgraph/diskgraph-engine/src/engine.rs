@@ -2442,9 +2442,9 @@ impl DiskGraphEngine {
             let shard_idx = self.find_shard(shards, global_id)?;
             let shard = &shards[shard_idx];
             let local_id = global_id - shard.min_id;
-            let edges_view = shard
+            let data = shard
                 .reader
-                .edges_for_node(local_id)
+                .features_for_node(local_id)
                 .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
 
             self.accumulate_features_from_data(
@@ -2452,9 +2452,7 @@ impl DiskGraphEngine {
                 type_state,
                 scratch,
                 decoder,
-                edges_view
-                    .node_data()
-                    .map_err(|e| EngineError::DataCorruption(e.to_string()))?,
+                data,
                 output,
             )?;
         }
@@ -2547,13 +2545,9 @@ impl DiskGraphEngine {
                     };
 
                     let local_id = global_id - shard.min_id;
-                    let edges_view = shard
+                    let data = shard
                         .reader
-                        .edges_for_node(local_id)
-                        .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
-
-                    let data = edges_view
-                        .node_data()
+                        .features_for_node(local_id)
                         .map_err(|e| EngineError::DataCorruption(e.to_string()))?
                         .ok_or_else(|| {
                             EngineError::DataCorruption(format!(
@@ -3057,9 +3051,8 @@ impl DiskGraphEngine {
                         // HUB DEDUPING
                         if last_id != Some(node.global_id) {
                             let local_id = node.global_id - shard.min_id;
-                            if let Ok(edges_view) = shard.reader.edges_for_node(local_id) {
-                                current_segments = edges_view.relation_segments().unwrap_or_default();
-                            }
+                            current_segments = shard.reader.topology_for_node(local_id)
+                                .unwrap_or_default();
                             last_id = Some(node.global_id);
                         }
 
