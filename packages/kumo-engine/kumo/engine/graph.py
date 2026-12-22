@@ -48,6 +48,7 @@ preparation share immutable publication through the private artifact repository.
 """
 
 import copy
+import glob
 import hashlib
 import json
 import logging
@@ -179,7 +180,11 @@ def _validate_history_options(
             "history_mode='versions'")
 
 
+_HISTORY_SOURCE_KEYS: Tuple[str, ...] = ('audit_log', 'snapshots', 'scd2')
+
+
 def _coerce_json_paths(value: Any) -> Any:
+    """Recursively convert ``os.PathLike`` values to ``os.fspath`` strings."""
     if isinstance(value, os.PathLike):
         return os.fspath(value)
     if isinstance(value, Mapping):
@@ -190,38 +195,36 @@ def _coerce_json_paths(value: Any) -> Any:
 
 
 def _normalize_history(
-    history: Optional[Union[Dict[str, Any], str]],
+    history: Optional[Union[Mapping[str, Any], str]],
 ) -> Optional[str]:
+    """Canonicalize a history mapping or JSON string into sorted compact JSON."""
     if history is None:
         return None
     if isinstance(history, str):
         try:
-            parsed = json.loads(history)
+            payload = json.loads(history)
         except json.JSONDecodeError as exc:
             raise ValueError(f"history JSON is invalid: {exc}") from exc
-        if not isinstance(parsed, dict):
+        if not isinstance(payload, dict):
             raise ValueError("history JSON must decode to a JSON object")
-        return json.dumps(parsed, sort_keys=True, separators=(',', ':'))
-    if isinstance(history, Mapping):
-        return json.dumps(
-            _coerce_json_paths(history), sort_keys=True, separators=(',', ':')
-        )
-    raise TypeError(
-        "history must be a mapping or JSON string; "
-        f"got {type(history).__name__}")
+    elif isinstance(history, Mapping):
+        payload = _coerce_json_paths(history)
+    else:
+        raise TypeError(
+            "history must be a mapping or JSON string; "
+            f"got {type(history).__name__}")
+    return json.dumps(payload, sort_keys=True, separators=(',', ':'))
 
 
 def _extract_history_paths(parsed_history: Mapping[str, Any]) -> List[str]:
-    """Collect all file/URI paths referenced by a history specification."""
-    paths: List[str] = []
+    """Collect sorted unique file/URI paths referenced by a history spec."""
+    paths: set[str] = set()
 
     def _add_path(value: Any) -> None:
+        if isinstance(value, os.PathLike):
+            value = os.fspath(value)
         if isinstance(value, str):
-            paths.append(value)
-        elif isinstance(value, os.PathLike):
-            coerced = os.fspath(value)
-            if isinstance(coerced, str):
-                paths.append(coerced)
+            paths.add(value)
 
     def _add_source(section: Any) -> None:
         if not isinstance(section, Mapping):
@@ -239,12 +242,37 @@ def _extract_history_paths(parsed_history: Mapping[str, Any]) -> List[str]:
     tables = parsed_history.get('tables')
     if isinstance(tables, Mapping):
         for table_spec in tables.values():
-            if not isinstance(table_spec, Mapping):
-                continue
-            _add_source(table_spec.get('audit_log'))
-            _add_source(table_spec.get('snapshots'))
-            _add_source(table_spec.get('scd2'))
-    return sorted(set(paths))
+            if isinstance(table_spec, Mapping):
+                for key in _HISTORY_SOURCE_KEYS:
+                    _add_source(table_spec.get(key))
+    return sorted(paths)
+
+
+def _stat_history_path(path: Path, entries: List[List[Any]]) -> bool:
+    """Append ``[path, size, mtime_ns]`` records; return True on any stat miss."""
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return True
+    if resolved.is_file():
+        entries.append([str(resolved), st.st_size, st.st_mtime_ns])
+        return False
+    if not resolved.is_dir():
+        return True
+    dir_files = sorted(p for p in resolved.rglob('*') if p.is_file())
+    if not dir_files:
+        entries.append([str(resolved), 0, st.st_mtime_ns])
+        return False
+    has_unknown = False
+    for fp in dir_files:
+        try:
+            fst = fp.stat()
+        except OSError:
+            has_unknown = True
+        else:
+            entries.append([str(fp), fst.st_size, fst.st_mtime_ns])
+    return has_unknown
 
 
 def _fingerprint_history_files(
@@ -257,15 +285,13 @@ def _fingerprint_history_files(
     ``has_unknown`` is ``True`` if any referenced path is remote or cannot be
     stat'd locally (matching ``table_data_versions``'s ``unknown`` behavior).
     """
-    import glob
-
     entries: List[List[Any]] = []
     has_unknown = False
     for raw_path in _extract_history_paths(parsed_history):
         if '://' in raw_path:
             has_unknown = True
             continue
-        if any(ch in raw_path for ch in ('*', '?', '[')):
+        if glob.has_magic(raw_path):
             matched = sorted(glob.glob(raw_path, recursive=True))
             if not matched:
                 has_unknown = True
@@ -274,30 +300,7 @@ def _fingerprint_history_files(
         else:
             candidates = [Path(raw_path)]
         for candidate in candidates:
-            try:
-                resolved = candidate.resolve()
-                st = resolved.stat()
-            except OSError:
-                has_unknown = True
-                continue
-            if resolved.is_file():
-                entries.append([str(resolved), st.st_size, st.st_mtime_ns])
-            elif resolved.is_dir():
-                dir_files = sorted(
-                    p for p in resolved.rglob('*') if p.is_file()
-                )
-                if not dir_files:
-                    entries.append([str(resolved), 0, st.st_mtime_ns])
-                else:
-                    for fp in dir_files:
-                        try:
-                            fst = fp.stat()
-                        except OSError:
-                            has_unknown = True
-                            continue
-                        entries.append([str(fp), fst.st_size, fst.st_mtime_ns])
-            else:
-                has_unknown = True
+            has_unknown |= _stat_history_path(candidate, entries)
     entries.sort(key=lambda item: item[0])
     return entries, has_unknown
 

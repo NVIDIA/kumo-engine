@@ -224,7 +224,14 @@ def test_a_snapshot_spec_builds_versions_natively(index, tmp_path):
         snap_path,
     )
     spec = json.dumps({
-        "tables": {"users": {"snapshots": {"paths": [str(snap_path)], "snapshot_time": "snapshot_ts"}}}
+        "tables": {
+            "users": {
+                "snapshots": {
+                    "paths": [str(snap_path)],
+                    "snapshot_time": "snapshot_ts",
+                }
+            }
+        }
     })
     report = json.loads(diskgraph.build_versions(str(index), spec))
     assert report["status"] == "ok"

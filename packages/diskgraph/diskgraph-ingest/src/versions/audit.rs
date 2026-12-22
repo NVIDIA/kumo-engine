@@ -467,9 +467,8 @@ impl AuditShardBucket {
 
         if let Some(path) = &self.spill_path {
             let file = File::open(path)?;
-            let mut reader = BufReader::new(MultiFrameDecoder(FrameDecoder::new(BufReader::new(
-                file,
-            ))));
+            let mut reader =
+                BufReader::new(MultiFrameDecoder(FrameDecoder::new(BufReader::new(file))));
             decode_spill_records(&mut reader, &mut changes, &mut dicts, &mut str_buf)?;
             drop(reader);
             let _ = std::fs::remove_file(path);
@@ -946,8 +945,7 @@ fn read_group_streaming(
                     }
                 }
                 None => {
-                    if let Some((reason, detail)) =
-                        table_name.and_then(|name| ineligible.get(name))
+                    if let Some((reason, detail)) = table_name.and_then(|name| ineligible.get(name))
                     {
                         report.refuse(
                             reason,
@@ -1179,8 +1177,7 @@ fn read_group(
                     .row(row, row_order, &plain, &roles, report, &mut parts[i])
                     .with_context(|| format!("audit log {path}"))?,
                 None => {
-                    if let Some((reason, detail)) =
-                        table_name.and_then(|name| ineligible.get(name))
+                    if let Some((reason, detail)) = table_name.and_then(|name| ineligible.get(name))
                     {
                         report.refuse(
                             reason,
@@ -1260,11 +1257,9 @@ pub(super) fn timestamp_ns_at(access: &RowAccess<'_>, col: usize, row: usize) ->
         DataType::Utf8 | DataType::LargeUtf8 => (access.get_timestamp(col).ok()??, 1),
         DataType::Utf8View => {
             let text = times.as_string_view_opt()?.value(row);
-            let mut single = RowAccess::new(
-                vec![RowAccessHints::default()],
-                RowAccessStats::new(None),
-            )
-            .with_clock(TimeUnit::Nanoseconds);
+            let mut single =
+                RowAccess::new(vec![RowAccessHints::default()], RowAccessStats::new(None))
+                    .with_clock(TimeUnit::Nanoseconds);
             let arr: [ArrayRef; 1] = [Arc::new(StringArray::from_iter_values([text]))];
             single.set_cols(&arr);
             single.set_row(0);
@@ -1456,7 +1451,10 @@ mod tests {
         assert_eq!(g1.changes.len(), 10);
         for (i, ch) in g1.changes.iter().enumerate() {
             assert_eq!(ch.node_id, 100 + i as u64);
-            assert_eq!(g1.text(ch.column_index, ch.old_value), Some("old_val_payload"));
+            assert_eq!(
+                g1.text(ch.column_index, ch.old_value),
+                Some("old_val_payload")
+            );
             assert_eq!(
                 g1.text(ch.column_index, ch.new_value),
                 if i % 3 == 0 { None } else { Some("") }

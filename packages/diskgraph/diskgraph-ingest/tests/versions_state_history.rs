@@ -8,13 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use arrow_array::builder::{
-    Float64Builder, Int64Builder, ListBuilder, StringBuilder,
-};
+use arrow_array::builder::{Float64Builder, Int64Builder, ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{
-    Float64Type, Int64Type, TimestampNanosecondType, TimestampSecondType,
-};
+use arrow_array::types::{Float64Type, Int64Type, TimestampNanosecondType, TimestampSecondType};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
     Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
@@ -182,6 +178,48 @@ fn table_spec(
     spec
 }
 
+fn dated_snap_spec(table: &str, paths: &[&Path], times: &[&str]) -> Result<HistorySpec> {
+    HistorySpec::from_json(
+        &json!({
+            "tables": {
+                table: { "snapshots": { "paths": paths, "times": times } }
+            }
+        })
+        .to_string(),
+    )
+}
+
+fn col_snap_spec(
+    table: &str,
+    paths: &[&Path],
+    snapshot_time: &str,
+    ignore_columns: &[&str],
+) -> Result<HistorySpec> {
+    let mut snap = json!({ "paths": paths, "snapshot_time": snapshot_time });
+    if !ignore_columns.is_empty() {
+        snap["ignore_columns"] = json!(ignore_columns);
+    }
+    HistorySpec::from_json(&json!({ "tables": { table: { "snapshots": snap } } }).to_string())
+}
+
+fn scd2_spec(
+    table: &str,
+    paths: &[&Path],
+    valid_from: &str,
+    valid_to: &str,
+) -> Result<HistorySpec> {
+    HistorySpec::from_json(
+        &json!({
+            "tables": {
+                table: {
+                    "scd2": { "paths": paths, "valid_from": valid_from, "valid_to": valid_to }
+                }
+            }
+        })
+        .to_string(),
+    )
+}
+
 struct DualFixture {
     dir: TempDir,
     config: GraphConfig,
@@ -228,8 +266,11 @@ impl DualFixture {
         Ok(Self { dir, config, index })
     }
 
-    fn open(&self) -> Result<GraphIndexReader> {
-        GraphIndexReader::open(&self.index.join("index_metadata.json"), &self.index)
+    /// Open a scoped [`GraphIndexReader`] and drop it immediately on return so mmap
+    /// handles are never left open across a subsequent `build_versions` on Windows.
+    fn with_reader<T>(&self, f: impl FnOnce(&GraphIndexReader) -> Result<T>) -> Result<T> {
+        let reader = GraphIndexReader::open(&self.index.join("index_metadata.json"), &self.index)?;
+        f(&reader)
     }
 
     fn assert_versions_refused(
@@ -273,6 +314,16 @@ impl DualFixture {
         );
         assert!(!out.exists(), "output dir must not exist on refusal");
         gate.0.refusals[expected].count
+    }
+
+    fn assert_both_refused(&self, label: &str, spec: &HistorySpec, expected: &str) {
+        self.assert_versions_refused(spec, &VersionsOptions::default(), expected);
+        self.assert_event_table_refused(
+            spec,
+            &self.dir.path().join(format!("ev_ref_{label}")),
+            &EventTableOptions::default(),
+            expected,
+        );
     }
 }
 
@@ -370,6 +421,21 @@ fn ingest_config(config: GraphConfig, index_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_files_recursive(&path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 1. Snapshots with unsorted `times` & `snapshot_time` column (both modes)
 // ---------------------------------------------------------------------------
@@ -383,68 +449,69 @@ fn snapshots_times_unsorted_and_snapshot_time_col_both_modes() -> Result<()> {
         ("score", "float64"),
         ("signup_ts", "timestamp"),
     ];
+    let signup = 1_704_067_200i64; // 2024-01-01T00:00:00Z
+    let t0 = 1_704_153_600i64; // 2024-01-02T00:00:00Z
+    let t1 = 1_704_240_000i64; // 2024-01-03T00:00:00Z
+    let t2 = 1_704_326_400i64; // 2024-01-04T00:00:00Z
+
     let users_base = vec![
         ("id", i64a(&[1, 2, 3])),
         ("country", stra(&["US", "UK", "DE"])),
         ("name", stra(&["alice_v2", "bob_v1", "carol"])),
         ("score", f64a(&[30.0, 20.0, 10.0])),
-        ("signup_ts", ts_s(&[1_704_067_200, 1_704_067_200, 1_704_067_200])), // 2024-01-01T00:00:00Z
+        ("signup_ts", ts_s(&[signup; 3])),
     ];
     let fix = DualFixture::new(
-        vec![(table_spec("users", "id", Some("signup_ts"), cols, vec![]), users_base)],
+        vec![(
+            table_spec("users", "id", Some("signup_ts"), cols, vec![]),
+            users_base,
+        )],
         2,
     )?;
-
-    // Snapshot 0: 2024-01-02T00:00:00Z (1704153600)
-    // Snapshot 1: 2024-01-03T00:00:00Z (1704240000)
-    // Snapshot 2: 2024-01-04T00:00:00Z (1704326400)
-    let t0 = 1_704_153_600i64;
-    let t1 = 1_704_240_000i64;
-    let t2 = 1_704_326_400i64;
-    let signup = 1_704_067_200i64;
 
     let s0 = fix.dir.path().join("s0.parquet");
     let s1 = fix.dir.path().join("s1.parquet");
     let s2 = fix.dir.path().join("s2.parquet");
-    write_parquet(&s0, vec![
-        ("id", i64a(&[1, 2, 3])),
-        ("country", stra(&["US", "UK", "DE"])),
-        ("name", stra(&["alice_v0", "bob_v0", "carol"])),
-        ("score", f64a(&[10.0, 15.0, 10.0])),
-        ("signup_ts", ts_s(&[signup, signup, signup])),
-    ])?;
-    write_parquet(&s1, vec![
-        ("id", i64a(&[1, 2, 3])),
-        ("country", stra(&["US", "UK", "DE"])),
-        ("name", stra(&["alice_v1", "bob_v1", "carol"])),
-        ("score", f64a(&[20.0, 20.0, 10.0])),
-        ("signup_ts", ts_s(&[signup, signup, signup])),
-    ])?;
-    write_parquet(&s2, vec![
-        ("id", i64a(&[1, 2, 3])),
-        ("country", stra(&["US", "UK", "DE"])),
-        ("name", stra(&["alice_v2", "bob_v1", "carol"])),
-        ("score", f64a(&[30.0, 20.0, 10.0])),
-        ("signup_ts", ts_s(&[signup, signup, signup])),
-    ])?;
+    write_parquet(
+        &s0,
+        vec![
+            ("id", i64a(&[1, 2, 3])),
+            ("country", stra(&["US", "UK", "DE"])),
+            ("name", stra(&["alice_v0", "bob_v0", "carol"])),
+            ("score", f64a(&[10.0, 15.0, 10.0])),
+            ("signup_ts", ts_s(&[signup; 3])),
+        ],
+    )?;
+    write_parquet(
+        &s1,
+        vec![
+            ("id", i64a(&[1, 2, 3])),
+            ("country", stra(&["US", "UK", "DE"])),
+            ("name", stra(&["alice_v1", "bob_v1", "carol"])),
+            ("score", f64a(&[20.0, 20.0, 10.0])),
+            ("signup_ts", ts_s(&[signup; 3])),
+        ],
+    )?;
+    write_parquet(
+        &s2,
+        vec![
+            ("id", i64a(&[1, 2, 3])),
+            ("country", stra(&["US", "UK", "DE"])),
+            ("name", stra(&["alice_v2", "bob_v1", "carol"])),
+            ("score", f64a(&[30.0, 20.0, 10.0])),
+            ("signup_ts", ts_s(&[signup; 3])),
+        ],
+    )?;
 
     // Pass times in UNSORTED order: [t2, t0, t1]!
-    let times_spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "users": {
-                    "snapshots": {
-                        "paths": [s2, s0, s1],
-                        "times": [
-                            "2024-01-04T00:00:00Z",
-                            "2024-01-02T00:00:00Z",
-                            "2024-01-03T00:00:00Z",
-                        ],
-                    }
-                }
-            }
-        })
-        .to_string(),
+    let times_spec = dated_snap_spec(
+        "users",
+        &[&s2, &s0, &s1],
+        &[
+            "2024-01-04T00:00:00Z",
+            "2024-01-02T00:00:00Z",
+            "2024-01-03T00:00:00Z",
+        ],
     )?;
 
     // Mode A: versions
@@ -454,25 +521,27 @@ fn snapshots_times_unsorted_and_snapshot_time_col_both_modes() -> Result<()> {
     assert_eq!(report.tables["users"].changes, 6); // u1: 4 changes, u2: 2 changes
     verify_snapshot_integrity(&fix.index)?;
 
-    let reader = fix.open()?;
-    let users = reader.table("users").unwrap();
-    let u1 = node_i64(&users, 1)?;
-    let u2 = node_i64(&users, 2)?;
-    let u3 = node_i64(&users, 3)?;
+    fix.with_reader(|reader| {
+        let users = reader.table("users").unwrap();
+        let u1 = node_i64(&users, 1)?;
+        let u2 = node_i64(&users, 2)?;
+        let u3 = node_i64(&users, 3)?;
 
-    assert_eq!(row_json_at(&users, u1, t0)?["name"], "alice_v0");
-    assert_eq!(row_json_at(&users, u1, t1 - 1)?["score"], 10.0);
-    assert_eq!(row_json_at(&users, u1, t1)?["name"], "alice_v1");
-    assert_eq!(row_json_at(&users, u1, t1)?["score"], 20.0);
-    assert_eq!(row_json_at(&users, u1, t2)?["name"], "alice_v2");
-    assert_eq!(row_json_at(&users, u1, t2)?["score"], 30.0);
+        assert_eq!(row_json_at(&users, u1, t0)?["name"], "alice_v0");
+        assert_eq!(row_json_at(&users, u1, t1 - 1)?["score"], 10.0);
+        assert_eq!(row_json_at(&users, u1, t1)?["name"], "alice_v1");
+        assert_eq!(row_json_at(&users, u1, t1)?["score"], 20.0);
+        assert_eq!(row_json_at(&users, u1, t2)?["name"], "alice_v2");
+        assert_eq!(row_json_at(&users, u1, t2)?["score"], 30.0);
 
-    assert_eq!(row_json_at(&users, u2, t0)?["name"], "bob_v0");
-    assert_eq!(row_json_at(&users, u2, t1)?["name"], "bob_v1");
-    assert_eq!(row_json_at(&users, u2, t2)?["score"], 20.0);
+        assert_eq!(row_json_at(&users, u2, t0)?["name"], "bob_v0");
+        assert_eq!(row_json_at(&users, u2, t1)?["name"], "bob_v1");
+        assert_eq!(row_json_at(&users, u2, t2)?["score"], 20.0);
 
-    assert_eq!(row_json_at(&users, u3, t0)?["name"], "carol");
-    assert_eq!(row_json_at(&users, u3, t2)?["country"], "DE");
+        assert_eq!(row_json_at(&users, u3, t0)?["name"], "carol");
+        assert_eq!(row_json_at(&users, u3, t2)?["country"], "DE");
+        Ok(())
+    })?;
 
     // Mode B: event_table with column pruning check!
     let ev_out = fix.dir.path().join("ev_times");
@@ -486,20 +555,20 @@ fn snapshots_times_unsorted_and_snapshot_time_col_both_modes() -> Result<()> {
         },
     )?;
     assert_eq!(mat.report.status, VersionsStatus::Ok);
-    // Column pruning: ONLY mutated columns (name, score) move to users__events;
-    // unmutated column (country) + id + signup_ts stay on base table users.
     assert_eq!(
         col_names(find_tbl(&mat.config, "users")),
         vec!["id", "country", "signup_ts"]
     );
-    let ev_tbl = find_tbl(&mat.config, "users__events");
-    assert_eq!(col_names(ev_tbl), vec!["id", "changed_at", "name", "score"]);
+    assert_eq!(
+        col_names(find_tbl(&mat.config, "users__events")),
+        vec!["id", "changed_at", "name", "score"]
+    );
 
     let summary = &mat.report.tables["users"];
     assert_eq!(summary.mutated_columns, vec!["name", "score"]);
     assert_eq!(summary.versioned_nodes, 2);
     assert_eq!(summary.changes, 6);
-    assert_eq!(summary.event_rows, 6); // u1: 3 rows, u2: 2 rows, u3: 1 row
+    assert_eq!(summary.event_rows, 6);
 
     let mut rows = Vec::new();
     for b in read_batches(&summary.paths)? {
@@ -509,7 +578,10 @@ fn snapshots_times_unsorted_and_snapshot_time_col_both_modes() -> Result<()> {
             .unwrap()
             .as_primitive::<TimestampSecondType>();
         let names = b.column_by_name("name").unwrap().as_string::<i32>();
-        let scores = b.column_by_name("score").unwrap().as_primitive::<Float64Type>();
+        let scores = b
+            .column_by_name("score")
+            .unwrap()
+            .as_primitive::<Float64Type>();
         for i in 0..b.num_rows() {
             rows.push((
                 ids.value(i),
@@ -533,74 +605,71 @@ fn snapshots_times_unsorted_and_snapshot_time_col_both_modes() -> Result<()> {
     );
     ingest_config(mat.config, &fix.dir.path().join("ev_times_idx"))?;
 
-    // Now test stacked `snapshot_time` column with string RFC3339, Timestamp, AND Date32 values!
+    // Stacked `snapshot_time` column with string RFC3339, fixed offset, and YYYY-MM-DD
     let stacked_str = fix.dir.path().join("stacked_str.parquet");
-    write_parquet(&stacked_str, vec![
-        ("id", i64a(&[1, 1, 1, 2, 2, 3])),
-        ("country", stra(&["US", "US", "US", "UK", "UK", "DE"])),
-        ("name", stra(&["alice_v2", "alice_v0", "alice_v1", "bob_v1", "bob_v0", "carol"])),
-        ("score", f64a(&[30.0, 10.0, 20.0, 20.0, 15.0, 10.0])),
-        ("signup_ts", ts_s(&[signup; 6])),
-        // Mix UTC Z, fixed offset -05:00, and YYYY-MM-DD date string!
-        ("snap_ts", stra(&[
-            "2024-01-04T00:00:00Z",
-            "2024-01-02",
-            "2024-01-02T19:00:00-05:00", // == 2024-01-03T00:00:00Z == t1
-            "2024-01-03T00:00:00Z",
-            "2024-01-02T00:00:00Z",
-            "2024-01-02T00:00:00Z",
-        ])),
-    ])?;
-    let snap_col_spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "users": {
-                    "snapshots": {
-                        "paths": [stacked_str],
-                        "snapshot_time": "snap_ts",
-                    }
-                }
-            }
-        })
-        .to_string(),
+    write_parquet(
+        &stacked_str,
+        vec![
+            ("id", i64a(&[1, 1, 1, 2, 2, 3])),
+            ("country", stra(&["US", "US", "US", "UK", "UK", "DE"])),
+            (
+                "name",
+                stra(&[
+                    "alice_v2", "alice_v0", "alice_v1", "bob_v1", "bob_v0", "carol",
+                ]),
+            ),
+            ("score", f64a(&[30.0, 10.0, 20.0, 20.0, 15.0, 10.0])),
+            ("signup_ts", ts_s(&[signup; 6])),
+            (
+                "snap_ts",
+                stra(&[
+                    "2024-01-04T00:00:00Z",
+                    "2024-01-02",
+                    "2024-01-02T19:00:00-05:00", // == 2024-01-03T00:00:00Z == t1
+                    "2024-01-03T00:00:00Z",
+                    "2024-01-02T00:00:00Z",
+                    "2024-01-02T00:00:00Z",
+                ]),
+            ),
+        ],
     )?;
+    let snap_col_spec = col_snap_spec("users", &[&stacked_str], "snap_ts", &[])?;
 
-    // Re-run versions mode on stacked string snapshot_time
+    // Re-run versions mode on stacked string snapshot_time (previous reader was dropped!)
     let report2 = build_versions(&fix.index, &snap_col_spec)?;
     assert_eq!(report2.status, VersionsStatus::Ok);
-    let reader2 = fix.open()?;
-    let users2 = reader2.table("users").unwrap();
-    let u1_2 = node_i64(&users2, 1)?;
-    assert_eq!(row_json_at(&users2, u1_2, t1 - 1)?["name"], "alice_v0");
-    assert_eq!(row_json_at(&users2, u1_2, t1)?["name"], "alice_v1");
-    assert_eq!(row_json_at(&users2, u1_2, t2)?["name"], "alice_v2");
+    fix.with_reader(|reader| {
+        let users = reader.table("users").unwrap();
+        let u1 = node_i64(&users, 1)?;
+        assert_eq!(row_json_at(&users, u1, t1 - 1)?["name"], "alice_v0");
+        assert_eq!(row_json_at(&users, u1, t1)?["name"], "alice_v1");
+        assert_eq!(row_json_at(&users, u1, t2)?["name"], "alice_v2");
+        Ok(())
+    })?;
 
     // Re-run event_table mode on Date32 snapshot_time column
     let stacked_date = fix.dir.path().join("stacked_date.parquet");
-    let d_jan2 = 19724i32; // 2024-01-02
-    let d_jan3 = 19725i32; // 2024-01-03
-    let d_jan4 = 19726i32; // 2024-01-04
-    write_parquet(&stacked_date, vec![
-        ("id", i64a(&[1, 1, 1, 2, 2])),
-        ("country", stra(&["US", "US", "US", "UK", "UK"])),
-        ("name", stra(&["alice_v0", "alice_v1", "alice_v2", "bob_v0", "bob_v1"])),
-        ("score", f64a(&[10.0, 20.0, 30.0, 15.0, 20.0])),
-        ("signup_ts", ts_s(&[signup; 5])),
-        ("snap_date", Arc::new(Date32Array::from(vec![d_jan2, d_jan3, d_jan4, d_jan2, d_jan3]))),
-    ])?;
-    let date_spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "users": {
-                    "snapshots": {
-                        "paths": [stacked_date],
-                        "snapshot_time": "snap_date",
-                    }
-                }
-            }
-        })
-        .to_string(),
+    let (d_jan2, d_jan3, d_jan4) = (19724i32, 19725i32, 19726i32);
+    write_parquet(
+        &stacked_date,
+        vec![
+            ("id", i64a(&[1, 1, 1, 2, 2])),
+            ("country", stra(&["US", "US", "US", "UK", "UK"])),
+            (
+                "name",
+                stra(&["alice_v0", "alice_v1", "alice_v2", "bob_v0", "bob_v1"]),
+            ),
+            ("score", f64a(&[10.0, 20.0, 30.0, 15.0, 20.0])),
+            ("signup_ts", ts_s(&[signup; 5])),
+            (
+                "snap_date",
+                Arc::new(Date32Array::from(vec![
+                    d_jan2, d_jan3, d_jan4, d_jan2, d_jan3,
+                ])),
+            ),
+        ],
     )?;
+    let date_spec = col_snap_spec("users", &[&stacked_date], "snap_date", &[])?;
     let mat_date = materialize_event_tables(
         &fix.config,
         &date_spec,
@@ -635,48 +704,42 @@ fn scd2_both_modes_with_open_ended_sentinel_overlaps_and_dup_starts() -> Result<
         ("signup_ts", ts_s(&[100, 100, 100])),
     ];
     let fix = DualFixture::new(
-        vec![(table_spec("users", "id", Some("signup_ts"), cols, vec![]), base)],
+        vec![(
+            table_spec("users", "id", Some("signup_ts"), cols, vec![]),
+            base,
+        )],
         2,
     )?;
 
-    // File 1 + File 2 with:
-    // - u1: bronze [100, 500), silver [500, 1000), gold [1000, NULL)
-    // - u2: dup valid_from=200 ("wrong_early" in file 1 overridden by "starter" in file 2 by row_order!),
-    //       and overlap: starter [200, 900) overlaps pro [700, 9999999999) (sentinel non-null valid_to)
-    // - u3: unchanged [100, NULL)
     let f1 = fix.dir.path().join("scd2_1.parquet");
     let f2 = fix.dir.path().join("scd2_2.parquet");
-    write_parquet(&f1, vec![
-        ("id", i64a(&[1, 1, 2, 3])),
-        ("tier", stra(&["silver", "bronze", "wrong_early", "free"])),
-        ("region", stra(&["US", "US", "EU", "AP"])),
-        ("signup_ts", ts_s(&[100, 100, 100, 100])),
-        ("valid_from", ts_so(&[Some(500), Some(100), Some(200), Some(100)])),
-        ("valid_to", ts_so(&[Some(1000), Some(500), Some(900), None])),
-    ])?;
-    write_parquet(&f2, vec![
-        ("id", i64a(&[1, 2, 2])),
-        ("tier", stra(&["gold", "starter", "pro"])),
-        ("region", stra(&["US", "EU", "EU"])),
-        ("signup_ts", ts_s(&[100, 100, 100])),
-        ("valid_from", ts_so(&[Some(1000), Some(200), Some(700)])),
-        ("valid_to", ts_so(&[None, Some(900), Some(9_999_999_999)])),
-    ])?;
-
-    let spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "users": {
-                    "scd2": {
-                        "paths": [f1, f2],
-                        "valid_from": "valid_from",
-                        "valid_to": "valid_to",
-                    }
-                }
-            }
-        })
-        .to_string(),
+    write_parquet(
+        &f1,
+        vec![
+            ("id", i64a(&[1, 1, 2, 3])),
+            ("tier", stra(&["silver", "bronze", "wrong_early", "free"])),
+            ("region", stra(&["US", "US", "EU", "AP"])),
+            ("signup_ts", ts_s(&[100, 100, 100, 100])),
+            (
+                "valid_from",
+                ts_so(&[Some(500), Some(100), Some(200), Some(100)]),
+            ),
+            ("valid_to", ts_so(&[Some(1000), Some(500), Some(900), None])),
+        ],
     )?;
+    write_parquet(
+        &f2,
+        vec![
+            ("id", i64a(&[1, 2, 2])),
+            ("tier", stra(&["gold", "starter", "pro"])),
+            ("region", stra(&["US", "EU", "EU"])),
+            ("signup_ts", ts_s(&[100, 100, 100])),
+            ("valid_from", ts_so(&[Some(1000), Some(200), Some(700)])),
+            ("valid_to", ts_so(&[None, Some(900), Some(9_999_999_999)])),
+        ],
+    )?;
+
+    let spec = scd2_spec("users", &[&f1, &f2], "valid_from", "valid_to")?;
 
     // Mode A: versions
     let report = build_versions(&fix.index, &spec)?;
@@ -684,21 +747,23 @@ fn scd2_both_modes_with_open_ended_sentinel_overlaps_and_dup_starts() -> Result<
     assert_eq!(report.tables["users"].nodes, 2);
     assert_eq!(report.tables["users"].changes, 3);
 
-    let reader = fix.open()?;
-    let users = reader.table("users").unwrap();
-    let u1 = node_i64(&users, 1)?;
-    let u2 = node_i64(&users, 2)?;
-    let u3 = node_i64(&users, 3)?;
+    fix.with_reader(|reader| {
+        let users = reader.table("users").unwrap();
+        let u1 = node_i64(&users, 1)?;
+        let u2 = node_i64(&users, 2)?;
+        let u3 = node_i64(&users, 3)?;
 
-    assert_eq!(row_json_at(&users, u1, 499)?["tier"], "bronze");
-    assert_eq!(row_json_at(&users, u1, 500)?["tier"], "silver");
-    assert_eq!(row_json_at(&users, u1, 999)?["tier"], "silver");
-    assert_eq!(row_json_at(&users, u1, 1000)?["tier"], "gold");
+        assert_eq!(row_json_at(&users, u1, 499)?["tier"], "bronze");
+        assert_eq!(row_json_at(&users, u1, 500)?["tier"], "silver");
+        assert_eq!(row_json_at(&users, u1, 999)?["tier"], "silver");
+        assert_eq!(row_json_at(&users, u1, 1000)?["tier"], "gold");
 
-    // u2: later row ("starter") won dup valid_from tie-break; overlap transitioned at 700
-    assert_eq!(row_json_at(&users, u2, 699)?["tier"], "starter");
-    assert_eq!(row_json_at(&users, u2, 700)?["tier"], "pro");
-    assert_eq!(row_json_at(&users, u3, 500)?["tier"], "free");
+        // u2: later row ("starter") won dup valid_from tie-break; overlap transitioned at 700
+        assert_eq!(row_json_at(&users, u2, 699)?["tier"], "starter");
+        assert_eq!(row_json_at(&users, u2, 700)?["tier"], "pro");
+        assert_eq!(row_json_at(&users, u3, 500)?["tier"], "free");
+        Ok(())
+    })?;
 
     // Mode B: event_table (region unmutated -> stays on base; only tier moves to users__events)
     let ev_out = fix.dir.path().join("ev_scd2");
@@ -782,30 +847,39 @@ fn mixed_audit_log_snapshots_and_scd2_in_one_spec_both_modes() -> Result<()> {
     )?;
 
     let audit_p = fix.dir.path().join("users_audit.parquet");
-    write_parquet(&audit_p, vec![
-        ("key", i64a(&[1])),
-        ("col", stra(&["name"])),
-        ("old", stra(&["ann"])),
-        ("new", stra(&["anna"])),
-        ("at", ts_s(&[500])),
-    ])?;
+    write_parquet(
+        &audit_p,
+        vec![
+            ("key", i64a(&[1])),
+            ("col", stra(&["name"])),
+            ("old", stra(&["ann"])),
+            ("new", stra(&["anna"])),
+            ("at", ts_s(&[500])),
+        ],
+    )?;
 
     let snap_p = fix.dir.path().join("items_snap.parquet");
-    write_parquet(&snap_p, vec![
-        ("id", i64a(&[10, 10, 20])),
-        ("price", f64a(&[4.99, 9.99, 5.00])),
-        ("ts", ts_s(&[100, 100, 100])),
-        ("snap_at", ts_s(&[200, 600, 200])),
-    ])?;
+    write_parquet(
+        &snap_p,
+        vec![
+            ("id", i64a(&[10, 10, 20])),
+            ("price", f64a(&[4.99, 9.99, 5.00])),
+            ("ts", ts_s(&[100, 100, 100])),
+            ("snap_at", ts_s(&[200, 600, 200])),
+        ],
+    )?;
 
     let scd2_p = fix.dir.path().join("accounts_scd2.parquet");
-    write_parquet(&scd2_p, vec![
-        ("id", i64a(&[100, 100, 200, 200])),
-        ("status", stra(&["trial", "active", "active", "closed"])),
-        ("ts", ts_s(&[100, 100, 100, 100])),
-        ("vf", ts_so(&[Some(100), Some(700), Some(100), Some(800)])),
-        ("vt", ts_so(&[Some(700), None, Some(800), None])),
-    ])?;
+    write_parquet(
+        &scd2_p,
+        vec![
+            ("id", i64a(&[100, 100, 200, 200])),
+            ("status", stra(&["trial", "active", "active", "closed"])),
+            ("ts", ts_s(&[100, 100, 100, 100])),
+            ("vf", ts_so(&[Some(100), Some(700), Some(100), Some(800)])),
+            ("vt", ts_so(&[Some(700), None, Some(800), None])),
+        ],
+    )?;
 
     let spec = HistorySpec::from_json(
         &json!({
@@ -845,18 +919,44 @@ fn mixed_audit_log_snapshots_and_scd2_in_one_spec_both_modes() -> Result<()> {
     assert_eq!(report.tables["items"].nodes, 1);
     assert_eq!(report.tables["accounts"].nodes, 2);
 
-    let reader = fix.open()?;
-    let users = reader.table("users").unwrap();
-    let items = reader.table("items").unwrap();
-    let accounts = reader.table("accounts").unwrap();
-    assert_eq!(row_json_at(&users, node_i64(&users, 1)?, 499)?["name"], "ann");
-    assert_eq!(row_json_at(&users, node_i64(&users, 1)?, 500)?["name"], "anna");
-    assert_eq!(row_json_at(&items, node_i64(&items, 10)?, 599)?["price"], 4.99);
-    assert_eq!(row_json_at(&items, node_i64(&items, 10)?, 600)?["price"], 9.99);
-    assert_eq!(row_json_at(&accounts, node_i64(&accounts, 100)?, 699)?["status"], "trial");
-    assert_eq!(row_json_at(&accounts, node_i64(&accounts, 100)?, 700)?["status"], "active");
-    assert_eq!(row_json_at(&accounts, node_i64(&accounts, 200)?, 799)?["status"], "active");
-    assert_eq!(row_json_at(&accounts, node_i64(&accounts, 200)?, 800)?["status"], "closed");
+    fix.with_reader(|reader| {
+        let users = reader.table("users").unwrap();
+        let items = reader.table("items").unwrap();
+        let accounts = reader.table("accounts").unwrap();
+        assert_eq!(
+            row_json_at(&users, node_i64(&users, 1)?, 499)?["name"],
+            "ann"
+        );
+        assert_eq!(
+            row_json_at(&users, node_i64(&users, 1)?, 500)?["name"],
+            "anna"
+        );
+        assert_eq!(
+            row_json_at(&items, node_i64(&items, 10)?, 599)?["price"],
+            4.99
+        );
+        assert_eq!(
+            row_json_at(&items, node_i64(&items, 10)?, 600)?["price"],
+            9.99
+        );
+        assert_eq!(
+            row_json_at(&accounts, node_i64(&accounts, 100)?, 699)?["status"],
+            "trial"
+        );
+        assert_eq!(
+            row_json_at(&accounts, node_i64(&accounts, 100)?, 700)?["status"],
+            "active"
+        );
+        assert_eq!(
+            row_json_at(&accounts, node_i64(&accounts, 200)?, 799)?["status"],
+            "active"
+        );
+        assert_eq!(
+            row_json_at(&accounts, node_i64(&accounts, 200)?, 800)?["status"],
+            "closed"
+        );
+        Ok(())
+    })?;
 
     // Mode B: event_table
     let mat = materialize_event_tables(
@@ -880,150 +980,201 @@ fn mixed_audit_log_snapshots_and_scd2_in_one_spec_both_modes() -> Result<()> {
 
 #[test]
 fn rich_arrow_dtype_matrix_both_modes() -> Result<()> {
-    let cols_json = json!([
-        {"name": "id", "dtype": "int64"},
-        {"name": "unchanged", "dtype": "string"},
-        {"name": "flt", "dtype": "float64"},
-        {"name": "zero_sign", "dtype": "float64"},
-        {"name": "i64_widen", "dtype": "int64"},
-        {"name": "flag", "dtype": "bool"},
-        {"name": "bin", "dtype": "bytes"},
-        {"name": "dt", "dtype": "date"},
-        {"name": "ts_s", "dtype": "timestamp"},
-        {"name": "ts_ms", "dtype": "timestamp"},
-        {"name": "ts_us", "dtype": "timestamp"},
-        {"name": "ts_ns", "dtype": "timestamp"},
-        {"name": "dec", "dtype": "decimal128", "precision": 10, "scale": 2},
-        {"name": "li", "dtype": "int64_array"},
-        {"name": "lf", "dtype": "float64_array"},
-        {"name": "ls", "dtype": "string_array"},
-        {"name": "nullable_str", "dtype": "string"},
-    ]);
     let tbl_spec = json!({
         "name": "rich",
         "primary_key": "id",
-        "columns": cols_json,
+        "columns": [
+            {"name": "id", "dtype": "int64"},
+            {"name": "unchanged", "dtype": "string"},
+            {"name": "flt", "dtype": "float64"},
+            {"name": "zero_sign", "dtype": "float64"},
+            {"name": "i64_widen", "dtype": "int64"},
+            {"name": "flag", "dtype": "bool"},
+            {"name": "bin", "dtype": "bytes"},
+            {"name": "dt", "dtype": "date"},
+            {"name": "ts_s", "dtype": "timestamp"},
+            {"name": "ts_ms", "dtype": "timestamp"},
+            {"name": "ts_us", "dtype": "timestamp"},
+            {"name": "ts_ns", "dtype": "timestamp"},
+            {"name": "dec", "dtype": "decimal128", "precision": 10, "scale": 2},
+            {"name": "li", "dtype": "int64_array"},
+            {"name": "lf", "dtype": "float64_array"},
+            {"name": "ls", "dtype": "string_array"},
+            {"name": "nullable_str", "dtype": "string"},
+        ],
     });
 
     // UTC epoch: 2024-06-01T12:00:00Z = 1_717_243_200s
     let ts_a = 1_717_243_200i64;
     let ts_b = 1_717_329_600i64;
-
     let raw_bin0: &[u8] = &[0xff, 0x00, 0xfe, 0x80, 0x01];
     let raw_bin1: &[u8] = &[0xde, 0xad, 0xbe, 0xef];
 
-    let base_cols: Vec<(&str, ArrayRef)> = vec![
-        ("id", i64a(&[1, 2])),
-        ("unchanged", stra(&["keep1", "keep2"])),
-        // Row 1: NaN -> inf -> 2.5 (base=2.5); Row 2: NaN -> NaN -> NaN (no-op, base=NaN)
-        ("flt", f64a(&[2.5, f64::NAN])),
-        // Row 1: -0.0 -> 0.0 -> -0.0 (no-op!); Row 2: -0.0 -> 0.0 -> 0.0 (no-op!)
-        ("zero_sign", f64a(&[-0.0, 0.0])),
-        // Widened int32 -> int64 across snapshots
-        ("i64_widen", i64o(&[Some(5_000_000_000), Some(42)])),
-        ("flag", boolo(&[Some(true), Some(false)])),
-        ("bin", Arc::new(BinaryArray::from(vec![Some(raw_bin1), Some(raw_bin0)]))),
-        ("dt", Arc::new(Date32Array::from(vec![Some(19875), Some(19000)]))),
-        // Timestamps with different units & timezones (naive, UTC, -05:00, -04:00)
-        ("ts_s", Arc::new(TimestampSecondArray::from(vec![ts_b, ts_a]).with_timezone("UTC"))),
-        ("ts_ms", Arc::new(TimestampMillisecondArray::from(vec![ts_b * 1_000, ts_a * 1_000]).with_timezone("-05:00"))),
-        ("ts_us", Arc::new(TimestampMicrosecondArray::from(vec![ts_b * 1_000_000, ts_a * 1_000_000]).with_timezone("-04:00"))),
-        ("ts_ns", Arc::new(TimestampNanosecondArray::from(vec![ts_b * 1_000_000_000, ts_a * 1_000_000_000]))),
-        ("dec", Arc::new(Decimal128Array::from(vec![Some(12345i128), Some(-999i128)]).with_precision_and_scale(10, 2)?)),
-        ("li", list_i64(&[Some(&[10, 20, 30]), Some(&[1])])),
-        ("lf", list_f64(&[Some(&[1.5, f64::NAN, f64::INFINITY]), Some(&[0.0])])),
-        ("ls", list_str(&[Some(&["x", "y"]), Some(&["a"])])),
-        // NULL -> non-NULL -> NULL transition on row 1!
-        ("nullable_str", stro(&[None, Some("stay")])),
-    ];
+    let ts_s_tz = |v: [i64; 2], tz: Option<&str>| -> ArrayRef {
+        let a = TimestampSecondArray::from(v.to_vec());
+        Arc::new(match tz {
+            Some(t) => a.with_timezone(t),
+            None => a,
+        })
+    };
+    let ts_ms_tz = |v: [i64; 2], tz: Option<&str>| -> ArrayRef {
+        let a = TimestampMillisecondArray::from(v.map(|x| x * 1_000).to_vec());
+        Arc::new(match tz {
+            Some(t) => a.with_timezone(t),
+            None => a,
+        })
+    };
+    let ts_us_tz = |v: [i64; 2], tz: Option<&str>| -> ArrayRef {
+        let a = TimestampMicrosecondArray::from(v.map(|x| x * 1_000_000).to_vec());
+        Arc::new(match tz {
+            Some(t) => a.with_timezone(t),
+            None => a,
+        })
+    };
+    let ts_ns_tz = |v: [i64; 2], tz: Option<&str>| -> ArrayRef {
+        let a = TimestampNanosecondArray::from(v.map(|x| x * 1_000_000_000).to_vec());
+        Arc::new(match tz {
+            Some(t) => a.with_timezone(t),
+            None => a,
+        })
+    };
+    let dec10_2 = |v: [i128; 2]| -> Result<ArrayRef> {
+        Ok(Arc::new(
+            Decimal128Array::from(v.map(Some).to_vec()).with_precision_and_scale(10, 2)?,
+        ))
+    };
 
+    #[allow(clippy::too_many_arguments)]
+    let mk_rich = |flt: [f64; 2],
+                   zero_sign: [f64; 2],
+                   widen: ArrayRef,
+                   flag: [bool; 2],
+                   bin1: &[u8],
+                   dt1: i32,
+                   ts1: i64,
+                   tzs: [Option<&str>; 4],
+                   dec1: i128,
+                   li1: &[i64],
+                   lf1: &[f64],
+                   ls1: &[&str],
+                   nstr1: Option<&str>|
+     -> Result<Vec<(&'static str, ArrayRef)>> {
+        Ok(vec![
+            ("id", i64a(&[1, 2])),
+            ("unchanged", stra(&["keep1", "keep2"])),
+            ("flt", f64a(&flt)),
+            ("zero_sign", f64a(&zero_sign)),
+            ("i64_widen", widen),
+            ("flag", boolo(&[Some(flag[0]), Some(flag[1])])),
+            (
+                "bin",
+                Arc::new(BinaryArray::from(vec![Some(bin1), Some(raw_bin0)])),
+            ),
+            (
+                "dt",
+                Arc::new(Date32Array::from(vec![Some(dt1), Some(19000)])),
+            ),
+            ("ts_s", ts_s_tz([ts1, ts_a], tzs[0])),
+            ("ts_ms", ts_ms_tz([ts1, ts_a], tzs[1])),
+            ("ts_us", ts_us_tz([ts1, ts_a], tzs[2])),
+            ("ts_ns", ts_ns_tz([ts1, ts_a], tzs[3])),
+            ("dec", dec10_2([dec1, -999])?),
+            ("li", list_i64(&[Some(li1), Some(&[1])])),
+            ("lf", list_f64(&[Some(lf1), Some(&[0.0])])),
+            ("ls", list_str(&[Some(ls1), Some(&["a"])])),
+            ("nullable_str", stro(&[nstr1, Some("stay")])),
+        ])
+    };
+
+    let base_tzs = [Some("UTC"), Some("-05:00"), Some("-04:00"), None];
+    let base_cols = mk_rich(
+        [2.5, f64::NAN],
+        [-0.0, 0.0],
+        i64o(&[Some(5_000_000_000), Some(42)]),
+        [true, false],
+        raw_bin1,
+        19875,
+        ts_b,
+        base_tzs,
+        12345,
+        &[10, 20, 30],
+        &[1.5, f64::NAN, f64::INFINITY],
+        &["x", "y"],
+        None,
+    )?;
     let fix = DualFixture::new(vec![(tbl_spec, base_cols)], 2)?;
 
     let s0 = fix.dir.path().join("rich_s0.parquet");
     let s1 = fix.dir.path().join("rich_s1.parquet");
     let s2 = fix.dir.path().join("rich_s2.parquet");
 
-    // Snapshot 0 (t = 2024-01-01): uses Int32Array for `i64_widen`, NaN for flt, non-UTF8 bin0, NULL for nullable_str
-    write_parquet(&s0, vec![
-        ("id", i64a(&[1, 2])),
-        ("unchanged", stra(&["keep1", "keep2"])),
-        ("flt", f64a(&[f64::NAN, f64::NAN])),
-        ("zero_sign", f64a(&[-0.0, -0.0])),
-        ("i64_widen", i32o(&[Some(7), Some(42)])), // Int32Array!
-        ("flag", boolo(&[Some(false), Some(false)])),
-        ("bin", Arc::new(BinaryArray::from(vec![Some(raw_bin0), Some(raw_bin0)]))),
-        ("dt", Arc::new(Date32Array::from(vec![Some(19000), Some(19000)]))),
-        ("ts_s", Arc::new(TimestampSecondArray::from(vec![ts_a, ts_a]).with_timezone("-05:00"))),
-        ("ts_ms", Arc::new(TimestampMillisecondArray::from(vec![ts_a * 1_000, ts_a * 1_000]))),
-        ("ts_us", Arc::new(TimestampMicrosecondArray::from(vec![ts_a * 1_000_000, ts_a * 1_000_000]).with_timezone("UTC"))),
-        ("ts_ns", Arc::new(TimestampNanosecondArray::from(vec![ts_a * 1_000_000_000, ts_a * 1_000_000_000]).with_timezone("-04:00"))),
-        ("dec", Arc::new(Decimal128Array::from(vec![Some(100i128), Some(-999i128)]).with_precision_and_scale(10, 2)?)),
-        ("li", list_i64(&[Some(&[1, 2]), Some(&[1])])),
-        ("lf", list_f64(&[Some(&[f64::NEG_INFINITY, 0.5]), Some(&[0.0])])),
-        ("ls", list_str(&[Some(&["alpha"]), Some(&["a"])])),
-        ("nullable_str", stro(&[None, Some("stay")])),
-    ])?;
-
-    // Snapshot 1 (t = 2024-01-02): flt=inf, nullable_str=Some("middle"), i64_widen=Int64Array
-    write_parquet(&s1, vec![
-        ("id", i64a(&[1, 2])),
-        ("unchanged", stra(&["keep1", "keep2"])),
-        ("flt", f64a(&[f64::INFINITY, f64::NAN])),
-        ("zero_sign", f64a(&[0.0, 0.0])),
-        ("i64_widen", i64o(&[Some(99), Some(42)])),
-        ("flag", boolo(&[Some(false), Some(false)])),
-        ("bin", Arc::new(BinaryArray::from(vec![Some(raw_bin0), Some(raw_bin0)]))),
-        ("dt", Arc::new(Date32Array::from(vec![Some(19000), Some(19000)]))),
-        ("ts_s", Arc::new(TimestampSecondArray::from(vec![ts_a, ts_a]).with_timezone("UTC"))),
-        ("ts_ms", Arc::new(TimestampMillisecondArray::from(vec![ts_a * 1_000, ts_a * 1_000]).with_timezone("-04:00"))),
-        ("ts_us", Arc::new(TimestampMicrosecondArray::from(vec![ts_a * 1_000_000, ts_a * 1_000_000]))),
-        ("ts_ns", Arc::new(TimestampNanosecondArray::from(vec![ts_a * 1_000_000_000, ts_a * 1_000_000_000]).with_timezone("UTC"))),
-        ("dec", Arc::new(Decimal128Array::from(vec![Some(550i128), Some(-999i128)]).with_precision_and_scale(10, 2)?)),
-        ("li", list_i64(&[Some(&[1, 2]), Some(&[1])])),
-        ("lf", list_f64(&[Some(&[f64::NEG_INFINITY, 0.5]), Some(&[0.0])])),
-        ("ls", list_str(&[Some(&["alpha"]), Some(&["a"])])),
-        ("nullable_str", stro(&[Some("middle"), Some("stay")])),
-    ])?;
-
-    // Snapshot 2 (t = 2024-01-03): matches base!
-    write_parquet(&s2, vec![
-        ("id", i64a(&[1, 2])),
-        ("unchanged", stra(&["keep1", "keep2"])),
-        ("flt", f64a(&[2.5, f64::NAN])),
-        ("zero_sign", f64a(&[0.0, -0.0])), // -0.0 vs 0.0 must match base with no mismatch & no transition!
-        ("i64_widen", i64o(&[Some(5_000_000_000), Some(42)])),
-        ("flag", boolo(&[Some(true), Some(false)])),
-        ("bin", Arc::new(BinaryArray::from(vec![Some(raw_bin1), Some(raw_bin0)]))),
-        ("dt", Arc::new(Date32Array::from(vec![Some(19875), Some(19000)]))),
-        ("ts_s", Arc::new(TimestampSecondArray::from(vec![ts_b, ts_a]).with_timezone("UTC"))),
-        ("ts_ms", Arc::new(TimestampMillisecondArray::from(vec![ts_b * 1_000, ts_a * 1_000]).with_timezone("-05:00"))),
-        ("ts_us", Arc::new(TimestampMicrosecondArray::from(vec![ts_b * 1_000_000, ts_a * 1_000_000]).with_timezone("-04:00"))),
-        ("ts_ns", Arc::new(TimestampNanosecondArray::from(vec![ts_b * 1_000_000_000, ts_a * 1_000_000_000]))),
-        ("dec", Arc::new(Decimal128Array::from(vec![Some(12345i128), Some(-999i128)]).with_precision_and_scale(10, 2)?)),
-        ("li", list_i64(&[Some(&[10, 20, 30]), Some(&[1])])),
-        ("lf", list_f64(&[Some(&[1.5, f64::NAN, f64::INFINITY]), Some(&[0.0])])),
-        ("ls", list_str(&[Some(&["x", "y"]), Some(&["a"])])),
-        ("nullable_str", stro(&[None, Some("stay")])),
-    ])?;
-
-    let spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "rich": {
-                    "snapshots": {
-                        "paths": [s0, s1, s2],
-                        "times": [
-                            "2024-01-01T00:00:00Z",
-                            "2024-01-02T00:00:00Z",
-                            "2024-01-03T00:00:00Z",
-                        ],
-                    }
-                }
-            }
-        })
-        .to_string(),
+    // Snapshot 0: Int32Array for `i64_widen`, NaN for flt, non-UTF8 bin0, NULL nullable_str
+    write_parquet(
+        &s0,
+        mk_rich(
+            [f64::NAN, f64::NAN],
+            [-0.0, -0.0],
+            i32o(&[Some(7), Some(42)]),
+            [false, false],
+            raw_bin0,
+            19000,
+            ts_a,
+            [Some("-05:00"), None, Some("UTC"), Some("-04:00")],
+            100,
+            &[1, 2],
+            &[f64::NEG_INFINITY, 0.5],
+            &["alpha"],
+            None,
+        )?,
+    )?;
+    // Snapshot 1: flt=inf, nullable_str=Some("middle"), i64_widen=Int64Array
+    write_parquet(
+        &s1,
+        mk_rich(
+            [f64::INFINITY, f64::NAN],
+            [0.0, 0.0],
+            i64o(&[Some(99), Some(42)]),
+            [false, false],
+            raw_bin0,
+            19000,
+            ts_a,
+            [Some("UTC"), Some("-04:00"), None, Some("UTC")],
+            550,
+            &[1, 2],
+            &[f64::NEG_INFINITY, 0.5],
+            &["alpha"],
+            Some("middle"),
+        )?,
+    )?;
+    // Snapshot 2: matches base (with -0.0 vs 0.0)
+    write_parquet(
+        &s2,
+        mk_rich(
+            [2.5, f64::NAN],
+            [0.0, -0.0],
+            i64o(&[Some(5_000_000_000), Some(42)]),
+            [true, false],
+            raw_bin1,
+            19875,
+            ts_b,
+            base_tzs,
+            12345,
+            &[10, 20, 30],
+            &[1.5, f64::NAN, f64::INFINITY],
+            &["x", "y"],
+            None,
+        )?,
     )?;
 
+    let spec = dated_snap_spec(
+        "rich",
+        &[&s0, &s1, &s2],
+        &[
+            "2024-01-01T00:00:00Z",
+            "2024-01-02T00:00:00Z",
+            "2024-01-03T00:00:00Z",
+        ],
+    )?;
     let t1 = 1_704_153_600i64; // 2024-01-02
     let t2 = 1_704_240_000i64; // 2024-01-03
 
@@ -1035,116 +1186,117 @@ fn rich_arrow_dtype_matrix_both_modes() -> Result<()> {
         )
     });
     assert_eq!(report.status, VersionsStatus::Ok);
-    assert_eq!(report.tables["rich"].nodes, 1); // Only row 1 mutated; row 2 had NaN==NaN and -0.0==0.0!
+    assert_eq!(report.tables["rich"].nodes, 1);
 
-    let reader = fix.open()?;
-    let rich = reader.table("rich").unwrap();
-    let dec = rich.node_data_decoder().unwrap();
-    let r1 = node_i64(&rich, 1)?;
-    let mut scratch = RowPackDecodeScratch::default();
+    fix.with_reader(|reader| {
+        let rich = reader.table("rich").unwrap();
+        let dec = rich.node_data_decoder().unwrap();
+        let r1 = node_i64(&rich, 1)?;
+        let mut scratch = RowPackDecodeScratch::default();
+        let col_idx = |name: &str| {
+            dec.context()
+                .columns
+                .iter()
+                .position(|c| c.name == name)
+                .unwrap()
+        };
 
-    let col_idx = |name: &str| {
-        dec.context()
-            .columns
-            .iter()
-            .position(|c| c.name == name)
-            .unwrap()
-    };
+        // v0 (t < t1)
+        let b_v0 = bytes_at(&rich, r1, t1 - 1)?;
+        match dec.decode_column_value(&b_v0, col_idx("flt"), &mut scratch)? {
+            ValueRef::Float64(v) => assert!(v.is_nan(), "expected NaN at v0, got {v}"),
+            other => panic!("expected Float64, got {other:?}"),
+        }
+        assert_eq!(
+            dec.decode_column_value(&b_v0, col_idx("i64_widen"), &mut scratch)?,
+            ValueRef::Int64(7)
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v0, col_idx("flag"), &mut scratch)?,
+            ValueRef::Bool(false)
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v0, col_idx("bin"), &mut scratch)?,
+            ValueRef::Bytes(raw_bin0)
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v0, col_idx("dt"), &mut scratch)?,
+            ValueRef::Date(19000)
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v0, col_idx("ts_s"), &mut scratch)?,
+            ValueRef::Timestamp(ts_a)
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v0, col_idx("dec"), &mut scratch)?,
+            ValueRef::String("1.00")
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v0, col_idx("li"), &mut scratch)?,
+            ValueRef::Int64Array(&[1, 2])
+        );
+        assert_eq!(
+            dec.with_string_array_column(&b_v0, col_idx("ls"), &mut scratch, |xs| {
+                xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+            })?,
+            Some(vec!["alpha".to_string()])
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v0, col_idx("nullable_str"), &mut scratch)?,
+            ValueRef::Null
+        );
 
-    // Check at t < t1 (snapshot 0 values)
-    let b_v0 = bytes_at(&rich, r1, t1 - 1)?;
-    match dec.decode_column_value(&b_v0, col_idx("flt"), &mut scratch)? {
-        ValueRef::Float64(v) => assert!(v.is_nan(), "expected NaN at v0, got {v}"),
-        other => panic!("expected Float64, got {other:?}"),
-    }
-    assert_eq!(
-        dec.decode_column_value(&b_v0, col_idx("i64_widen"), &mut scratch)?,
-        ValueRef::Int64(7)
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v0, col_idx("flag"), &mut scratch)?,
-        ValueRef::Bool(false)
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v0, col_idx("bin"), &mut scratch)?,
-        ValueRef::Bytes(raw_bin0)
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v0, col_idx("dt"), &mut scratch)?,
-        ValueRef::Date(19000)
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v0, col_idx("ts_s"), &mut scratch)?,
-        ValueRef::Timestamp(ts_a)
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v0, col_idx("dec"), &mut scratch)?,
-        ValueRef::String("1.00")
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v0, col_idx("li"), &mut scratch)?,
-        ValueRef::Int64Array(&[1, 2])
-    );
-    assert_eq!(
-        dec.with_string_array_column(&b_v0, col_idx("ls"), &mut scratch, |xs| {
-            xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
-        })?,
-        Some(vec!["alpha".to_string()])
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v0, col_idx("nullable_str"), &mut scratch)?,
-        ValueRef::Null
-    );
+        // v1 (t == t1)
+        let b_v1 = bytes_at(&rich, r1, t1)?;
+        match dec.decode_column_value(&b_v1, col_idx("flt"), &mut scratch)? {
+            ValueRef::Float64(v) => assert!(v.is_infinite() && v.is_sign_positive()),
+            other => panic!("expected +inf, got {other:?}"),
+        }
+        assert_eq!(
+            dec.decode_column_value(&b_v1, col_idx("i64_widen"), &mut scratch)?,
+            ValueRef::Int64(99)
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v1, col_idx("nullable_str"), &mut scratch)?,
+            ValueRef::String("middle")
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v1, col_idx("dec"), &mut scratch)?,
+            ValueRef::String("5.50")
+        );
 
-    // Check at t1 (snapshot 1 values)
-    let b_v1 = bytes_at(&rich, r1, t1)?;
-    match dec.decode_column_value(&b_v1, col_idx("flt"), &mut scratch)? {
-        ValueRef::Float64(v) => assert!(v.is_infinite() && v.is_sign_positive()),
-        other => panic!("expected +inf, got {other:?}"),
-    }
-    assert_eq!(
-        dec.decode_column_value(&b_v1, col_idx("i64_widen"), &mut scratch)?,
-        ValueRef::Int64(99)
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v1, col_idx("nullable_str"), &mut scratch)?,
-        ValueRef::String("middle")
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v1, col_idx("dec"), &mut scratch)?,
-        ValueRef::String("5.50")
-    );
+        // v2 (t == t2 == base)
+        let b_v2 = bytes_at(&rich, r1, t2)?;
+        assert_eq!(
+            dec.decode_column_value(&b_v2, col_idx("flt"), &mut scratch)?,
+            ValueRef::Float64(2.5)
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v2, col_idx("i64_widen"), &mut scratch)?,
+            ValueRef::Int64(5_000_000_000)
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v2, col_idx("bin"), &mut scratch)?,
+            ValueRef::Bytes(raw_bin1)
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v2, col_idx("dec"), &mut scratch)?,
+            ValueRef::String("123.45")
+        );
+        assert_eq!(
+            dec.with_string_array_column(&b_v2, col_idx("ls"), &mut scratch, |xs| {
+                xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+            })?,
+            Some(vec!["x".to_string(), "y".to_string()])
+        );
+        assert_eq!(
+            dec.decode_column_value(&b_v2, col_idx("nullable_str"), &mut scratch)?,
+            ValueRef::Null
+        );
+        Ok(())
+    })?;
 
-    // Check at t2 (snapshot 2 == base values)
-    let b_v2 = bytes_at(&rich, r1, t2)?;
-    assert_eq!(
-        dec.decode_column_value(&b_v2, col_idx("flt"), &mut scratch)?,
-        ValueRef::Float64(2.5)
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v2, col_idx("i64_widen"), &mut scratch)?,
-        ValueRef::Int64(5_000_000_000)
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v2, col_idx("bin"), &mut scratch)?,
-        ValueRef::Bytes(raw_bin1)
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v2, col_idx("dec"), &mut scratch)?,
-        ValueRef::String("123.45")
-    );
-    assert_eq!(
-        dec.with_string_array_column(&b_v2, col_idx("ls"), &mut scratch, |xs| {
-            xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
-        })?,
-        Some(vec!["x".to_string(), "y".to_string()])
-    );
-    assert_eq!(
-        dec.decode_column_value(&b_v2, col_idx("nullable_str"), &mut scratch)?,
-        ValueRef::Null
-    );
-
-    // Mode B: event_table (also exercises `project_parquet_columns` pruning `unchanged` and `zero_sign`!)
+    // Mode B: event_table (prunes `unchanged` and `zero_sign`)
     let mat = materialize_event_tables(
         &fix.config,
         &spec,
@@ -1152,23 +1304,19 @@ fn rich_arrow_dtype_matrix_both_modes() -> Result<()> {
         &EventTableOptions::default(),
     )?;
     assert_eq!(mat.report.status, VersionsStatus::Ok);
-    // `unchanged` AND `zero_sign` did NOT mutate -> must remain on base table, pruned from rich__events!
-    let base_cols_after = col_names(find_tbl(&mat.config, "rich"));
-    assert_eq!(base_cols_after, vec!["id", "unchanged", "zero_sign"]);
+    assert_eq!(
+        col_names(find_tbl(&mat.config, "rich")),
+        vec!["id", "unchanged", "zero_sign"]
+    );
     let ev_cols = col_names(find_tbl(&mat.config, "rich__events"));
     assert!(!ev_cols.contains(&"unchanged"));
     assert!(!ev_cols.contains(&"zero_sign"));
-    assert!(ev_cols.contains(&"bin"));
-    assert!(ev_cols.contains(&"dec"));
-    assert!(ev_cols.contains(&"li"));
-    assert!(ev_cols.contains(&"lf"));
-    assert!(ev_cols.contains(&"ls"));
-    assert!(ev_cols.contains(&"nullable_str"));
+    for c in ["bin", "dec", "li", "lf", "ls", "nullable_str"] {
+        assert!(ev_cols.contains(&c));
+    }
 
-    // Verify native binary bytes, NaN/inf, NULL->middle->NULL, and decimal128 in the materialized Parquet
-    let batches = read_batches(&mat.report.tables["rich"].paths)?;
     let mut r1_rows = Vec::new();
-    for b in &batches {
+    for b in &read_batches(&mat.report.tables["rich"].paths)? {
         let ids = b.column_by_name("id").unwrap().as_primitive::<Int64Type>();
         let ts = b
             .column_by_name("changed_at")
@@ -1176,7 +1324,10 @@ fn rich_arrow_dtype_matrix_both_modes() -> Result<()> {
             .as_primitive::<TimestampSecondType>();
         let bin = b.column_by_name("bin").unwrap().as_binary::<i32>();
         let nstr = b.column_by_name("nullable_str").unwrap().as_string::<i32>();
-        let flt = b.column_by_name("flt").unwrap().as_primitive::<Float64Type>();
+        let flt = b
+            .column_by_name("flt")
+            .unwrap()
+            .as_primitive::<Float64Type>();
         for i in 0..b.num_rows() {
             if ids.value(i) == 1 {
                 r1_rows.push((
@@ -1234,7 +1385,6 @@ fn mutable_fkeys_nullable_i64_and_large_f64_forward_and_reverse_both_modes() -> 
         &[
             ("id", "int64"),
             ("group_id", "int64"),
-            // Parquet stores pandas-style nullable int64 FK as Float64Array with large IDs >= 1e15!
             ("org_id", "int64"),
             ("role", "string"),
             ("created_at", "timestamp"),
@@ -1245,10 +1395,6 @@ fn mutable_fkeys_nullable_i64_and_large_f64_forward_and_reverse_both_modes() -> 
         ],
     );
 
-    // Base state (t = 300):
-    // m1: group_id=Some(20), org_id=Some(big_b as f64)
-    // m2: group_id=None,     org_id=None
-    // m3: group_id=Some(10), org_id=Some(big_a as f64) (unmutated!)
     let fix = DualFixture::new(
         vec![
             (
@@ -1267,7 +1413,10 @@ fn mutable_fkeys_nullable_i64_and_large_f64_forward_and_reverse_both_modes() -> 
                 vec![
                     ("id", i64a(&[1, 2, 3])),
                     ("group_id", i64o(&[Some(20), None, Some(10)])),
-                    ("org_id", f64o(&[Some(big_b as f64), None, Some(big_a as f64)])),
+                    (
+                        "org_id",
+                        f64o(&[Some(big_b as f64), None, Some(big_a as f64)]),
+                    ),
                     ("role", stra(&["lead", "guest", "member"])),
                     ("created_at", ts_s(&[100, 100, 100])),
                 ],
@@ -1276,58 +1425,57 @@ fn mutable_fkeys_nullable_i64_and_large_f64_forward_and_reverse_both_modes() -> 
         2,
     )?;
 
-    // SCD2 timeline for members:
-    // m1: [100, 200) group=None,    org=Some(big_a)
-    //     [200, 300) group=Some(10), org=None
-    //     [300, NULL) group=Some(20), org=Some(big_b)
-    // m2: [100, 200) group=Some(10), org=Some(big_a)
-    //     [200, 300) group=Some(20), org=Some(big_b)
-    //     [300, NULL) group=None,    org=None
-    // m3: [100, NULL) unchanged
     let scd2_p = fix.dir.path().join("members_scd2.parquet");
-    write_parquet(&scd2_p, vec![
-        ("id", i64a(&[1, 1, 1, 2, 2, 2, 3])),
-        ("group_id", i64o(&[None, Some(10), Some(20), Some(10), Some(20), None, Some(10)])),
-        ("org_id", f64o(&[
-            Some(big_a as f64),
-            None,
-            Some(big_b as f64),
-            Some(big_a as f64),
-            Some(big_b as f64),
-            None,
-            Some(big_a as f64),
-        ])),
-        ("role", stra(&["lead", "lead", "lead", "guest", "guest", "guest", "member"])),
-        ("created_at", ts_s(&[100; 7])),
-        ("vf", ts_so(&[Some(100), Some(200), Some(300), Some(100), Some(200), Some(300), Some(100)])),
-        ("vt", ts_so(&[Some(200), Some(300), None, Some(200), Some(300), None, None])),
-    ])?;
-
-    let spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "members": {
-                    "scd2": {
-                        "paths": [scd2_p],
-                        "valid_from": "vf",
-                        "valid_to": "vt",
-                    }
-                }
-            }
-        })
-        .to_string(),
+    write_parquet(
+        &scd2_p,
+        vec![
+            ("id", i64a(&[1, 1, 1, 2, 2, 2, 3])),
+            (
+                "group_id",
+                i64o(&[None, Some(10), Some(20), Some(10), Some(20), None, Some(10)]),
+            ),
+            (
+                "org_id",
+                f64o(&[
+                    Some(big_a as f64),
+                    None,
+                    Some(big_b as f64),
+                    Some(big_a as f64),
+                    Some(big_b as f64),
+                    None,
+                    Some(big_a as f64),
+                ]),
+            ),
+            (
+                "role",
+                stra(&["lead", "lead", "lead", "guest", "guest", "guest", "member"]),
+            ),
+            ("created_at", ts_s(&[100; 7])),
+            (
+                "vf",
+                ts_so(&[
+                    Some(100),
+                    Some(200),
+                    Some(300),
+                    Some(100),
+                    Some(200),
+                    Some(300),
+                    Some(100),
+                ]),
+            ),
+            (
+                "vt",
+                ts_so(&[Some(200), Some(300), None, Some(200), Some(300), None, None]),
+            ),
+        ],
     )?;
 
-    // First verify default allow_mutable_fkeys=false refuses in BOTH modes!
-    fix.assert_versions_refused(&spec, &VersionsOptions::default(), reasons::FOREIGN_KEY);
-    fix.assert_event_table_refused(
-        &spec,
-        &fix.dir.path().join("ev_fk_refused"),
-        &EventTableOptions::default(),
-        reasons::FOREIGN_KEY,
-    );
+    let spec = scd2_spec("members", &[&scd2_p], "vf", "vt")?;
 
-    // Now build with allow_mutable_fkeys=true in versions mode!
+    // Default allow_mutable_fkeys=false refuses in BOTH modes!
+    fix.assert_both_refused("fk_refused", &spec, reasons::FOREIGN_KEY);
+
+    // allow_mutable_fkeys=true in versions mode
     let opts = VersionsOptions {
         allow_mutable_fkeys: true,
         ..Default::default()
@@ -1336,64 +1484,119 @@ fn mutable_fkeys_nullable_i64_and_large_f64_forward_and_reverse_both_modes() -> 
     assert_eq!(report.status, VersionsStatus::Ok);
     verify_snapshot_integrity(&fix.index)?;
 
-    let reader = fix.open()?;
-    let members = reader.table("members").unwrap();
-    let groups = reader.table("groups").unwrap();
-    let orgs = reader.table("orgs").unwrap();
-    let (m1, m2, m3) = (
-        node_i64(&members, 1)?,
-        node_i64(&members, 2)?,
-        node_i64(&members, 3)?,
-    );
-    let (g10, g20) = (node_i64(&groups, 10)?, node_i64(&groups, 20)?);
-    let (oa, ob) = (node_i64(&orgs, big_a)?, node_i64(&orgs, big_b)?);
+    fix.with_reader(|reader| {
+        let members = reader.table("members").unwrap();
+        let groups = reader.table("groups").unwrap();
+        let orgs = reader.table("orgs").unwrap();
+        let (m1, m2, m3) = (
+            node_i64(&members, 1)?,
+            node_i64(&members, 2)?,
+            node_i64(&members, 3)?,
+        );
+        let (g10, g20) = (node_i64(&groups, 10)?, node_i64(&groups, 20)?);
+        let (oa, ob) = (node_i64(&orgs, big_a)?, node_i64(&orgs, big_b)?);
 
-    let g_fwd = "members_group_id_to_groups_id";
-    let g_rev = "members_group_id_to_groups_id_reverse";
-    let o_fwd = "members_org_id_to_orgs_id";
-    let o_rev = "members_org_id_to_orgs_id_reverse";
+        let g_fwd = "members_group_id_to_groups_id";
+        let g_rev = "members_group_id_to_groups_id_reverse";
+        let o_fwd = "members_org_id_to_orgs_id";
+        let o_rev = "members_org_id_to_orgs_id_reverse";
 
-    // Forward checks for nullable int64 FK (group_id)
-    assert_eq!(forward_override(&reader, g_fwd, &members, m1, 150)?, Some(None));
-    assert_eq!(forward_override(&reader, g_fwd, &members, m1, 250)?, Some(Some((g10, 0))));
-    assert_eq!(forward_override(&reader, g_fwd, &members, m1, 350)?, Some(Some((g20, 0))));
+        assert_eq!(
+            forward_override(reader, g_fwd, &members, m1, 150)?,
+            Some(None)
+        );
+        assert_eq!(
+            forward_override(reader, g_fwd, &members, m1, 250)?,
+            Some(Some((g10, 0)))
+        );
+        assert_eq!(
+            forward_override(reader, g_fwd, &members, m1, 350)?,
+            Some(Some((g20, 0)))
+        );
 
-    assert_eq!(forward_override(&reader, g_fwd, &members, m2, 150)?, Some(Some((g10, 0))));
-    assert_eq!(forward_override(&reader, g_fwd, &members, m2, 250)?, Some(Some((g20, 0))));
-    assert_eq!(forward_override(&reader, g_fwd, &members, m2, 350)?, Some(None));
+        assert_eq!(
+            forward_override(reader, g_fwd, &members, m2, 150)?,
+            Some(Some((g10, 0)))
+        );
+        assert_eq!(
+            forward_override(reader, g_fwd, &members, m2, 250)?,
+            Some(Some((g20, 0)))
+        );
+        assert_eq!(
+            forward_override(reader, g_fwd, &members, m2, 350)?,
+            Some(None)
+        );
 
-    // Forward checks for large float64 FK (>= 1e15) (org_id)
-    assert_eq!(forward_override(&reader, o_fwd, &members, m1, 150)?, Some(Some((oa, 0))));
-    assert_eq!(forward_override(&reader, o_fwd, &members, m1, 250)?, Some(None));
-    assert_eq!(forward_override(&reader, o_fwd, &members, m1, 350)?, Some(Some((ob, 0))));
+        assert_eq!(
+            forward_override(reader, o_fwd, &members, m1, 150)?,
+            Some(Some((oa, 0)))
+        );
+        assert_eq!(
+            forward_override(reader, o_fwd, &members, m1, 250)?,
+            Some(None)
+        );
+        assert_eq!(
+            forward_override(reader, o_fwd, &members, m1, 350)?,
+            Some(Some((ob, 0)))
+        );
 
-    assert_eq!(forward_override(&reader, o_fwd, &members, m2, 150)?, Some(Some((oa, 0))));
-    assert_eq!(forward_override(&reader, o_fwd, &members, m2, 250)?, Some(Some((ob, 0))));
-    assert_eq!(forward_override(&reader, o_fwd, &members, m2, 350)?, Some(None));
+        assert_eq!(
+            forward_override(reader, o_fwd, &members, m2, 150)?,
+            Some(Some((oa, 0)))
+        );
+        assert_eq!(
+            forward_override(reader, o_fwd, &members, m2, 250)?,
+            Some(Some((ob, 0)))
+        );
+        assert_eq!(
+            forward_override(reader, o_fwd, &members, m2, 350)?,
+            Some(None)
+        );
 
-    // Reverse checks for group_id (including unmutated m3 staying on g10 at all times!)
-    let mut g10_t150 = vec![m2, m3];
-    g10_t150.sort_unstable();
-    let mut g10_t250 = vec![m1, m3];
-    g10_t250.sort_unstable();
-    assert_eq!(reverse_edges_at(&reader, g_rev, &groups, g10, 150)?, g10_t150);
-    assert_eq!(reverse_edges_at(&reader, g_rev, &groups, g10, 250)?, g10_t250);
-    assert_eq!(reverse_edges_at(&reader, g_rev, &groups, g10, 350)?, vec![m3]);
+        let mut g10_t150 = vec![m2, m3];
+        g10_t150.sort_unstable();
+        let mut g10_t250 = vec![m1, m3];
+        g10_t250.sort_unstable();
+        assert_eq!(
+            reverse_edges_at(reader, g_rev, &groups, g10, 150)?,
+            g10_t150
+        );
+        assert_eq!(
+            reverse_edges_at(reader, g_rev, &groups, g10, 250)?,
+            g10_t250
+        );
+        assert_eq!(
+            reverse_edges_at(reader, g_rev, &groups, g10, 350)?,
+            vec![m3]
+        );
 
-    assert_eq!(reverse_edges_at(&reader, g_rev, &groups, g20, 150)?, Vec::<u64>::new());
-    assert_eq!(reverse_edges_at(&reader, g_rev, &groups, g20, 250)?, vec![m2]);
-    assert_eq!(reverse_edges_at(&reader, g_rev, &groups, g20, 350)?, vec![m1]);
+        assert_eq!(
+            reverse_edges_at(reader, g_rev, &groups, g20, 150)?,
+            Vec::<u64>::new()
+        );
+        assert_eq!(
+            reverse_edges_at(reader, g_rev, &groups, g20, 250)?,
+            vec![m2]
+        );
+        assert_eq!(
+            reverse_edges_at(reader, g_rev, &groups, g20, 350)?,
+            vec![m1]
+        );
 
-    // Reverse checks for large float64 org_id (including unmutated m3 staying on orgA!)
-    let mut oa_t150 = vec![m1, m2, m3];
-    oa_t150.sort_unstable();
-    assert_eq!(reverse_edges_at(&reader, o_rev, &orgs, oa, 150)?, oa_t150);
-    assert_eq!(reverse_edges_at(&reader, o_rev, &orgs, oa, 250)?, vec![m3]);
-    assert_eq!(reverse_edges_at(&reader, o_rev, &orgs, oa, 350)?, vec![m3]);
+        let mut oa_t150 = vec![m1, m2, m3];
+        oa_t150.sort_unstable();
+        assert_eq!(reverse_edges_at(reader, o_rev, &orgs, oa, 150)?, oa_t150);
+        assert_eq!(reverse_edges_at(reader, o_rev, &orgs, oa, 250)?, vec![m3]);
+        assert_eq!(reverse_edges_at(reader, o_rev, &orgs, oa, 350)?, vec![m3]);
 
-    assert_eq!(reverse_edges_at(&reader, o_rev, &orgs, ob, 150)?, Vec::<u64>::new());
-    assert_eq!(reverse_edges_at(&reader, o_rev, &orgs, ob, 250)?, vec![m2]);
-    assert_eq!(reverse_edges_at(&reader, o_rev, &orgs, ob, 350)?, vec![m1]);
+        assert_eq!(
+            reverse_edges_at(reader, o_rev, &orgs, ob, 150)?,
+            Vec::<u64>::new()
+        );
+        assert_eq!(reverse_edges_at(reader, o_rev, &orgs, ob, 250)?, vec![m2]);
+        assert_eq!(reverse_edges_at(reader, o_rev, &orgs, ob, 350)?, vec![m1]);
+        Ok(())
+    })?;
 
     // Mode B: event_table with allow_mutable_fkeys=true
     let mat = materialize_event_tables(
@@ -1408,11 +1611,10 @@ fn mutable_fkeys_nullable_i64_and_large_f64_forward_and_reverse_both_modes() -> 
     assert_eq!(mat.report.status, VersionsStatus::Ok);
     let base_m = find_tbl(&mat.config, "members");
     let ev_m = find_tbl(&mat.config, "members__events");
-    // Unmutated `role` stays on base; both FKs move to members__events
     assert_eq!(col_names(base_m), vec!["id", "role", "created_at"]);
     assert!(base_m.fkeys.is_empty());
     assert_eq!(col_names(ev_m), vec!["id", "vf", "group_id", "org_id"]);
-    assert_eq!(ev_m.fkeys.len(), 3); // self-fk to members + moved group_id + moved org_id
+    assert_eq!(ev_m.fkeys.len(), 3);
     ingest_config(mat.config, &fix.dir.path().join("ev_fk_idx"))?;
     Ok(())
 }
@@ -1438,7 +1640,6 @@ fn lazy_ineligible_fk_refusal_only_triggers_when_mutated() -> Result<()> {
                 ("w", "float64"),
                 ("ts", "timestamp"),
             ],
-            // Non-migratable reverse weight sort key on src table makes `group_id` ineligible for mutation.
             vec![json!({
                 "src_column": "group_id",
                 "dst_table": "groups",
@@ -1475,36 +1676,36 @@ fn lazy_ineligible_fk_refusal_only_triggers_when_mutated() -> Result<()> {
     // Case 1: Only `name` mutates; non-migratable FK `group_id` does NOT mutate -> MUST SUCCEED!
     let fix = mk_fixture(10)?;
     let snap_ok = fix.dir.path().join("snap_ok.parquet");
-    write_parquet(&snap_ok, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["before", "after"])),
-        ("group_id", i64a(&[10, 10])),
-        ("w", f64a(&[1.0, 1.0])),
-        ("ts", ts_s(&[100, 100])),
-        ("snap_ts", ts_s(&[200, 300])),
-    ])?;
-    let spec_ok = HistorySpec::from_json(
-        &json!({"tables": {"items": {"snapshots": {"paths": [snap_ok], "snapshot_time": "snap_ts"}}}})
-            .to_string(),
+    write_parquet(
+        &snap_ok,
+        vec![
+            ("id", i64a(&[1, 1])),
+            ("name", stra(&["before", "after"])),
+            ("group_id", i64a(&[10, 10])),
+            ("w", f64a(&[1.0, 1.0])),
+            ("ts", ts_s(&[100, 100])),
+            ("snap_ts", ts_s(&[200, 300])),
+        ],
     )?;
+    let spec_ok = col_snap_spec("items", &[&snap_ok], "snap_ts", &[])?;
     let report = build_versions_with_options(&fix.index, &spec_ok, &opts)?;
     assert_eq!(report.status, VersionsStatus::Ok);
 
     // Case 2: Non-migratable FK `group_id` DOES mutate -> MUST REFUSE with FOREIGN_KEY in both modes!
     let fix2 = mk_fixture(20)?;
     let snap_bad = fix2.dir.path().join("snap_bad.parquet");
-    write_parquet(&snap_bad, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["after", "after"])),
-        ("group_id", i64a(&[10, 20])),
-        ("w", f64a(&[1.0, 1.0])),
-        ("ts", ts_s(&[100, 100])),
-        ("snap_ts", ts_s(&[200, 300])),
-    ])?;
-    let spec_bad = HistorySpec::from_json(
-        &json!({"tables": {"items": {"snapshots": {"paths": [snap_bad], "snapshot_time": "snap_ts"}}}})
-            .to_string(),
+    write_parquet(
+        &snap_bad,
+        vec![
+            ("id", i64a(&[1, 1])),
+            ("name", stra(&["after", "after"])),
+            ("group_id", i64a(&[10, 20])),
+            ("w", f64a(&[1.0, 1.0])),
+            ("ts", ts_s(&[100, 100])),
+            ("snap_ts", ts_s(&[200, 300])),
+        ],
     )?;
+    let spec_bad = col_snap_spec("items", &[&snap_bad], "snap_ts", &[])?;
     fix2.assert_versions_refused(&spec_bad, &opts, reasons::FOREIGN_KEY);
     fix2.assert_event_table_refused(
         &spec_bad,
@@ -1537,228 +1738,238 @@ fn state_history_refusals_and_edge_cases_both_modes() -> Result<()> {
         ("signup_ts", ts_s(&[500, 500])),
     ];
     let fix = DualFixture::new(
-        vec![(table_spec("users", "id", Some("signup_ts"), cols, vec![]), base)],
+        vec![(
+            table_spec("users", "id", Some("signup_ts"), cols, vec![]),
+            base,
+        )],
         2,
     )?;
-    let v_def = VersionsOptions::default();
     let e_def = EventTableOptions::default();
-
-    let assert_both = |label: &str, spec: &HistorySpec, reason: &str| {
-        fix.assert_versions_refused(spec, &v_def, reason);
-        fix.assert_event_table_refused(
-            spec,
-            &fix.dir.path().join(format!("ev_ref_{label}")),
-            &e_def,
-            reason,
-        );
+    let write_users = |fname: &str,
+                       mut extra: Vec<(&str, ArrayRef)>,
+                       ids: ArrayRef,
+                       names: &[&str],
+                       scores: &[f64],
+                       signup: &[i64]|
+     -> Result<PathBuf> {
+        let p = fix.dir.path().join(fname);
+        let mut cols = vec![
+            ("id", ids),
+            ("name", stra(names)),
+            ("score", f64a(scores)),
+            ("signup_ts", ts_s(signup)),
+        ];
+        cols.append(&mut extra);
+        write_parquet(&p, cols)?;
+        Ok(p)
     };
 
     // 6a. NEW_ROW: missing base key
-    let p = fix.dir.path().join("new_row.parquet");
-    write_parquet(&p, vec![
-        ("id", i64a(&[999])),
-        ("name", stra(&["ghost"])),
-        ("score", f64a(&[1.0])),
-        ("signup_ts", ts_s(&[500])),
-        ("ts", ts_s(&[600])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p], "snapshot_time": "ts"}}}})
-            .to_string(),
+    let p = write_users(
+        "new_row.parquet",
+        vec![("ts", ts_s(&[600]))],
+        i64a(&[999]),
+        &["ghost"],
+        &[1.0],
+        &[500],
     )?;
-    assert_both("new_row", &spec, reasons::NEW_ROW);
+    fix.assert_both_refused(
+        "new_row",
+        &col_snap_spec("users", &[&p], "ts", &[])?,
+        reasons::NEW_ROW,
+    );
 
     // 6b. NEW_ROW: NULL primary key
-    let p = fix.dir.path().join("null_pk.parquet");
-    write_parquet(&p, vec![
-        ("id", i64o(&[None])),
-        ("name", stra(&["nobody"])),
-        ("score", f64a(&[1.0])),
-        ("signup_ts", ts_s(&[500])),
-        ("ts", ts_s(&[600])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p], "snapshot_time": "ts"}}}})
-            .to_string(),
+    let p = write_users(
+        "null_pk.parquet",
+        vec![("ts", ts_s(&[600]))],
+        i64o(&[None]),
+        &["nobody"],
+        &[1.0],
+        &[500],
     )?;
-    assert_both("null_pk", &spec, reasons::NEW_ROW);
+    fix.assert_both_refused(
+        "null_pk",
+        &col_snap_spec("users", &[&p], "ts", &[])?,
+        reasons::NEW_ROW,
+    );
 
     // 6c. LAST_VALUE_MISMATCH
-    let p = fix.dir.path().join("last_mismatch.parquet");
-    write_parquet(&p, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["ann", "wrong_latest"])),
-        ("score", f64a(&[10.0, 10.0])),
-        ("signup_ts", ts_s(&[500, 500])),
-        ("ts", ts_s(&[600, 700])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p], "snapshot_time": "ts"}}}})
-            .to_string(),
+    let p = write_users(
+        "last_mismatch.parquet",
+        vec![("ts", ts_s(&[600, 700]))],
+        i64a(&[1, 1]),
+        &["ann", "wrong_latest"],
+        &[10.0, 10.0],
+        &[500, 500],
     )?;
-    assert_both("last_mismatch", &spec, reasons::LAST_VALUE_MISMATCH);
+    fix.assert_both_refused(
+        "last_mismatch",
+        &col_snap_spec("users", &[&p], "ts", &[])?,
+        reasons::LAST_VALUE_MISMATCH,
+    );
 
     // 6d. Duplicate PK within a single dated snapshot & within a timestamped snapshot
-    let p0 = fix.dir.path().join("dup_snap0.parquet");
-    write_parquet(&p0, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["anna", "anna"])),
-        ("score", f64a(&[10.0, 10.0])),
-        ("signup_ts", ts_s(&[500, 500])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p0], "times": ["2024-01-01"]}}}})
-            .to_string(),
+    let p0 = write_users(
+        "dup_snap0.parquet",
+        vec![],
+        i64a(&[1, 1]),
+        &["anna", "anna"],
+        &[10.0, 10.0],
+        &[500, 500],
     )?;
-    assert_both("dup_dated", &spec, reasons::DUPLICATE_CELL_TIME);
+    fix.assert_both_refused(
+        "dup_dated",
+        &dated_snap_spec("users", &[&p0], &["2024-01-01"])?,
+        reasons::DUPLICATE_CELL_TIME,
+    );
 
-    let p = fix.dir.path().join("dup_ts_snap.parquet");
-    write_parquet(&p, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["anna", "anna"])),
-        ("score", f64a(&[10.0, 10.0])),
-        ("signup_ts", ts_s(&[500, 500])),
-        ("ts", ts_s(&[600, 600])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p], "snapshot_time": "ts"}}}})
-            .to_string(),
+    let p = write_users(
+        "dup_ts_snap.parquet",
+        vec![("ts", ts_s(&[600, 600]))],
+        i64a(&[1, 1]),
+        &["anna", "anna"],
+        &[10.0, 10.0],
+        &[500, 500],
     )?;
-    assert_both("dup_ts", &spec, reasons::DUPLICATE_CELL_TIME);
+    fix.assert_both_refused(
+        "dup_ts",
+        &col_snap_spec("users", &[&p], "ts", &[])?,
+        reasons::DUPLICATE_CELL_TIME,
+    );
 
     // 6e. Intermediate snapshot gap & key missing from latest snapshot -> END_TIME
-    let g0 = fix.dir.path().join("gap0.parquet");
-    let g1 = fix.dir.path().join("gap1.parquet");
-    let g2 = fix.dir.path().join("gap2.parquet");
-    write_parquet(&g0, vec![
-        ("id", i64a(&[1, 2])),
-        ("name", stra(&["ann", "bob"])),
-        ("score", f64a(&[10.0, 20.0])),
-        ("signup_ts", ts_s(&[500, 500])),
-    ])?;
-    write_parquet(&g1, vec![
-        ("id", i64a(&[2])), // key 1 missing from intermediate snapshot!
-        ("name", stra(&["bob"])),
-        ("score", f64a(&[20.0])),
-        ("signup_ts", ts_s(&[500])),
-    ])?;
-    write_parquet(&g2, vec![
-        ("id", i64a(&[1, 2])),
-        ("name", stra(&["anna", "bob"])),
-        ("score", f64a(&[10.0, 20.0])),
-        ("signup_ts", ts_s(&[500, 500])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {
-            "paths": [g0, g1, g2],
-            "times": ["2024-01-01", "2024-01-02", "2024-01-03"]
-        }}}})
-        .to_string(),
+    let g0 = write_users(
+        "gap0.parquet",
+        vec![],
+        i64a(&[1, 2]),
+        &["ann", "bob"],
+        &[10.0, 20.0],
+        &[500, 500],
     )?;
-    assert_both("interm_gap", &spec, reasons::END_TIME);
+    let g1 = write_users(
+        "gap1.parquet",
+        vec![],
+        i64a(&[2]),
+        &["bob"],
+        &[20.0],
+        &[500],
+    )?;
+    let g2 = write_users(
+        "gap2.parquet",
+        vec![],
+        i64a(&[1, 2]),
+        &["anna", "bob"],
+        &[10.0, 20.0],
+        &[500, 500],
+    )?;
+    fix.assert_both_refused(
+        "interm_gap",
+        &dated_snap_spec(
+            "users",
+            &[&g0, &g1, &g2],
+            &["2024-01-01", "2024-01-02", "2024-01-03"],
+        )?,
+        reasons::END_TIME,
+    );
 
-    let m_last = fix.dir.path().join("missing_latest.parquet");
-    write_parquet(&m_last, vec![
-        ("id", i64a(&[2])), // key 1 missing from latest snapshot!
-        ("name", stra(&["bob"])),
-        ("score", f64a(&[20.0])),
-        ("signup_ts", ts_s(&[500])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {
-            "paths": [g0, m_last],
-            "times": ["2024-01-01", "2024-01-02"]
-        }}}})
-        .to_string(),
+    let m_last = write_users(
+        "missing_latest.parquet",
+        vec![],
+        i64a(&[2]),
+        &["bob"],
+        &[20.0],
+        &[500],
     )?;
-    assert_both("missing_latest", &spec, reasons::END_TIME);
+    fix.assert_both_refused(
+        "missing_latest",
+        &dated_snap_spec("users", &[&g0, &m_last], &["2024-01-01", "2024-01-02"])?,
+        reasons::END_TIME,
+    );
 
     // 6f. SCD2 gap (valid_to < next valid_from -> END_TIME)
-    let p = fix.dir.path().join("scd2_gap.parquet");
-    write_parquet(&p, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["ann", "anna"])),
-        ("score", f64a(&[10.0, 10.0])),
-        ("signup_ts", ts_s(&[500, 500])),
-        ("vf", ts_so(&[Some(500), Some(800)])),
-        ("vt", ts_so(&[Some(700), None])), // 700 < 800 -> gap!
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"scd2": {"paths": [p], "valid_from": "vf", "valid_to": "vt"}}}})
-            .to_string(),
+    let p = write_users(
+        "scd2_gap.parquet",
+        vec![
+            ("vf", ts_so(&[Some(500), Some(800)])),
+            ("vt", ts_so(&[Some(700), None])),
+        ],
+        i64a(&[1, 1]),
+        &["ann", "anna"],
+        &[10.0, 10.0],
+        &[500, 500],
     )?;
-    assert_both("scd2_gap", &spec, reasons::END_TIME);
+    fix.assert_both_refused(
+        "scd2_gap",
+        &scd2_spec("users", &[&p], "vf", "vt")?,
+        reasons::END_TIME,
+    );
 
     // 6g. SCD2 inverted valid_to < valid_from -> UNPARSABLE
-    let p = fix.dir.path().join("scd2_inv.parquet");
-    write_parquet(&p, vec![
-        ("id", i64a(&[1])),
-        ("name", stra(&["anna"])),
-        ("score", f64a(&[10.0])),
-        ("signup_ts", ts_s(&[500])),
-        ("vf", ts_so(&[Some(800)])),
-        ("vt", ts_so(&[Some(700)])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"scd2": {"paths": [p], "valid_from": "vf", "valid_to": "vt"}}}})
-            .to_string(),
+    let p = write_users(
+        "scd2_inv.parquet",
+        vec![("vf", ts_so(&[Some(800)])), ("vt", ts_so(&[Some(700)]))],
+        i64a(&[1]),
+        &["anna"],
+        &[10.0],
+        &[500],
     )?;
-    assert_both("scd2_inv", &spec, reasons::UNPARSABLE);
+    fix.assert_both_refused(
+        "scd2_inv",
+        &scd2_spec("users", &[&p], "vf", "vt")?,
+        reasons::UNPARSABLE,
+    );
 
     // 6h. SCD2 NULL valid_from -> UNPARSABLE
-    let p = fix.dir.path().join("scd2_null_vf.parquet");
-    write_parquet(&p, vec![
-        ("id", i64a(&[1])),
-        ("name", stra(&["anna"])),
-        ("score", f64a(&[10.0])),
-        ("signup_ts", ts_s(&[500])),
-        ("vf", ts_so(&[None])),
-        ("vt", ts_so(&[None])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"scd2": {"paths": [p], "valid_from": "vf", "valid_to": "vt"}}}})
-            .to_string(),
+    let p = write_users(
+        "scd2_null_vf.parquet",
+        vec![("vf", ts_so(&[None])), ("vt", ts_so(&[None]))],
+        i64a(&[1]),
+        &["anna"],
+        &[10.0],
+        &[500],
     )?;
-    assert_both("scd2_null_vf", &spec, reasons::UNPARSABLE);
+    fix.assert_both_refused(
+        "scd2_null_vf",
+        &scd2_spec("users", &[&p], "vf", "vt")?,
+        reasons::UNPARSABLE,
+    );
 
     // 6i. COLUMN_MISMATCH (missing base column) & NEW_COLUMN (extra column) & ignore_columns
     let p_miss = fix.dir.path().join("col_miss.parquet");
-    write_parquet(&p_miss, vec![
-        ("id", i64a(&[1])),
-        ("name", stra(&["anna"])),
-        // missing `score` and `signup_ts`
-        ("ts", ts_s(&[600])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p_miss], "snapshot_time": "ts"}}}})
-            .to_string(),
+    write_parquet(
+        &p_miss,
+        vec![
+            ("id", i64a(&[1])),
+            ("name", stra(&["anna"])),
+            ("ts", ts_s(&[600])),
+        ],
     )?;
-    assert_both("col_miss", &spec, reasons::COLUMN_MISMATCH);
+    fix.assert_both_refused(
+        "col_miss",
+        &col_snap_spec("users", &[&p_miss], "ts", &[])?,
+        reasons::COLUMN_MISMATCH,
+    );
 
-    let p_extra = fix.dir.path().join("col_extra.parquet");
-    write_parquet(&p_extra, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["ann", "anna"])),
-        ("score", f64a(&[999.0, 999.0])), // differs from base 10.0!
-        ("signup_ts", ts_s(&[500, 500])),
-        ("extra_meta", stra(&["m0", "m1"])),
-        ("ts", ts_s(&[600, 700])),
-    ])?;
-    let spec_extra = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p_extra], "snapshot_time": "ts"}}}})
-            .to_string(),
+    let p_extra = write_users(
+        "col_extra.parquet",
+        vec![
+            ("extra_meta", stra(&["m0", "m1"])),
+            ("ts", ts_s(&[600, 700])),
+        ],
+        i64a(&[1, 1]),
+        &["ann", "anna"],
+        &[999.0, 999.0],
+        &[500, 500],
     )?;
-    assert_both("new_col", &spec_extra, reasons::NEW_COLUMN);
+    fix.assert_both_refused(
+        "new_col",
+        &col_snap_spec("users", &[&p_extra], "ts", &[])?,
+        reasons::NEW_COLUMN,
+    );
 
     // Adding both `extra_meta` and `score` to ignore_columns makes it succeed cleanly!
-    let spec_ignored = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {
-            "paths": [p_extra],
-            "snapshot_time": "ts",
-            "ignore_columns": ["extra_meta", "score"],
-        }}}})
-        .to_string(),
-    )?;
+    let spec_ignored = col_snap_spec("users", &[&p_extra], "ts", &["extra_meta", "score"])?;
     let mat_ign = materialize_event_tables(
         &fix.config,
         &spec_ignored,
@@ -1770,19 +1981,19 @@ fn state_history_refusals_and_edge_cases_both_modes() -> Result<()> {
     assert!(col_names(find_tbl(&mat_ign.config, "users")).contains(&"score"));
 
     // 6j. NOT_AFTER_CREATE_TIME (transition at tick <= create_time)
-    let p_ct = fix.dir.path().join("not_after_ct.parquet");
-    write_parquet(&p_ct, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["ann", "anna"])),
-        ("score", f64a(&[10.0, 10.0])),
-        ("signup_ts", ts_s(&[500, 500])),
-        ("ts", ts_s(&[400, 500])), // transition at 500 == create_time 500!
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p_ct], "snapshot_time": "ts"}}}})
-            .to_string(),
+    let p_ct = write_users(
+        "not_after_ct.parquet",
+        vec![("ts", ts_s(&[400, 500]))],
+        i64a(&[1, 1]),
+        &["ann", "anna"],
+        &[10.0, 10.0],
+        &[500, 500],
     )?;
-    assert_both("not_after_ct", &spec, reasons::NOT_AFTER_CREATE_TIME);
+    fix.assert_both_refused(
+        "not_after_ct",
+        &col_snap_spec("users", &[&p_ct], "ts", &[])?,
+        reasons::NOT_AFTER_CREATE_TIME,
+    );
 
     // Sub-tick NOT_AFTER_CREATE_TIME in event_table mode (create=500.5s, transition=500.2s)
     let ms_fix = DualFixture::new(
@@ -1791,7 +2002,11 @@ fn state_history_refusals_and_edge_cases_both_modes() -> Result<()> {
                 "users",
                 "id",
                 Some("signup_ts"),
-                &[("id", "int64"), ("name", "string"), ("signup_ts", "timestamp")],
+                &[
+                    ("id", "int64"),
+                    ("name", "string"),
+                    ("signup_ts", "timestamp"),
+                ],
                 vec![],
             ),
             vec![
@@ -1803,51 +2018,47 @@ fn state_history_refusals_and_edge_cases_both_modes() -> Result<()> {
         1,
     )?;
     let p_sub = ms_fix.dir.path().join("sub_ct.parquet");
-    write_parquet(&p_sub, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["ann", "anna"])),
-        ("signup_ts", ts_ms(&[500_500, 500_500])),
-        ("ts", ts_ms(&[400_000, 500_200])), // 500.2s < 500.5s!
-    ])?;
-    let spec_sub = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p_sub], "snapshot_time": "ts"}}}})
-            .to_string(),
+    write_parquet(
+        &p_sub,
+        vec![
+            ("id", i64a(&[1, 1])),
+            ("name", stra(&["ann", "anna"])),
+            ("signup_ts", ts_ms(&[500_500, 500_500])),
+            ("ts", ts_ms(&[400_000, 500_200])),
+        ],
     )?;
     ms_fix.assert_event_table_refused(
-        &spec_sub,
+        &col_snap_spec("users", &[&p_sub], "ts", &[])?,
         &ms_fix.dir.path().join("ev_sub_ct"),
         &e_def,
         reasons::NOT_AFTER_CREATE_TIME,
     );
 
     // 6k. Immutable CREATE_TIME column mutation -> CREATE_TIME
-    let p_mut_ct = fix.dir.path().join("mut_ct.parquet");
-    write_parquet(&p_mut_ct, vec![
-        ("id", i64a(&[1, 1])),
-        ("name", stra(&["anna", "anna"])),
-        ("score", f64a(&[10.0, 10.0])),
-        ("signup_ts", ts_s(&[400, 500])), // signup_ts changed!
-        ("ts", ts_s(&[600, 700])),
-    ])?;
-    let spec = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p_mut_ct], "snapshot_time": "ts"}}}})
-            .to_string(),
+    let p_mut_ct = write_users(
+        "mut_ct.parquet",
+        vec![("ts", ts_s(&[600, 700]))],
+        i64a(&[1, 1]),
+        &["anna", "anna"],
+        &[10.0, 10.0],
+        &[400, 500],
     )?;
-    assert_both("mut_ct", &spec, reasons::CREATE_TIME);
+    fix.assert_both_refused(
+        "mut_ct",
+        &col_snap_spec("users", &[&p_mut_ct], "ts", &[])?,
+        reasons::CREATE_TIME,
+    );
 
     // 6l. max_versions_per_node enforcement & override
-    let p_cap = fix.dir.path().join("cap.parquet");
-    write_parquet(&p_cap, vec![
-        ("id", i64a(&[1, 1, 1, 1])),
-        ("name", stra(&["v0", "v1", "v2", "anna"])),
-        ("score", f64a(&[10.0, 10.0, 10.0, 10.0])),
-        ("signup_ts", ts_s(&[500, 500, 500, 500])),
-        ("ts", ts_s(&[600, 700, 800, 900])), // 3 transitions -> 3 version ticks
-    ])?;
-    let spec_cap = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p_cap], "snapshot_time": "ts"}}}})
-            .to_string(),
+    let p_cap = write_users(
+        "cap.parquet",
+        vec![("ts", ts_s(&[600, 700, 800, 900]))],
+        i64a(&[1, 1, 1, 1]),
+        &["v0", "v1", "v2", "anna"],
+        &[10.0; 4],
+        &[500; 4],
     )?;
+    let spec_cap = col_snap_spec("users", &[&p_cap], "ts", &[])?;
     fix.assert_versions_refused(
         &spec_cap,
         &VersionsOptions {
@@ -1856,7 +2067,6 @@ fn state_history_refusals_and_edge_cases_both_modes() -> Result<()> {
         },
         reasons::TOO_MANY_VERSIONS_PER_NODE,
     );
-    // Raising cap to 3 succeeds!
     let ok = build_versions_with_options(
         &fix.index,
         &spec_cap,
@@ -1868,21 +2078,17 @@ fn state_history_refusals_and_edge_cases_both_modes() -> Result<()> {
     assert_eq!(ok.status, VersionsStatus::Ok);
 
     // 6m. No-op history in event_table mode creates no event table and leaves config unchanged
-    let p_noop = fix.dir.path().join("noop.parquet");
-    write_parquet(&p_noop, vec![
-        ("id", i64a(&[1, 2])),
-        ("name", stra(&["anna", "bob"])),
-        ("score", f64a(&[10.0, 20.0])),
-        ("signup_ts", ts_s(&[500, 500])),
-        ("ts", ts_s(&[600, 600])),
-    ])?;
-    let spec_noop = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p_noop], "snapshot_time": "ts"}}}})
-            .to_string(),
+    let p_noop = write_users(
+        "noop.parquet",
+        vec![("ts", ts_s(&[600, 600]))],
+        i64a(&[1, 2]),
+        &["anna", "bob"],
+        &[10.0, 20.0],
+        &[500, 500],
     )?;
     let mat_noop = materialize_event_tables(
         &fix.config,
-        &spec_noop,
+        &col_snap_spec("users", &[&p_noop], "ts", &[])?,
         &fix.dir.path().join("ev_noop"),
         &e_def,
     )?;
@@ -1899,9 +2105,6 @@ fn state_history_refusals_and_edge_cases_both_modes() -> Result<()> {
 
 #[test]
 fn tight_mem_budget_forces_external_kway_merge_both_modes() -> Result<()> {
-    // 2,500 entities x 3 snapshots x ~300-byte payload > 2.2 MB per shard/bucket,
-    // comfortably exceeding 1 MB (`mem_budget_mb = 1`, base/state split = 512 KB)
-    // so BOTH BaseRec and StateShardRec/StateKeyRec spill multiple sorted runs into KWayMerge!
     const N: usize = 2_500;
     let pad = "p".repeat(260);
     let ids: Vec<i64> = (0..N as i64).collect();
@@ -1927,10 +2130,9 @@ fn tight_mem_budget_forces_external_kway_merge_both_modes() -> Result<()> {
                 ("signup_ts", ts_s(&ct)),
             ],
         )],
-        1, // single shard -> all ~2.2 MB of StateShardRecs hit 1 MB budget!
+        1,
     )?;
 
-    // Write snapshots in scrambled key order across multiple row groups.
     let perm: Vec<usize> = (0..N).rev().collect();
     let write_snap = |path: &Path, vals: &[String]| -> Result<()> {
         let p_ids: Vec<i64> = perm.iter().map(|&i| ids[i]).collect();
@@ -1958,22 +2160,14 @@ fn tight_mem_budget_forces_external_kway_merge_both_modes() -> Result<()> {
     let t1 = 1_704_153_600i64; // 2024-01-02
     let t2 = 1_704_240_000i64; // 2024-01-03
 
-    let spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "docs": {
-                    "snapshots": {
-                        "paths": [s2, s0, s1],
-                        "times": [
-                            "2024-01-03T00:00:00Z",
-                            "2024-01-01T00:00:00Z",
-                            "2024-01-02T00:00:00Z",
-                        ],
-                    }
-                }
-            }
-        })
-        .to_string(),
+    let spec = dated_snap_spec(
+        "docs",
+        &[&s2, &s0, &s1],
+        &[
+            "2024-01-03T00:00:00Z",
+            "2024-01-01T00:00:00Z",
+            "2024-01-02T00:00:00Z",
+        ],
     )?;
 
     // Mode A: versions with mem_budget_mb = 1
@@ -1990,23 +2184,26 @@ fn tight_mem_budget_forces_external_kway_merge_both_modes() -> Result<()> {
     assert_eq!(report.tables["docs"].changes, (N * 2) as u64);
     verify_snapshot_integrity(&fix.index)?;
 
-    // No leftover spill directories in index_dir!
     for entry in fs::read_dir(&fix.index)? {
         let name = entry?.file_name();
         let s = name.to_string_lossy();
-        assert!(!s.starts_with(".versions-state-spill-"), "leftover spill dir {s}");
+        assert!(
+            !s.starts_with(".versions-state-spill-"),
+            "leftover spill dir {s}"
+        );
     }
 
-    // Spot-check versioned reads across the full ID range
-    let reader = fix.open()?;
-    let docs = reader.table("docs").unwrap();
-    for sample_id in [0i64, 1, 777, 1234, (N - 1) as i64] {
-        let nid = node_i64(&docs, sample_id)?;
-        let idx = sample_id as usize;
-        assert_eq!(row_json_at(&docs, nid, t1 - 1)?["payload"], v0_vals[idx]);
-        assert_eq!(row_json_at(&docs, nid, t1)?["payload"], v1_vals[idx]);
-        assert_eq!(row_json_at(&docs, nid, t2)?["payload"], v2_vals[idx]);
-    }
+    fix.with_reader(|reader| {
+        let docs = reader.table("docs").unwrap();
+        for sample_id in [0i64, 1, 777, 1234, (N - 1) as i64] {
+            let nid = node_i64(&docs, sample_id)?;
+            let idx = sample_id as usize;
+            assert_eq!(row_json_at(&docs, nid, t1 - 1)?["payload"], v0_vals[idx]);
+            assert_eq!(row_json_at(&docs, nid, t1)?["payload"], v1_vals[idx]);
+            assert_eq!(row_json_at(&docs, nid, t2)?["payload"], v2_vals[idx]);
+        }
+        Ok(())
+    })?;
 
     // Mode B: event_table with mem_budget_mb = 1 and partitions = Some(1)
     let ev_out = fix.dir.path().join("ev_spill");
@@ -2026,13 +2223,15 @@ fn tight_mem_budget_forces_external_kway_merge_both_modes() -> Result<()> {
     assert_eq!(summary.versioned_nodes, N as u64);
     assert_eq!(summary.changes, (N * 2) as u64);
     assert_eq!(summary.event_rows, (N * 3) as u64);
-    assert_eq!(col_names(find_tbl(&mat.config, "docs")), vec!["id", "kept", "signup_ts"]);
+    assert_eq!(
+        col_names(find_tbl(&mat.config, "docs")),
+        vec!["id", "kept", "signup_ts"]
+    );
     assert_eq!(
         col_names(find_tbl(&mat.config, "docs__events")),
         vec!["id", "changed_at", "payload"]
     );
 
-    // Verify all 3*N rows round-tripped with exact values!
     let mut total_rows = 0usize;
     let mut checked_samples = 0usize;
     for b in read_batches(&summary.paths)? {
@@ -2060,7 +2259,6 @@ fn tight_mem_budget_forces_external_kway_merge_both_modes() -> Result<()> {
     }
     assert_eq!(total_rows, N * 3);
     assert_eq!(checked_samples, 9);
-    // Verify Arrow schema of pruned parquet matches expected column types
     let first_b = read_batches(&summary.paths)?.into_iter().next().unwrap();
     assert_eq!(first_b.schema().fields().len(), 3);
     assert_eq!(first_b.schema().field(2).data_type(), &DataType::Utf8);
@@ -2070,21 +2268,6 @@ fn tight_mem_budget_forces_external_kway_merge_both_modes() -> Result<()> {
 // ---------------------------------------------------------------------------
 // 8. Regression tests for review fixes
 // ---------------------------------------------------------------------------
-
-fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_files_recursive(&path, out)?;
-        } else {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
 
 #[test]
 fn lazy_versions_writer_creates_no_orphan_files_when_no_mutations() -> Result<()> {
@@ -2112,77 +2295,56 @@ fn lazy_versions_writer_creates_no_orphan_files_when_no_mutations() -> Result<()
         )?;
     }
 
-    // Single snapshot -> 0 mutations, 0 orphan files, no empty table dir under versions/
-    let single_spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "users": {
-                    "snapshots": {
-                        "paths": [s0],
-                        "times": ["2024-01-02T00:00:00Z"],
-                    }
-                }
-            }
-        })
-        .to_string(),
+    let versions_dir = fix.index.join("versions");
+    let assert_no_orphans = |ctx: &str| -> Result<()> {
+        assert!(
+            !versions_dir.join("users").exists(),
+            "no empty table directory should exist under versions/ ({ctx})"
+        );
+        let mut files = Vec::new();
+        collect_files_recursive(&versions_dir, &mut files)?;
+        assert!(
+            files
+                .iter()
+                .all(|p| !p.ends_with("offsets.bin") && !p.ends_with("versions.bin")),
+            "unexpected orphan version files ({ctx}): {files:?}"
+        );
+        Ok(())
+    };
+
+    // Single snapshot -> 0 mutations, 0 orphan files
+    let r1 = build_versions(
+        &fix.index,
+        &dated_snap_spec("users", &[&s0], &["2024-01-02T00:00:00Z"])?,
     )?;
-    let r1 = build_versions(&fix.index, &single_spec)?;
     assert_eq!(r1.status, VersionsStatus::Ok);
     assert_eq!(r1.tables["users"].nodes, 0);
     assert_eq!(r1.tables["users"].changes, 0);
     verify_snapshot_integrity(&fix.index)?;
-
-    let versions_dir = fix.index.join("versions");
-    assert!(
-        !versions_dir.join("users").exists(),
-        "no empty table directory should exist under versions/ when 0 nodes mutated"
-    );
-    let mut files = Vec::new();
-    collect_files_recursive(&versions_dir, &mut files)?;
-    assert!(
-        files
-            .iter()
-            .all(|p| !p.ends_with("offsets.bin") && !p.ends_with("versions.bin")),
-        "unexpected orphan version files: {files:?}"
-    );
+    assert_no_orphans("single snapshot")?;
 
     // Two identical snapshots -> still 0 mutations, 0 orphan files
-    let dup_spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "users": {
-                    "snapshots": {
-                        "paths": [s0, s1],
-                        "times": ["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
-                    }
-                }
-            }
-        })
-        .to_string(),
+    let r2 = build_versions(
+        &fix.index,
+        &dated_snap_spec(
+            "users",
+            &[&s0, &s1],
+            &["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
+        )?,
     )?;
-    let r2 = build_versions(&fix.index, &dup_spec)?;
     assert_eq!(r2.status, VersionsStatus::Ok);
     assert_eq!(r2.tables["users"].nodes, 0);
     assert_eq!(r2.tables["users"].changes, 0);
     verify_snapshot_integrity(&fix.index)?;
-    assert!(!versions_dir.join("users").exists());
-    files.clear();
-    collect_files_recursive(&versions_dir, &mut files)?;
-    assert!(
-        files
-            .iter()
-            .all(|p| !p.ends_with("offsets.bin") && !p.ends_with("versions.bin")),
-        "unexpected orphan version files after identical snapshots: {files:?}"
-    );
+    assert_no_orphans("identical snapshots")?;
 
-    // Mutate only a single node (so only 1 of 2 shards has mutated nodes) ->
-    // the unmutated shard must NOT have an orphan shard directory / offsets.bin!
-    let reader = fix.open()?;
-    let users = reader.table("users").unwrap();
-    let u1 = node_i64(&users, 1)?;
-    let (mut_shard, _) = users.shard_for_node(u1).unwrap();
+    // Mutate only a single node (only 1 of 2 shards) -> unmutated shard must have no orphan files
+    let mut_shard = fix.with_reader(|reader| {
+        let users = reader.table("users").unwrap();
+        let u1 = node_i64(&users, 1)?;
+        Ok(users.shard_for_node(u1).unwrap().0)
+    })?;
     let other_shard = 1 - mut_shard;
-    drop(reader);
 
     let s0_one = fix.dir.path().join("one_s0.parquet");
     write_parquet(
@@ -2193,20 +2355,14 @@ fn lazy_versions_writer_creates_no_orphan_files_when_no_mutations() -> Result<()
             ("score", f64a(&[1.0, 2.0, 3.0, 4.0])),
         ],
     )?;
-    let one_spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "users": {
-                    "snapshots": {
-                        "paths": [s0_one, s1],
-                        "times": ["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
-                    }
-                }
-            }
-        })
-        .to_string(),
+    let r3 = build_versions(
+        &fix.index,
+        &dated_snap_spec(
+            "users",
+            &[&s0_one, &s1],
+            &["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
+        )?,
     )?;
-    let r3 = build_versions(&fix.index, &one_spec)?;
     assert_eq!(r3.status, VersionsStatus::Ok);
     assert_eq!(r3.tables["users"].nodes, 1);
     verify_snapshot_integrity(&fix.index)?;
@@ -2251,9 +2407,20 @@ fn scd2_sentinel_timestamps_outside_1677_2262_both_clocks_and_modes() -> Result<
                 ("id", i64a(&[1, 1, 2, 2, 3, 3, 4])),
                 (
                     "tier",
-                    stra(&["bronze", "gold", "basic", "pro", "starter", "enterprise", "free"]),
+                    stra(&[
+                        "bronze",
+                        "gold",
+                        "basic",
+                        "pro",
+                        "starter",
+                        "enterprise",
+                        "free",
+                    ]),
                 ),
-                ("region", stra(&["US", "US", "EU", "EU", "APAC", "APAC", "US"])),
+                (
+                    "region",
+                    stra(&["US", "US", "EU", "EU", "APAC", "APAC", "US"]),
+                ),
                 (
                     "valid_from",
                     stra(&[
@@ -2281,25 +2448,9 @@ fn scd2_sentinel_timestamps_outside_1677_2262_both_clocks_and_modes() -> Result<
             ],
         )?;
 
-        let spec = HistorySpec::from_json(
-            &json!({
-                "tables": {
-                    "users": {
-                        "scd2": {
-                            "paths": [scd_path],
-                            "valid_from": "valid_from",
-                            "valid_to": "valid_to",
-                        }
-                    }
-                }
-            })
-            .to_string(),
-        )?;
-
+        let spec = scd2_spec("users", &[&scd_path], "valid_from", "valid_to")?;
         let scale = if is_nanos { 1_000_000_000i64 } else { 1i64 };
-        let t_u1 = t_u1_s * scale;
-        let t_u2 = t_u2_s * scale;
-        let t_u3 = t_u3_s * scale;
+        let (t_u1, t_u2, t_u3) = (t_u1_s * scale, t_u2_s * scale, t_u3_s * scale);
 
         // Mode A: versions
         let report = build_versions(&fix.index, &spec)?;
@@ -2308,21 +2459,25 @@ fn scd2_sentinel_timestamps_outside_1677_2262_both_clocks_and_modes() -> Result<
         assert_eq!(report.tables["users"].changes, 3);
         verify_snapshot_integrity(&fix.index)?;
 
-        let reader = fix.open()?;
-        let users = reader.table("users").unwrap();
-        let u1 = node_i64(&users, 1)?;
-        let u2 = node_i64(&users, 2)?;
-        let u3 = node_i64(&users, 3)?;
-        let u4 = node_i64(&users, 4)?;
-        assert_eq!(row_json_at(&users, u1, t_u1 - 1)?["tier"], "bronze");
-        assert_eq!(row_json_at(&users, u1, t_u1)?["tier"], "gold");
-        assert_eq!(row_json_at(&users, u2, t_u2 - 1)?["tier"], "basic");
-        assert_eq!(row_json_at(&users, u2, t_u2)?["tier"], "pro");
-        assert_eq!(row_json_at(&users, u3, t_u3 - 1)?["tier"], "starter");
-        assert_eq!(row_json_at(&users, u3, t_u3)?["tier"], "enterprise");
-        assert_eq!(row_json_at(&users, u4, 0)?["tier"], "free");
+        fix.with_reader(|reader| {
+            let users = reader.table("users").unwrap();
+            let (u1, u2, u3, u4) = (
+                node_i64(&users, 1)?,
+                node_i64(&users, 2)?,
+                node_i64(&users, 3)?,
+                node_i64(&users, 4)?,
+            );
+            assert_eq!(row_json_at(&users, u1, t_u1 - 1)?["tier"], "bronze");
+            assert_eq!(row_json_at(&users, u1, t_u1)?["tier"], "gold");
+            assert_eq!(row_json_at(&users, u2, t_u2 - 1)?["tier"], "basic");
+            assert_eq!(row_json_at(&users, u2, t_u2)?["tier"], "pro");
+            assert_eq!(row_json_at(&users, u3, t_u3 - 1)?["tier"], "starter");
+            assert_eq!(row_json_at(&users, u3, t_u3)?["tier"], "enterprise");
+            assert_eq!(row_json_at(&users, u4, 0)?["tier"], "free");
+            Ok(())
+        })?;
 
-        // Mode B: event_table (timeless table: v0 sentinels must NOT fail or poison v0_timestamp!)
+        // Mode B: event_table (timeless table: v0 sentinels must not poison v0_timestamp)
         let ev_out = fix.dir.path().join(format!("ev_{unit_name}"));
         let mat = materialize_event_tables(
             &fix.config,
@@ -2372,16 +2527,20 @@ fn scd2_sentinel_timestamps_outside_1677_2262_both_clocks_and_modes() -> Result<
             ]
         );
 
-        // Also test all_mutated == true with a pre-1970 transition so v0_ts != 0 AND
-        // Pass 3 patches even when every candidate column mutates!
-        let scd_all_mut = fix.dir.path().join(format!("scd2_all_mut_{unit_name}.parquet"));
-        let pre1970_s = -60i64; // 1969-12-31T23:59:00Z
-        let pre1970_tick = pre1970_s * scale;
+        // all_mutated == true with a pre-1970 transition so v0_ts != 0 AND Pass 3 patches!
+        let scd_all_mut = fix
+            .dir
+            .path()
+            .join(format!("scd2_all_mut_{unit_name}.parquet"));
+        let pre1970_tick = -60i64 * scale; // 1969-12-31T23:59:00Z
         write_parquet(
             &scd_all_mut,
             vec![
                 ("id", i64a(&[1, 1, 2, 3, 4])),
-                ("tier", stra(&["bronze", "gold", "pro", "enterprise", "free"])),
+                (
+                    "tier",
+                    stra(&["bronze", "gold", "pro", "enterprise", "free"]),
+                ),
                 ("region", stra(&["CA", "US", "EU", "APAC", "US"])),
                 (
                     "valid_from",
@@ -2405,25 +2564,10 @@ fn scd2_sentinel_timestamps_outside_1677_2262_both_clocks_and_modes() -> Result<
                 ),
             ],
         )?;
-        let spec_all_mut = HistorySpec::from_json(
-            &json!({
-                "tables": {
-                    "users": {
-                        "scd2": {
-                            "paths": [scd_all_mut],
-                            "valid_from": "valid_from",
-                            "valid_to": "valid_to",
-                        }
-                    }
-                }
-            })
-            .to_string(),
-        )?;
-        let ev_all_out = fix.dir.path().join(format!("ev_all_{unit_name}"));
         let mat_all = materialize_event_tables(
             &fix.config,
-            &spec_all_mut,
-            &ev_all_out,
+            &scd2_spec("users", &[&scd_all_mut], "valid_from", "valid_to")?,
+            &fix.dir.path().join(format!("ev_all_{unit_name}")),
             &EventTableOptions::default(),
         )?;
         assert_eq!(mat_all.report.status, VersionsStatus::Ok);
@@ -2445,65 +2589,40 @@ fn scd2_sentinel_timestamps_outside_1677_2262_both_clocks_and_modes() -> Result<
         }
     }
 
-    // Regression check for read_ts_cell_ns time-of-day preservation & integer rejection:
-    // 1) Inverted valid_to < valid_from on same calendar day outside 1677..2262 MUST refuse UNPARSABLE
-    //    (would have been missed if get_date truncated time-of-day to 00:00:00!).
-    // 2) Integer timestamp column MUST refuse UNPARSABLE (must not fall back to get_date).
-    let base = vec![
-        ("id", i64a(&[1])),
-        ("tier", stra(&["gold"])),
-        ("region", stra(&["US"])),
-    ];
+    // Regression checks for read_ts_cell_ns time-of-day preservation & integer rejection
     let fix = DualFixture::new(
-        vec![(table_spec("users", "id", None, cols, vec![]), base)],
+        vec![(
+            table_spec("users", "id", None, cols, vec![]),
+            vec![
+                ("id", i64a(&[1])),
+                ("tier", stra(&["gold"])),
+                ("region", stra(&["US"])),
+            ],
+        )],
         1,
     )?;
 
-    let p_inv_hi = fix.dir.path().join("inv_9999.parquet");
-    write_parquet(
-        &p_inv_hi,
-        vec![
-            ("id", i64a(&[1])),
-            ("tier", stra(&["gold"])),
-            ("region", stra(&["US"])),
-            ("vf", stra(&["9999-12-31 23:59:59"])),
-            ("vt", stra(&["9999-12-31 12:00:00"])),
-        ],
-    )?;
-    let spec_inv_hi = HistorySpec::from_json(
-        &json!({"tables": {"users": {"scd2": {"paths": [p_inv_hi], "valid_from": "vf", "valid_to": "vt"}}}})
-            .to_string(),
-    )?;
-    fix.assert_versions_refused(&spec_inv_hi, &VersionsOptions::default(), reasons::UNPARSABLE);
-    fix.assert_event_table_refused(
-        &spec_inv_hi,
-        &fix.dir.path().join("ev_inv_hi"),
-        &EventTableOptions::default(),
-        reasons::UNPARSABLE,
-    );
-
-    let p_inv_lo = fix.dir.path().join("inv_1600.parquet");
-    write_parquet(
-        &p_inv_lo,
-        vec![
-            ("id", i64a(&[1])),
-            ("tier", stra(&["gold"])),
-            ("region", stra(&["US"])),
-            ("vf", stra(&["1600-01-01 12:30:00"])),
-            ("vt", stra(&["1600-01-01 12:00:00"])),
-        ],
-    )?;
-    let spec_inv_lo = HistorySpec::from_json(
-        &json!({"tables": {"users": {"scd2": {"paths": [p_inv_lo], "valid_from": "vf", "valid_to": "vt"}}}})
-            .to_string(),
-    )?;
-    fix.assert_versions_refused(&spec_inv_lo, &VersionsOptions::default(), reasons::UNPARSABLE);
-    fix.assert_event_table_refused(
-        &spec_inv_lo,
-        &fix.dir.path().join("ev_inv_lo"),
-        &EventTableOptions::default(),
-        reasons::UNPARSABLE,
-    );
+    for (label, vf, vt) in [
+        ("inv_hi", "9999-12-31 23:59:59", "9999-12-31 12:00:00"),
+        ("inv_lo", "1600-01-01 12:30:00", "1600-01-01 12:00:00"),
+    ] {
+        let p = fix.dir.path().join(format!("{label}.parquet"));
+        write_parquet(
+            &p,
+            vec![
+                ("id", i64a(&[1])),
+                ("tier", stra(&["gold"])),
+                ("region", stra(&["US"])),
+                ("vf", stra(&[vf])),
+                ("vt", stra(&[vt])),
+            ],
+        )?;
+        fix.assert_both_refused(
+            label,
+            &scd2_spec("users", &[&p], "vf", "vt")?,
+            reasons::UNPARSABLE,
+        );
+    }
 
     let p_int_ts = fix.dir.path().join("int_ts.parquet");
     write_parquet(
@@ -2515,15 +2634,9 @@ fn scd2_sentinel_timestamps_outside_1677_2262_both_clocks_and_modes() -> Result<
             ("ts", i64a(&[i64::MAX])),
         ],
     )?;
-    let spec_int_ts = HistorySpec::from_json(
-        &json!({"tables": {"users": {"snapshots": {"paths": [p_int_ts], "snapshot_time": "ts"}}}})
-            .to_string(),
-    )?;
-    fix.assert_versions_refused(&spec_int_ts, &VersionsOptions::default(), reasons::UNPARSABLE);
-    fix.assert_event_table_refused(
-        &spec_int_ts,
-        &fix.dir.path().join("ev_int_ts"),
-        &EventTableOptions::default(),
+    fix.assert_both_refused(
+        "int_ts",
+        &col_snap_spec("users", &[&p_int_ts], "ts", &[])?,
         reasons::UNPARSABLE,
     );
     Ok(())
@@ -2534,32 +2647,36 @@ fn multiple_fkeys_sharing_src_column_both_get_edge_versions() -> Result<()> {
     let org_cols = &[("id", "int64"), ("label", "string")];
     let evt_cols = &[("id", "int64"), ("ref_id", "int64"), ("note", "string")];
 
-    let orgs_a = (
-        table_spec("orgs_a", "id", None, org_cols, vec![]),
-        vec![("id", i64a(&[10, 20])), ("label", stra(&["a10", "a20"]))],
-    );
-    let orgs_b = (
-        table_spec("orgs_b", "id", None, org_cols, vec![]),
-        vec![("id", i64a(&[10, 20])), ("label", stra(&["b10", "b20"]))],
-    );
-    let events = (
-        table_spec(
-            "events",
-            "id",
-            None,
-            evt_cols,
-            vec![
-                json!({"src_column": "ref_id", "dst_table": "orgs_a", "bidirectional": true}),
-                json!({"src_column": "ref_id", "dst_table": "orgs_b", "bidirectional": true}),
-            ],
-        ),
+    let fix = DualFixture::new(
         vec![
-            ("id", i64a(&[1, 2])),
-            ("ref_id", i64a(&[20, 10])),
-            ("note", stra(&["n1", "n2"])),
+            (
+                table_spec("orgs_a", "id", None, org_cols, vec![]),
+                vec![("id", i64a(&[10, 20])), ("label", stra(&["a10", "a20"]))],
+            ),
+            (
+                table_spec("orgs_b", "id", None, org_cols, vec![]),
+                vec![("id", i64a(&[10, 20])), ("label", stra(&["b10", "b20"]))],
+            ),
+            (
+                table_spec(
+                    "events",
+                    "id",
+                    None,
+                    evt_cols,
+                    vec![
+                        json!({"src_column": "ref_id", "dst_table": "orgs_a", "bidirectional": true}),
+                        json!({"src_column": "ref_id", "dst_table": "orgs_b", "bidirectional": true}),
+                    ],
+                ),
+                vec![
+                    ("id", i64a(&[1, 2])),
+                    ("ref_id", i64a(&[20, 10])),
+                    ("note", stra(&["n1", "n2"])),
+                ],
+            ),
         ],
-    );
-    let fix = DualFixture::new(vec![orgs_a, orgs_b, events], 2)?;
+        2,
+    )?;
 
     let s0 = fix.dir.path().join("mfk_s0.parquet");
     let s1 = fix.dir.path().join("mfk_s1.parquet");
@@ -2581,125 +2698,113 @@ fn multiple_fkeys_sharing_src_column_both_get_edge_versions() -> Result<()> {
     )?;
 
     let t1 = 1_704_240_000i64; // 2024-01-03T00:00:00Z
-    let spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "events": {
-                    "snapshots": {
-                        "paths": [s0, s1],
-                        "times": ["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
-                    }
-                }
-            }
-        })
-        .to_string(),
+    let spec = dated_snap_spec(
+        "events",
+        &[&s0, &s1],
+        &["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
     )?;
 
-    let report = build_versions_with_options(
-        &fix.index,
-        &spec,
-        &VersionsOptions {
-            allow_mutable_fkeys: true,
-            ..Default::default()
-        },
-    )?;
+    let fk_opts = VersionsOptions {
+        allow_mutable_fkeys: true,
+        ..Default::default()
+    };
+    let report = build_versions_with_options(&fix.index, &spec, &fk_opts)?;
     assert_eq!(report.status, VersionsStatus::Ok);
     verify_snapshot_integrity(&fix.index)?;
 
-    let reader = fix.open()?;
-    let ev_tbl = reader.table("events").unwrap();
-    let oa_tbl = reader.table("orgs_a").unwrap();
-    let ob_tbl = reader.table("orgs_b").unwrap();
-    let e1 = node_i64(&ev_tbl, 1)?;
-    let e2 = node_i64(&ev_tbl, 2)?;
-    let a10 = node_i64(&oa_tbl, 10)?;
-    let a20 = node_i64(&oa_tbl, 20)?;
-    let b10 = node_i64(&ob_tbl, 10)?;
-    let b20 = node_i64(&ob_tbl, 20)?;
+    fix.with_reader(|reader| {
+        let ev_tbl = reader.table("events").unwrap();
+        let oa_tbl = reader.table("orgs_a").unwrap();
+        let ob_tbl = reader.table("orgs_b").unwrap();
+        let (e1, e2) = (node_i64(&ev_tbl, 1)?, node_i64(&ev_tbl, 2)?);
+        let (a10, a20) = (node_i64(&oa_tbl, 10)?, node_i64(&oa_tbl, 20)?);
+        let (b10, b20) = (node_i64(&ob_tbl, 10)?, node_i64(&ob_tbl, 20)?);
 
-    // Both FK relations sharing `ref_id` must have forward & reverse edge versions!
-    for (fwd, rev, dst_tbl, d10, d20) in [
-        (
-            "events_ref_id_to_orgs_a_id",
-            "events_ref_id_to_orgs_a_id_reverse",
-            &oa_tbl,
-            a10,
-            a20,
-        ),
-        (
-            "events_ref_id_to_orgs_b_id",
-            "events_ref_id_to_orgs_b_id_reverse",
-            &ob_tbl,
-            b10,
-            b20,
-        ),
-    ] {
-        assert_eq!(
-            forward_override(&reader, fwd, &ev_tbl, e1, t1 - 1)?,
-            Some(Some((d10, 0))),
-            "{fwd} before transition"
-        );
-        assert_eq!(
-            forward_override(&reader, fwd, &ev_tbl, e1, t1)?,
-            Some(Some((d20, 0))),
-            "{fwd} at transition"
-        );
-        let mut expected_before = vec![e1, e2];
-        expected_before.sort_unstable();
-        assert_eq!(
-            reverse_edges_at(&reader, rev, dst_tbl, d10, t1 - 1)?,
-            expected_before,
-            "{rev} dst=10 before transition"
-        );
-        assert_eq!(
-            reverse_edges_at(&reader, rev, dst_tbl, d10, t1)?,
-            vec![e2],
-            "{rev} dst=10 at transition"
-        );
-        assert_eq!(
-            reverse_edges_at(&reader, rev, dst_tbl, d20, t1 - 1)?,
-            Vec::<u64>::new(),
-            "{rev} dst=20 before transition"
-        );
-        assert_eq!(
-            reverse_edges_at(&reader, rev, dst_tbl, d20, t1)?,
-            vec![e1],
-            "{rev} dst=20 at transition"
-        );
-    }
+        for (fwd, rev, dst_tbl, d10, d20) in [
+            (
+                "events_ref_id_to_orgs_a_id",
+                "events_ref_id_to_orgs_a_id_reverse",
+                &oa_tbl,
+                a10,
+                a20,
+            ),
+            (
+                "events_ref_id_to_orgs_b_id",
+                "events_ref_id_to_orgs_b_id_reverse",
+                &ob_tbl,
+                b10,
+                b20,
+            ),
+        ] {
+            assert_eq!(
+                forward_override(reader, fwd, &ev_tbl, e1, t1 - 1)?,
+                Some(Some((d10, 0))),
+                "{fwd} before transition"
+            );
+            assert_eq!(
+                forward_override(reader, fwd, &ev_tbl, e1, t1)?,
+                Some(Some((d20, 0))),
+                "{fwd} at transition"
+            );
+            let mut expected_before = vec![e1, e2];
+            expected_before.sort_unstable();
+            assert_eq!(
+                reverse_edges_at(reader, rev, dst_tbl, d10, t1 - 1)?,
+                expected_before,
+                "{rev} dst=10 before transition"
+            );
+            assert_eq!(
+                reverse_edges_at(reader, rev, dst_tbl, d10, t1)?,
+                vec![e2],
+                "{rev} dst=10 at transition"
+            );
+            assert_eq!(
+                reverse_edges_at(reader, rev, dst_tbl, d20, t1 - 1)?,
+                Vec::<u64>::new(),
+                "{rev} dst=20 before transition"
+            );
+            assert_eq!(
+                reverse_edges_at(reader, rev, dst_tbl, d20, t1)?,
+                vec![e1],
+                "{rev} dst=20 at transition"
+            );
+        }
+        Ok(())
+    })?;
 
-    // Mixed eligible + ineligible FK sharing `src_column`:
-    // If `ref_id` does NOT mutate, it must succeed (deferring ineligible refusal lazily);
-    // if `ref_id` DOES mutate, it must refuse with NO_PK_MAP!
-    let orgs_ok = (
-        table_spec("orgs_ok", "id", None, &[("id", "int64")], vec![]),
-        vec![("id", i64a(&[10, 20]))],
-    );
-    let orgs_bad = (
-        table_spec("orgs_bad", "id", None, &[("id", "int64")], vec![]),
-        vec![("id", i64a(&[10, 20]))],
-    );
-    let items = (
-        table_spec(
-            "items",
-            "id",
-            None,
-            &[("id", "int64"), ("ref_id", "int64"), ("label", "string")],
-            vec![
-                json!({"src_column": "ref_id", "dst_table": "orgs_ok", "bidirectional": true}),
-                json!({"src_column": "ref_id", "dst_table": "orgs_bad", "bidirectional": true}),
-            ],
-        ),
+    // Mixed eligible + ineligible FK sharing `src_column`
+    let fix_mixed = DualFixture::new(
         vec![
-            ("id", i64a(&[1])),
-            ("ref_id", i64a(&[10])),
-            ("label", stra(&["v1"])),
+            (
+                table_spec("orgs_ok", "id", None, &[("id", "int64")], vec![]),
+                vec![("id", i64a(&[10, 20]))],
+            ),
+            (
+                table_spec("orgs_bad", "id", None, &[("id", "int64")], vec![]),
+                vec![("id", i64a(&[10, 20]))],
+            ),
+            (
+                table_spec(
+                    "items",
+                    "id",
+                    None,
+                    &[("id", "int64"), ("ref_id", "int64"), ("label", "string")],
+                    vec![
+                        json!({"src_column": "ref_id", "dst_table": "orgs_ok", "bidirectional": true}),
+                        json!({"src_column": "ref_id", "dst_table": "orgs_bad", "bidirectional": true}),
+                    ],
+                ),
+                vec![
+                    ("id", i64a(&[1])),
+                    ("ref_id", i64a(&[10])),
+                    ("label", stra(&["v1"])),
+                ],
+            ),
         ],
-    );
-    let fix_mixed = DualFixture::new(vec![orgs_ok, orgs_bad, items], 1)?;
+        1,
+    )?;
 
-    // Strip primary_key_map from `orgs_bad` in index_metadata.json so `orgs_bad` is ineligible
-    // while `orgs_ok` on the same `src_column` (`ref_id`) remains eligible.
+    // Strip primary_key_map from `orgs_bad` so only `orgs_ok` remains eligible
     let meta_path = fix_mixed.index.join("index_metadata.json");
     let mut meta_json: Value = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
     for nt in meta_json["node_types"].as_array_mut().unwrap() {
@@ -2714,32 +2819,28 @@ fn multiple_fkeys_sharing_src_column_both_get_edge_versions() -> Result<()> {
     let m_s1_ok = fix_mixed.dir.path().join("m_s1_ok.parquet");
     write_parquet(
         &m_s0_ok,
-        vec![("id", i64a(&[1])), ("ref_id", i64a(&[10])), ("label", stra(&["v0"]))],
+        vec![
+            ("id", i64a(&[1])),
+            ("ref_id", i64a(&[10])),
+            ("label", stra(&["v0"])),
+        ],
     )?;
     write_parquet(
         &m_s1_ok,
-        vec![("id", i64a(&[1])), ("ref_id", i64a(&[10])), ("label", stra(&["v1"]))],
-    )?;
-    let spec_ok = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "items": {
-                    "snapshots": {
-                        "paths": [m_s0_ok, m_s1_ok],
-                        "times": ["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
-                    }
-                }
-            }
-        })
-        .to_string(),
+        vec![
+            ("id", i64a(&[1])),
+            ("ref_id", i64a(&[10])),
+            ("label", stra(&["v1"])),
+        ],
     )?;
     let r_ok = build_versions_with_options(
         &fix_mixed.index,
-        &spec_ok,
-        &VersionsOptions {
-            allow_mutable_fkeys: true,
-            ..Default::default()
-        },
+        &dated_snap_spec(
+            "items",
+            &[&m_s0_ok, &m_s1_ok],
+            &["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
+        )?,
+        &fk_opts,
     )?;
     assert_eq!(r_ok.status, VersionsStatus::Ok);
 
@@ -2747,29 +2848,20 @@ fn multiple_fkeys_sharing_src_column_both_get_edge_versions() -> Result<()> {
     let m_s0_bad = fix_mixed.dir.path().join("m_s0_bad.parquet");
     write_parquet(
         &m_s0_bad,
-        vec![("id", i64a(&[1])), ("ref_id", i64a(&[20])), ("label", stra(&["v1"]))],
+        vec![
+            ("id", i64a(&[1])),
+            ("ref_id", i64a(&[20])),
+            ("label", stra(&["v1"])),
+        ],
     )?;
-    let spec_bad = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "items": {
-                    "snapshots": {
-                        "paths": [m_s0_bad, m_s1_ok],
-                        "times": ["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
-                    }
-                }
-            }
-        })
-        .to_string(),
-    )?;
-    // Remove previous versions/ so assert_versions_refused checks clean refusal
     fs::remove_dir_all(fix_mixed.index.join("versions"))?;
     fix_mixed.assert_versions_refused(
-        &spec_bad,
-        &VersionsOptions {
-            allow_mutable_fkeys: true,
-            ..Default::default()
-        },
+        &dated_snap_spec(
+            "items",
+            &[&m_s0_bad, &m_s1_ok],
+            &["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"],
+        )?,
+        &fk_opts,
         reasons::NO_PK_MAP,
     );
     Ok(())
@@ -2778,13 +2870,15 @@ fn multiple_fkeys_sharing_src_column_both_get_edge_versions() -> Result<()> {
 #[test]
 fn all_non_pk_columns_ignored_still_validates_new_row_both_modes() -> Result<()> {
     let cols = &[("id", "int64"), ("name", "string"), ("score", "float64")];
-    let base = vec![
-        ("id", i64a(&[1, 2])),
-        ("name", stra(&["alice", "bob"])),
-        ("score", f64a(&[10.0, 20.0])),
-    ];
     let fix = DualFixture::new(
-        vec![(table_spec("users", "id", None, cols, vec![]), base)],
+        vec![(
+            table_spec("users", "id", None, cols, vec![]),
+            vec![
+                ("id", i64a(&[1, 2])),
+                ("name", stra(&["alice", "bob"])),
+                ("score", f64a(&[10.0, 20.0])),
+            ],
+        )],
         2,
     )?;
 
@@ -2798,28 +2892,8 @@ fn all_non_pk_columns_ignored_still_validates_new_row_both_modes() -> Result<()>
             ("ts", ts_s(&[100, 100, 100])),
         ],
     )?;
-    let spec = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "users": {
-                    "snapshots": {
-                        "paths": [p],
-                        "snapshot_time": "ts",
-                        "ignore_columns": ["name", "score"],
-                    }
-                }
-            }
-        })
-        .to_string(),
-    )?;
-
-    fix.assert_versions_refused(&spec, &VersionsOptions::default(), reasons::NEW_ROW);
-    fix.assert_event_table_refused(
-        &spec,
-        &fix.dir.path().join("ev_all_ignored"),
-        &EventTableOptions::default(),
-        reasons::NEW_ROW,
-    );
+    let spec = col_snap_spec("users", &[&p], "ts", &["name", "score"])?;
+    fix.assert_both_refused("all_ignored", &spec, reasons::NEW_ROW);
 
     // Also verify check_history_columns rejects pk.source_name in ignore_columns / snapshot_time
     let aliased_tbl = json!({
@@ -2846,40 +2920,23 @@ fn all_non_pk_columns_ignored_still_validates_new_row_both_modes() -> Result<()>
             ("ts", ts_s(&[100])),
         ],
     )?;
-    let spec_alias = HistorySpec::from_json(
-        &json!({
-            "tables": {
-                "aliased": {
-                    "snapshots": {
-                        "paths": [p_alias],
-                        "snapshot_time": "ts",
-                        "ignore_columns": ["raw_uid"],
-                    }
-                }
-            }
-        })
-        .to_string(),
-    )?;
+    let spec_alias = col_snap_spec("aliased", &[&p_alias], "ts", &["raw_uid"])?;
     let err = precheck_history(&fix_alias.config, &spec_alias)
         .expect_err("expected PRIMARY_KEY refusal on source_name");
     let gate = err.downcast_ref::<VersionsGateError>().unwrap();
     assert!(gate.0.refusals.contains_key(reasons::PRIMARY_KEY));
-    fix_alias.assert_versions_refused(&spec_alias, &VersionsOptions::default(), reasons::PRIMARY_KEY);
-    fix_alias.assert_event_table_refused(
-        &spec_alias,
-        &fix_alias.dir.path().join("ev_alias"),
-        &EventTableOptions::default(),
-        reasons::PRIMARY_KEY,
-    );
+    fix_alias.assert_both_refused("alias", &spec_alias, reasons::PRIMARY_KEY);
     Ok(())
 }
 
 #[test]
 fn direct_rust_invalid_snapshot_and_scd2_specs_return_err_without_panicking() -> Result<()> {
     let cols = &[("id", "int64"), ("name", "string")];
-    let base = vec![("id", i64a(&[1])), ("name", stra(&["alice"]))];
     let fix = DualFixture::new(
-        vec![(table_spec("users", "id", None, cols, vec![]), base)],
+        vec![(
+            table_spec("users", "id", None, cols, vec![]),
+            vec![("id", i64a(&[1])), ("name", stra(&["alice"]))],
+        )],
         1,
     )?;
 

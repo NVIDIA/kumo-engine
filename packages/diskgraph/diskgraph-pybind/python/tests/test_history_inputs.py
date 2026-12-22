@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Sequence
 
 import diskgraph
 import pyarrow as pa
@@ -29,6 +30,7 @@ AUDIT_ROLES = {
     "changed_at": "at",
 }
 
+TS_US = pa.timestamp("us", tz="UTC")
 T1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 T2 = datetime(2026, 2, 1, tzinfo=timezone.utc)
 T3 = datetime(2026, 3, 1, tzinfo=timezone.utc)
@@ -39,7 +41,7 @@ SCHEMA = pa.schema([
     ("score", pa.float64()),
     ("count", pa.int64()),
     ("active", pa.bool_()),
-    ("seen_at", pa.timestamp("us", tz="UTC")),
+    ("seen_at", TS_US),
 ])
 
 
@@ -63,14 +65,6 @@ def write(path: Path, table: pa.Table) -> Path:
 
 
 def users_config(base: Path, *, timestamp_unit: str = "microseconds") -> str:
-    columns = [
-        {"name": "id", "ingested_dtype": "int64"},
-        {"name": "name", "ingested_dtype": "string", "semantic_type": "categorical"},
-        {"name": "score", "ingested_dtype": "float64"},
-        {"name": "count", "ingested_dtype": "int64"},
-        {"name": "active", "ingested_dtype": "bool"},
-        {"name": "seen_at", "ingested_dtype": "timestamp"},
-    ]
     return json.dumps({
         "dataset_name": "inputs",
         "num_shards": 2,
@@ -78,15 +72,72 @@ def users_config(base: Path, *, timestamp_unit: str = "microseconds") -> str:
         "tables": [{
             "name": "users",
             "primary_key": "id",
-            "columns": columns,
+            "columns": [
+                {"name": "id", "ingested_dtype": "int64"},
+                {"name": "name", "ingested_dtype": "string", "semantic_type": "categorical"},
+                {"name": "score", "ingested_dtype": "float64"},
+                {"name": "count", "ingested_dtype": "int64"},
+                {"name": "active", "ingested_dtype": "bool"},
+                {"name": "seen_at", "ingested_dtype": "timestamp"},
+            ],
             "source": {"type": "parquet", "paths": [str(base)]},
         }],
     })
 
 
+def snapshots_spec(
+    paths: Sequence[Path],
+    *,
+    times: Sequence[datetime] | None = None,
+    snapshot_time: str | None = None,
+    ignore_columns: Sequence[str] | None = None,
+    table: str = "users",
+) -> str:
+    body: dict = {"paths": [str(p) for p in paths]}
+    if times is not None:
+        body["times"] = [t.isoformat() for t in times]
+    if snapshot_time is not None:
+        body["snapshot_time"] = snapshot_time
+    if ignore_columns is not None:
+        body["ignore_columns"] = list(ignore_columns)
+    return json.dumps({"tables": {table: {"snapshots": body}}})
+
+
+def scd2_spec(
+    path: Path,
+    *,
+    valid_from: str = "valid_from",
+    valid_to: str = "valid_to",
+    ignore_columns: Sequence[str] | None = ("is_current",),
+    table: str = "users",
+) -> str:
+    body: dict = {
+        "paths": [str(path)],
+        "valid_from": valid_from,
+        "valid_to": valid_to,
+    }
+    if ignore_columns is not None:
+        body["ignore_columns"] = list(ignore_columns)
+    return json.dumps({"tables": {table: {"scd2": body}}})
+
+
 def refusal(error) -> tuple[str, dict]:
     first, report = str(error.value).split("\n", 1)
     return first, json.loads(report)
+
+
+def assert_refused(
+    cfg: str,
+    spec: str,
+    out: Path,
+    reason: str,
+    *,
+    mode: str = "versions",
+    **kwargs,
+) -> None:
+    with pytest.raises(diskgraph.DiskgraphDataError) as err:
+        diskgraph.ingest_with_history(cfg, spec, str(out), mode=mode, **kwargs)
+    assert reason in refusal(err)[0]
 
 
 def _find_rel(engine: diskgraph.SamplerEngine, src: str, dst: str) -> str:
@@ -137,33 +188,26 @@ def _pit_plan(*layers: tuple[str, str]) -> dict:
     }
 
 
-def read_versions(
+def read_row(
     engine: diskgraph.SamplerEngine,
+    mode: str,
     pk: int,
     anchor: datetime,
     columns: list[str] | None = None,
 ) -> tuple:
     cols = columns or SCHEMA.names[1:]
     nid = engine.lookup_node_ids("users", pa.array([pk], pa.int64()))[0]
-    events = engine.fetch_features([{
-        "node_type": "users",
-        "node_ids": [nid],
-        "feature_names": cols,
-        "anchor_time": micros(anchor),
-    }])
-    batches = [event["batch"] for event in events if event["type"] == "feature"]
-    row = pa.Table.from_batches(batches).to_pylist()[0]
-    return tuple(row[name] for name in cols)
+    if mode == "versions":
+        events = engine.fetch_features([{
+            "node_type": "users",
+            "node_ids": [nid],
+            "feature_names": cols,
+            "anchor_time": micros(anchor),
+        }])
+        batches = [ev["batch"] for ev in events if ev["type"] == "feature"]
+        row = pa.Table.from_batches(batches).to_pylist()[0]
+        return tuple(row[name] for name in cols)
 
-
-def read_event_table(
-    engine: diskgraph.SamplerEngine,
-    pk: int,
-    anchor: datetime,
-    columns: list[str] | None = None,
-) -> tuple:
-    cols = columns or SCHEMA.names[1:]
-    nid = engine.lookup_node_ids("users", pa.array([pk], pa.int64()))[0]
     rel = _find_rel(engine, "users", "users__events")
     feats = _sample_feats(
         engine,
@@ -179,23 +223,21 @@ def read_event_table(
     return tuple(merged[name] for name in cols)
 
 
-def read_row(
-    engine: diskgraph.SamplerEngine,
-    mode: str,
-    pk: int,
-    anchor: datetime,
-    columns: list[str] | None = None,
-) -> tuple:
-    if mode == "versions":
-        return read_versions(engine, pk, anchor, columns)
-    return read_event_table(engine, pk, anchor, columns)
-
-
 def expected(row: dict, columns: list[str] | None = None) -> tuple:
     cols = columns or SCHEMA.names[1:]
     seen_at = row.get("seen_at")
     seen_at_naive = seen_at.replace(tzinfo=None) if seen_at is not None else None
     return tuple(seen_at_naive if name == "seen_at" else row[name] for name in cols)
+
+
+def assert_all_versions(
+    engine: diskgraph.SamplerEngine,
+    mode: str,
+    versions: Sequence[tuple[pa.Table, datetime]],
+) -> None:
+    for table, moment in versions:
+        for row in table.to_pylist():
+            assert read_row(engine, mode, row["id"], moment) == expected(row)
 
 
 S1 = rows(
@@ -214,14 +256,8 @@ S3 = rows(
 
 def scd2(*values, current: bool = True) -> pa.Table:
     table = rows(*(row[:6] for row in values))
-    table = table.append_column(
-        "valid_from",
-        pa.array([row[6] for row in values], pa.timestamp("us", tz="UTC")),
-    )
-    table = table.append_column(
-        "valid_to",
-        pa.array([row[7] for row in values], pa.timestamp("us", tz="UTC")),
-    )
+    table = table.append_column("valid_from", pa.array([row[6] for row in values], TS_US))
+    table = table.append_column("valid_to", pa.array([row[7] for row in values], TS_US))
     if current:
         table = table.append_column(
             "is_current", pa.array([row[7] is None for row in values])
@@ -255,16 +291,7 @@ def test_dated_snapshots_times_read_each_version(tmp_path: Path, mode: str, tz: 
     p3 = write(tmp_path / "s3.parquet", tables[2])
     p1 = write(tmp_path / "s1.parquet", tables[0])
     p2 = write(tmp_path / "s2.parquet", tables[1])
-    spec = json.dumps({
-        "tables": {
-            "users": {
-                "snapshots": {
-                    "paths": [str(p3), str(p1), str(p2)],
-                    "times": [T3.isoformat(), T1.isoformat(), T2.isoformat()],
-                }
-            }
-        }
-    })
+    spec = snapshots_spec([p3, p1, p2], times=[T3, T1, T2])
     idx = tmp_path / f"idx_{mode}_{tz}"
     res = json.loads(
         diskgraph.ingest_with_history(users_config(base), spec, str(idx), mode=mode)
@@ -276,61 +303,38 @@ def test_dated_snapshots_times_read_each_version(tmp_path: Path, mode: str, tz: 
         assert res["event_tables"]["status"] == "ok"
         assert res["event_tables"]["tables"]["users"]["event_table"] == "users__events"
 
-    engine = diskgraph.SamplerEngine(str(idx))
-    for table, moment in zip(tables, (T1, T2, T3)):
-        for row in table.to_pylist():
-            assert read_row(engine, mode, row["id"], moment) == expected(row)
+    assert_all_versions(diskgraph.SamplerEngine(str(idx)), mode, list(zip(tables, (T1, T2, T3))))
 
 
 def test_dated_snapshots_direct_build_versions_and_materialize_event_tables(tmp_path: Path):
     base = write(tmp_path / "base.parquet", S3)
-    p1 = write(tmp_path / "s1.parquet", S1)
-    p2 = write(tmp_path / "s2.parquet", S2)
-    p3 = write(tmp_path / "s3.parquet", S3)
-    spec = json.dumps({
-        "tables": {
-            "users": {
-                "snapshots": {
-                    "paths": [str(p1), str(p2), str(p3)],
-                    "times": [T1.isoformat(), T2.isoformat(), T3.isoformat()],
-                }
-            }
-        }
-    })
+    paths = [write(tmp_path / f"s{i}.parquet", tbl) for i, tbl in enumerate((S1, S2, S3), 1)]
+    spec = snapshots_spec(paths, times=[T1, T2, T3])
+    versions = ((S1, T1), (S2, T2), (S3, T3))
 
     ver_dir = tmp_path / "ver_idx"
     diskgraph.ingest(users_config(base), str(ver_dir))
     bv_report = json.loads(diskgraph.build_versions(str(ver_dir), spec))
     assert bv_report["status"] == "ok"
     assert bv_report["tables"] == {"users": {"changes": 9, "nodes": 2}}
-    ver_eng = diskgraph.SamplerEngine(str(ver_dir))
-    for table, moment in ((S1, T1), (S2, T2), (S3, T3)):
-        for row in table.to_pylist():
-            assert read_versions(ver_eng, row["id"], moment) == expected(row)
+    assert_all_versions(diskgraph.SamplerEngine(str(ver_dir)), "versions", versions)
 
-    ev_out = tmp_path / "ev_parquet"
     mat = json.loads(
-        diskgraph.materialize_event_tables(users_config(base), spec, str(ev_out))
+        diskgraph.materialize_event_tables(users_config(base), spec, str(tmp_path / "ev_parquet"))
     )
     assert mat["report"]["status"] == "ok"
     assert mat["report"]["tables"]["users"]["event_table"] == "users__events"
     ev_idx = tmp_path / "ev_idx"
     diskgraph.ingest(json.dumps(mat["config"]), str(ev_idx))
-    ev_eng = diskgraph.SamplerEngine(str(ev_idx))
-    for table, moment in ((S1, T1), (S2, T2), (S3, T3)):
-        for row in table.to_pylist():
-            assert read_event_table(ev_eng, row["id"], moment) == expected(row)
+    assert_all_versions(diskgraph.SamplerEngine(str(ev_idx)), "event_table", versions)
 
 
 @pytest.mark.parametrize("mode", ["versions", "event_table"])
 def test_snapshots_with_snapshot_time_column_and_ignore_columns(tmp_path: Path, mode: str):
     base = write(tmp_path / "base.parquet", S3)
     stacked = pa.concat_tables([
-        table.append_column(
-            "snap_ts", pa.array([moment] * table.num_rows, pa.timestamp("us", tz="UTC"))
-        ).append_column(
-            "etl_batch", pa.array([batch_id] * table.num_rows, pa.int64())
-        )
+        table.append_column("snap_ts", pa.array([moment] * table.num_rows, TS_US))
+        .append_column("etl_batch", pa.array([batch_id] * table.num_rows, pa.int64()))
         for batch_id, (table, moment) in enumerate([(S1, T1), (S2, T2), (S3, T3)], start=1)
     ])
     # Deliberately vary column order and ignore both an extra column and a base column.
@@ -338,17 +342,9 @@ def test_snapshots_with_snapshot_time_column_and_ignore_columns(tmp_path: Path, 
         ["snap_ts", "etl_batch", "count", "id", "name", "seen_at", "active", "score"]
     )
     snap_path = write(tmp_path / "stacked.parquet", stacked)
-    spec = json.dumps({
-        "tables": {
-            "users": {
-                "snapshots": {
-                    "paths": [str(snap_path)],
-                    "snapshot_time": "snap_ts",
-                    "ignore_columns": ["etl_batch", "count"],
-                }
-            }
-        }
-    })
+    spec = snapshots_spec(
+        [snap_path], snapshot_time="snap_ts", ignore_columns=["etl_batch", "count"]
+    )
     idx = tmp_path / f"idx_{mode}"
     res = json.loads(
         diskgraph.ingest_with_history(users_config(base), spec, str(idx), mode=mode)
@@ -372,19 +368,7 @@ def test_snapshots_with_snapshot_time_column_and_ignore_columns(tmp_path: Path, 
 @pytest.mark.parametrize("mode", ["versions", "event_table"])
 def test_scd2_reads_each_version_in_its_interval(tmp_path: Path, mode: str):
     base = write(tmp_path / "base.parquet", SCD2_BASE)
-    scd2_path = write(tmp_path / "scd2.parquet", SCD2)
-    spec = json.dumps({
-        "tables": {
-            "users": {
-                "scd2": {
-                    "paths": [str(scd2_path)],
-                    "valid_from": "valid_from",
-                    "valid_to": "valid_to",
-                    "ignore_columns": ["is_current"],
-                }
-            }
-        }
-    })
+    spec = scd2_spec(write(tmp_path / "scd2.parquet", SCD2))
     idx = tmp_path / f"scd2_{mode}"
     res = json.loads(
         diskgraph.ingest_with_history(users_config(base), spec, str(idx), mode=mode)
@@ -404,19 +388,7 @@ def test_scd2_reads_each_version_in_its_interval(tmp_path: Path, mode: str):
 
 def test_scd2_direct_build_versions_and_materialize_event_tables(tmp_path: Path):
     base = write(tmp_path / "base.parquet", SCD2_BASE)
-    scd2_path = write(tmp_path / "scd2.parquet", SCD2)
-    spec = json.dumps({
-        "tables": {
-            "users": {
-                "scd2": {
-                    "paths": [str(scd2_path)],
-                    "valid_from": "valid_from",
-                    "valid_to": "valid_to",
-                    "ignore_columns": ["is_current"],
-                }
-            }
-        }
-    })
+    spec = scd2_spec(write(tmp_path / "scd2.parquet", SCD2))
 
     ver_dir = tmp_path / "ver_idx"
     diskgraph.ingest(users_config(base), str(ver_dir))
@@ -424,9 +396,8 @@ def test_scd2_direct_build_versions_and_materialize_event_tables(tmp_path: Path)
     assert bv_report["status"] == "ok"
     assert bv_report["tables"] == {"users": {"changes": 8, "nodes": 2}}
 
-    ev_out = tmp_path / "ev_out"
     mat = json.loads(
-        diskgraph.materialize_event_tables(users_config(base), spec, str(ev_out))
+        diskgraph.materialize_event_tables(users_config(base), spec, str(tmp_path / "ev_out"))
     )
     assert mat["report"]["status"] == "ok"
     assert mat["report"]["tables"]["users"]["event_table"] == "users__events"
@@ -447,19 +418,7 @@ def test_scd2_overlaps_and_duplicate_valid_from_are_handled(tmp_path: Path, mode
         (2, "bob", 2.0, 2, True, None, T1, None),
         (2, "bobby", 2.0, 2, True, None, T2, None),
     )
-    scd2_path = write(tmp_path / "scd2_overlap.parquet", table)
-    spec = json.dumps({
-        "tables": {
-            "users": {
-                "scd2": {
-                    "paths": [str(scd2_path)],
-                    "valid_from": "valid_from",
-                    "valid_to": "valid_to",
-                    "ignore_columns": ["is_current"],
-                }
-            }
-        }
-    })
+    spec = scd2_spec(write(tmp_path / "scd2_overlap.parquet", table))
     idx = tmp_path / f"overlap_{mode}"
     diskgraph.ingest_with_history(users_config(base), spec, str(idx), mode=mode)
     engine = diskgraph.SamplerEngine(str(idx))
@@ -477,7 +436,10 @@ def test_mixed_per_table_history_kinds_in_one_spec(tmp_path: Path, mode: str):
     )
     items_p = write(
         tmp_path / "items.parquet",
-        pa.table({"id": pa.array([10, 20], pa.int64()), "price": pa.array([25.0, 5.0], pa.float64())}),
+        pa.table({
+            "id": pa.array([10, 20], pa.int64()),
+            "price": pa.array([25.0, 5.0], pa.float64()),
+        }),
     )
     stores_p = write(
         tmp_path / "stores.parquet",
@@ -512,37 +474,25 @@ def test_mixed_per_table_history_kinds_in_one_spec(tmp_path: Path, mode: str):
         }),
     )
 
+    def _tbl(name: str, path: Path, col: dict) -> dict:
+        return {
+            "name": name,
+            "primary_key": "id",
+            "columns": [{"name": "id", "ingested_dtype": "int64"}, col],
+            "source": {"type": "parquet", "paths": [str(path)]},
+        }
+
     cfg = json.dumps({
         "dataset_name": "mixed",
         "num_shards": 2,
         "tables": [
-            {
-                "name": "users",
-                "primary_key": "id",
-                "columns": [
-                    {"name": "id", "ingested_dtype": "int64"},
-                    {"name": "tier", "ingested_dtype": "string", "semantic_type": "categorical"},
-                ],
-                "source": {"type": "parquet", "paths": [str(users_p)]},
-            },
-            {
-                "name": "items",
-                "primary_key": "id",
-                "columns": [
-                    {"name": "id", "ingested_dtype": "int64"},
-                    {"name": "price", "ingested_dtype": "float64"},
-                ],
-                "source": {"type": "parquet", "paths": [str(items_p)]},
-            },
-            {
-                "name": "stores",
-                "primary_key": "id",
-                "columns": [
-                    {"name": "id", "ingested_dtype": "int64"},
-                    {"name": "region", "ingested_dtype": "string", "semantic_type": "categorical"},
-                ],
-                "source": {"type": "parquet", "paths": [str(stores_p)]},
-            },
+            _tbl("users", users_p, {
+                "name": "tier", "ingested_dtype": "string", "semantic_type": "categorical"
+            }),
+            _tbl("items", items_p, {"name": "price", "ingested_dtype": "float64"}),
+            _tbl("stores", stores_p, {
+                "name": "region", "ingested_dtype": "string", "semantic_type": "categorical"
+            }),
         ],
     })
     spec = json.dumps({
@@ -554,10 +504,8 @@ def test_mixed_per_table_history_kinds_in_one_spec(tmp_path: Path, mode: str):
     })
     idx = tmp_path / f"mixed_{mode}"
     res = json.loads(diskgraph.ingest_with_history(cfg, spec, str(idx), mode=mode))
-    if mode == "versions":
-        assert set(res["versions"]["tables"].keys()) == {"users", "items", "stores"}
-    else:
-        assert set(res["event_tables"]["tables"].keys()) == {"users", "items", "stores"}
+    section = "versions" if mode == "versions" else "event_tables"
+    assert set(res[section]["tables"].keys()) == {"users", "items", "stores"}
 
     engine = diskgraph.SamplerEngine(str(idx))
 
@@ -573,11 +521,10 @@ def test_mixed_per_table_history_kinds_in_one_spec(tmp_path: Path, mode: str):
             batches = [ev["batch"] for ev in events if ev["type"] == "feature"]
             return pa.Table.from_batches(batches).column(col).to_pylist()[0]
         ev_tbl = f"{table}__events"
-        rel = _find_rel(engine, table, ev_tbl)
         feats = _sample_feats(
             engine,
             {table: [nid]},
-            _pit_plan((rel, "reject_plan")),
+            _pit_plan((_find_rel(engine, table, ev_tbl), "reject_plan")),
             {table: [tau]},
             unit=diskgraph.TimeUnit.Seconds,
         )
@@ -598,15 +545,17 @@ def test_mutable_foreign_keys_refused_unless_enabled(tmp_path: Path, kind: str, 
         tmp_path / "groups.parquet",
         pa.table({"id": pa.array([10, 20], pa.int64()), "name": ["Group A", "Group B"]}),
     )
-    tickets_p = write(
-        tmp_path / "tickets.parquet",
-        pa.table({
+
+    def _tickets(group_ids: list[int]) -> pa.Table:
+        return pa.table({
             "id": pa.array([1, 2], pa.int64()),
             "created_at": pa.array([500, 500], pa.timestamp("s")),
-            "assignment_group": pa.array([20, 10], pa.int64()),
+            "assignment_group": pa.array(group_ids, pa.int64()),
             "title": ["t1", "t2"],
-        }),
-    )
+        })
+
+    v1, v2 = _tickets([10, 10]), _tickets([20, 10])
+    tickets_p = write(tmp_path / "tickets.parquet", v2)
     cfg = json.dumps({
         "dataset_name": f"mfk_{kind}_{mode}",
         "num_shards": 2,
@@ -633,50 +582,36 @@ def test_mutable_foreign_keys_refused_unless_enabled(tmp_path: Path, kind: str, 
                 "fkeys": [{
                     "src_column": "assignment_group",
                     "dst_table": "groups",
-                    "reverse": {"time": {"table": "tickets", "column": "created_at", "unit": "s"}},
+                    "reverse": {
+                        "time": {"table": "tickets", "column": "created_at", "unit": "s"}
+                    },
                 }],
                 "source": {"type": "parquet", "paths": [str(tickets_p)]},
             },
         ],
     })
 
-    v1 = pa.table({
-        "id": pa.array([1, 2], pa.int64()),
-        "created_at": pa.array([500, 500], pa.timestamp("s")),
-        "assignment_group": pa.array([10, 10], pa.int64()),
-        "title": ["t1", "t2"],
-    })
-    v2 = pa.table({
-        "id": pa.array([1, 2], pa.int64()),
-        "created_at": pa.array([500, 500], pa.timestamp("s")),
-        "assignment_group": pa.array([20, 10], pa.int64()),
-        "title": ["t1", "t2"],
-    })
     if kind == "snapshots_times":
         s1 = write(tmp_path / "t_s1.parquet", v1)
         s2 = write(tmp_path / "t_s2.parquet", v2)
-        spec = json.dumps({
-            "tables": {
-                "tickets": {
-                    "snapshots": {
-                        "paths": [str(s1), str(s2)],
-                        "times": [
-                            datetime.fromtimestamp(1_000, tz=timezone.utc).isoformat(),
-                            datetime.fromtimestamp(2_000, tz=timezone.utc).isoformat(),
-                        ],
-                    }
-                }
-            }
-        })
+        spec = snapshots_spec(
+            [s1, s2],
+            times=[
+                datetime.fromtimestamp(1_000, tz=timezone.utc),
+                datetime.fromtimestamp(2_000, tz=timezone.utc),
+            ],
+            table="tickets",
+        )
     elif kind == "snapshots_col":
         stacked = pa.concat_tables([
             v1.append_column("snap_ts", pa.array([1_000, 1_000], pa.timestamp("s"))),
             v2.append_column("snap_ts", pa.array([2_000, 2_000], pa.timestamp("s"))),
         ])
-        sp = write(tmp_path / "t_stacked.parquet", stacked)
-        spec = json.dumps({
-            "tables": {"tickets": {"snapshots": {"paths": [str(sp)], "snapshot_time": "snap_ts"}}}
-        })
+        spec = snapshots_spec(
+            [write(tmp_path / "t_stacked.parquet", stacked)],
+            snapshot_time="snap_ts",
+            table="tickets",
+        )
     else:
         scd2_tbl = pa.concat_tables([
             v1.append_column("vf", pa.array([1_000, 1_000], pa.timestamp("s")))
@@ -685,15 +620,22 @@ def test_mutable_foreign_keys_refused_unless_enabled(tmp_path: Path, kind: str, 
               .append_column("vf", pa.array([2_000], pa.timestamp("s")))
               .append_column("vt", pa.array([None], pa.timestamp("s"))),
         ])
-        sp = write(tmp_path / "t_scd2.parquet", scd2_tbl)
-        spec = json.dumps({
-            "tables": {"tickets": {"scd2": {"paths": [str(sp)], "valid_from": "vf", "valid_to": "vt"}}}
-        })
+        spec = scd2_spec(
+            write(tmp_path / "t_scd2.parquet", scd2_tbl),
+            valid_from="vf",
+            valid_to="vt",
+            ignore_columns=None,
+            table="tickets",
+        )
 
-    refused_dir = tmp_path / f"refused_{kind}_{mode}"
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(cfg, spec, str(refused_dir), mode=mode, allow_mutable_fkeys=False)
-    assert FOREIGN_KEY in refusal(err)[0]
+    assert_refused(
+        cfg,
+        spec,
+        tmp_path / f"refused_{kind}_{mode}",
+        FOREIGN_KEY,
+        mode=mode,
+        allow_mutable_fkeys=False,
+    )
 
     ok_dir = tmp_path / f"ok_{kind}_{mode}"
     diskgraph.ingest_with_history(cfg, spec, str(ok_dir), mode=mode, allow_mutable_fkeys=True)
@@ -727,203 +669,97 @@ def test_mutable_foreign_keys_refused_unless_enabled(tmp_path: Path, kind: str, 
 @pytest.mark.parametrize("mode", ["versions", "event_table"])
 def test_refuses_new_row_for_deleted_key_in_snapshots_and_scd2(tmp_path: Path, mode: str):
     # Base table only has key 1; history also references deleted key 2 -> NEW_ROW.
-    base = write(tmp_path / "base.parquet", rows((1, "annie", 1.5, 4, False, at(2))))
-    p1 = write(tmp_path / "s1.parquet", S1)
-    p2 = write(tmp_path / "s2.parquet", S2)
-    p3 = write(tmp_path / "s3.parquet", S3)
-    snap_spec = json.dumps({
-        "tables": {
-            "users": {
-                "snapshots": {
-                    "paths": [str(p1), str(p2), str(p3)],
-                    "times": [T1.isoformat(), T2.isoformat(), T3.isoformat()],
-                }
-            }
-        }
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(base), snap_spec, str(tmp_path / f"snap_nr_{mode}"), mode=mode
-        )
-    assert NEW_ROW in refusal(err)[0]
-
-    scd2_path = write(tmp_path / "scd2.parquet", SCD2)
-    scd2_spec = json.dumps({
-        "tables": {
-            "users": {
-                "scd2": {
-                    "paths": [str(scd2_path)],
-                    "valid_from": "valid_from",
-                    "valid_to": "valid_to",
-                    "ignore_columns": ["is_current"],
-                }
-            }
-        }
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(base), scd2_spec, str(tmp_path / f"scd2_nr_{mode}"), mode=mode
-        )
-    assert NEW_ROW in refusal(err)[0]
+    cfg = users_config(write(tmp_path / "base.parquet", rows((1, "annie", 1.5, 4, False, at(2)))))
+    paths = [write(tmp_path / f"s{i}.parquet", tbl) for i, tbl in enumerate((S1, S2, S3), 1)]
+    assert_refused(
+        cfg, snapshots_spec(paths, times=[T1, T2, T3]), tmp_path / f"snap_nr_{mode}", NEW_ROW,
+        mode=mode,
+    )
+    assert_refused(
+        cfg, scd2_spec(write(tmp_path / "scd2.parquet", SCD2)), tmp_path / f"scd2_nr_{mode}",
+        NEW_ROW, mode=mode,
+    )
 
 
 @pytest.mark.parametrize("mode", ["versions", "event_table"])
 def test_refuses_last_value_mismatch_in_snapshots_and_scd2(tmp_path: Path, mode: str):
     # Base has "wrong_name" for key 1 while latest snapshot / scd2 has "annie".
-    bad_base = write(
+    cfg = users_config(write(
         tmp_path / "bad_base.parquet",
         rows((1, "wrong_name", 1.5, 4, False, at(2)), (2, "bob", 1e-50, 2, True, at(3))),
+    ))
+    snap = snapshots_spec(
+        [write(tmp_path / "s1.parquet", S1), write(tmp_path / "s3.parquet", S3)],
+        times=[T1, T3],
     )
-    p1 = write(tmp_path / "s1.parquet", S1)
-    p3 = write(tmp_path / "s3.parquet", S3)
-    snap_spec = json.dumps({
-        "tables": {
-            "users": {
-                "snapshots": {
-                    "paths": [str(p1), str(p3)],
-                    "times": [T1.isoformat(), T3.isoformat()],
-                }
-            }
-        }
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(bad_base), snap_spec, str(tmp_path / f"snap_lmm_{mode}"), mode=mode
-        )
-    assert LAST_VALUE_MISMATCH in refusal(err)[0]
-
-    scd2_path = write(tmp_path / "scd2.parquet", SCD2)
-    scd2_spec = json.dumps({
-        "tables": {
-            "users": {
-                "scd2": {
-                    "paths": [str(scd2_path)],
-                    "valid_from": "valid_from",
-                    "valid_to": "valid_to",
-                    "ignore_columns": ["is_current"],
-                }
-            }
-        }
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(bad_base), scd2_spec, str(tmp_path / f"scd2_lmm_{mode}"), mode=mode
-        )
-    assert LAST_VALUE_MISMATCH in refusal(err)[0]
+    assert_refused(cfg, snap, tmp_path / f"snap_lmm_{mode}", LAST_VALUE_MISMATCH, mode=mode)
+    assert_refused(
+        cfg, scd2_spec(write(tmp_path / "scd2.parquet", SCD2)), tmp_path / f"scd2_lmm_{mode}",
+        LAST_VALUE_MISMATCH, mode=mode,
+    )
 
 
 @pytest.mark.parametrize("mode", ["versions", "event_table"])
 def test_refuses_timeline_gaps_deletes_duplicates_and_schema_mismatches(tmp_path: Path, mode: str):
-    base = write(tmp_path / "base.parquet", S3)
+    cfg = users_config(write(tmp_path / "base.parquet", S3))
 
     # 1. Key comes back after disappearing in an intermediate snapshot -> END_TIME.
-    p_a = write(tmp_path / "reappear_a.parquet", rows((1, "ann", 1.5, 1, True, at(1))))
-    p_b = write(tmp_path / "reappear_b.parquet", rows((2, "bob", 1e300, 2, False, at(3))))
-    p_c = write(tmp_path / "reappear_c.parquet", S3)
-    reappear_spec = json.dumps({
-        "tables": {
-            "users": {
-                "snapshots": {
-                    "paths": [str(p_a), str(p_b), str(p_c)],
-                    "times": [T1.isoformat(), T2.isoformat(), T3.isoformat()],
-                }
-            }
-        }
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(base), reappear_spec, str(tmp_path / f"reappear_{mode}"), mode=mode
-        )
-    assert END_TIME in refusal(err)[0]
+    reappear = snapshots_spec(
+        [
+            write(tmp_path / "reappear_a.parquet", rows((1, "ann", 1.5, 1, True, at(1)))),
+            write(tmp_path / "reappear_b.parquet", rows((2, "bob", 1e300, 2, False, at(3)))),
+            write(tmp_path / "reappear_c.parquet", S3),
+        ],
+        times=[T1, T2, T3],
+    )
+    assert_refused(cfg, reappear, tmp_path / f"reappear_{mode}", END_TIME, mode=mode)
 
     # 2. Key present in older snapshot but missing from latest snapshot -> END_TIME.
-    p_last_missing = write(
-        tmp_path / "last_missing.parquet", rows((1, "annie", 1.5, 4, False, at(2)))
+    missing_latest = snapshots_spec(
+        [
+            write(tmp_path / "s1_m.parquet", S1),
+            write(tmp_path / "last_missing.parquet", rows((1, "annie", 1.5, 4, False, at(2)))),
+        ],
+        times=[T1, T3],
     )
-    missing_latest_spec = json.dumps({
-        "tables": {
-            "users": {
-                "snapshots": {
-                    "paths": [str(write(tmp_path / "s1_m.parquet", S1)), str(p_last_missing)],
-                    "times": [T1.isoformat(), T3.isoformat()],
-                }
-            }
-        }
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(base),
-            missing_latest_spec,
-            str(tmp_path / f"missing_latest_{mode}"),
-            mode=mode,
-        )
-    assert END_TIME in refusal(err)[0]
+    assert_refused(cfg, missing_latest, tmp_path / f"missing_latest_{mode}", END_TIME, mode=mode)
 
     # 3. Gap between two SCD2 versions -> END_TIME.
     gap_tbl = scd2(
         (1, "ann", 1.5, 1, True, at(1), T1, T2),
         (1, "annie", 1.5, 4, False, at(2), T3, None),
     )
-    gap_path = write(tmp_path / "scd2_gap.parquet", gap_tbl)
-    gap_spec = json.dumps({
-        "tables": {
-            "users": {
-                "scd2": {
-                    "paths": [str(gap_path)],
-                    "valid_from": "valid_from",
-                    "valid_to": "valid_to",
-                    "ignore_columns": ["is_current"],
-                }
-            }
-        }
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(base), gap_spec, str(tmp_path / f"gap_{mode}"), mode=mode
-        )
-    assert END_TIME in refusal(err)[0]
+    assert_refused(
+        cfg, scd2_spec(write(tmp_path / "scd2_gap.parquet", gap_tbl)),
+        tmp_path / f"gap_{mode}", END_TIME, mode=mode,
+    )
 
     # 4. Duplicate key in a single snapshot -> DUPLICATE_CELL_TIME.
     dup_tbl = rows(
         (1, "ann", 1.5, 1, True, at(1)),
         (1, "annie", 1.5, 4, False, at(2)),
     )
-    dup_path = write(tmp_path / "dup.parquet", dup_tbl)
-    dup_spec = json.dumps({
-        "tables": {"users": {"snapshots": {"paths": [str(dup_path)], "times": [T3.isoformat()]}}}
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(base), dup_spec, str(tmp_path / f"dup_{mode}"), mode=mode
-        )
-    assert DUPLICATE_CELL_TIME in refusal(err)[0]
+    assert_refused(
+        cfg, snapshots_spec([write(tmp_path / "dup.parquet", dup_tbl)], times=[T3]),
+        tmp_path / f"dup_{mode}", DUPLICATE_CELL_TIME, mode=mode,
+    )
 
     # 5. Unexpected extra column not in ignore_columns -> NEW_COLUMN.
     extra_path = write(
         tmp_path / "extra.parquet",
         S3.append_column("unexpected", pa.array([1, 2], pa.int64())),
     )
-    extra_spec = json.dumps({
-        "tables": {"users": {"snapshots": {"paths": [str(extra_path)], "times": [T3.isoformat()]}}}
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(base), extra_spec, str(tmp_path / f"extra_{mode}"), mode=mode
-        )
-    assert NEW_COLUMN in refusal(err)[0]
+    assert_refused(
+        cfg, snapshots_spec([extra_path], times=[T3]),
+        tmp_path / f"extra_{mode}", NEW_COLUMN, mode=mode,
+    )
 
     # 6. Missing base column in snapshot -> COLUMN_MISMATCH.
     missing_col_path = write(tmp_path / "missing_col.parquet", S3.drop_columns(["count"]))
-    missing_col_spec = json.dumps({
-        "tables": {
-            "users": {"snapshots": {"paths": [str(missing_col_path)], "times": [T3.isoformat()]}}
-        }
-    })
-    with pytest.raises(diskgraph.DiskgraphDataError) as err:
-        diskgraph.ingest_with_history(
-            users_config(base), missing_col_spec, str(tmp_path / f"missing_col_{mode}"), mode=mode
-        )
-    assert COLUMN_MISMATCH in refusal(err)[0]
+    assert_refused(
+        cfg, snapshots_spec([missing_col_path], times=[T3]),
+        tmp_path / f"missing_col_{mode}", COLUMN_MISMATCH, mode=mode,
+    )
 
 
 @pytest.mark.parametrize(
@@ -931,18 +767,31 @@ def test_refuses_timeline_gaps_deletes_duplicates_and_schema_mismatches(tmp_path
     [
         ({"snapshots": {"paths": ["a.parquet"], "times": []}}, "one time per path"),
         (
-            {"snapshots": {"paths": ["a.parquet", "b.parquet"], "times": [T1.isoformat(), T1.isoformat()]}},
+            {
+                "snapshots": {
+                    "paths": ["a.parquet", "b.parquet"],
+                    "times": [T1.isoformat(), T1.isoformat()],
+                }
+            },
             "duplicate timestamp",
         ),
         (
-            {"snapshots": {"paths": ["a.parquet"], "snapshot_time": "ts", "times": [T1.isoformat()]}},
+            {
+                "snapshots": {
+                    "paths": ["a.parquet"],
+                    "snapshot_time": "ts",
+                    "times": [T1.isoformat()],
+                }
+            },
             "not both",
         ),
         ({"snapshots": {"paths": ["a.parquet"]}}, "either 'snapshot_time' or 'times'"),
         ({"scd2": {"paths": ["a.parquet"], "valid_from": "vf", "valid_to": "vf"}}, "distinct"),
     ],
 )
-def test_invalid_snapshot_or_scd2_specs_raise_config_error(tmp_path: Path, bad_table_spec: dict, match: str):
+def test_invalid_snapshot_or_scd2_specs_raise_config_error(
+    tmp_path: Path, bad_table_spec: dict, match: str
+):
     base = write(tmp_path / "base.parquet", S3)
     spec = json.dumps({"tables": {"users": bad_table_spec}})
     with pytest.raises(diskgraph.DiskgraphConfigError, match=match):
