@@ -8,7 +8,7 @@ use crate::builder::{
 };
 use crate::layout::{
     OffsetFileHeader, RelationLayout, RelationSegment, EDGES_FILENAME, FEATURES_FILENAME,
-    LAYOUT_VERSION, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
+    FEATURE_OFFSETS_FILENAME, LAYOUT_VERSION, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
 };
 use crate::pkmap::{self, Key, PkHashTable};
 use crate::reader::ShardReader;
@@ -56,6 +56,8 @@ struct IndexShardCommit {
     edges_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     features_len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feature_offsets_len: Option<u64>,
     build_stats_len: u64,
 }
 
@@ -758,6 +760,9 @@ fn commit_shard_output(
         .try_exists()?
         .then(|| sync_file_len(&features_path))
         .transpose()?;
+    let feature_offsets_len = features_len
+        .map(|_| sync_file_len(&output_dir.join(FEATURE_OFFSETS_FILENAME)))
+        .transpose()?;
     let build_stats_path = output_dir.join("build_stats.json");
     let build_stats_len = sync_file_len(&build_stats_path)?;
     let report = fs::File::open(&build_stats_path)?;
@@ -772,6 +777,7 @@ fn commit_shard_output(
         offsets_len,
         edges_len,
         features_len,
+        feature_offsets_len,
         build_stats_len,
     };
     validate_committed_shard_files(output_dir, &commit)?;
@@ -781,7 +787,10 @@ fn commit_shard_output(
 fn validate_committed_shard_files(output_dir: &Path, commit: &IndexShardCommit) -> Result<()> {
     ensure_plain_directory(output_dir, "committed node shard")?;
     ensure!(
-        commit.features_len.is_some() == output_dir.join(FEATURES_FILENAME).try_exists()?,
+        commit.features_len.is_some() == output_dir.join(FEATURES_FILENAME).try_exists()?
+            && commit.features_len.is_some() == commit.feature_offsets_len.is_some()
+            && commit.feature_offsets_len.is_some()
+                == output_dir.join(FEATURE_OFFSETS_FILENAME).try_exists()?,
         "feature file and committed layout disagree for {}",
         output_dir.display()
     );
@@ -792,7 +801,11 @@ fn validate_committed_shard_files(output_dir: &Path, commit: &IndexShardCommit) 
     ]
     .into_iter()
     .chain(commit.features_len.map(|len| (FEATURES_FILENAME, len)))
-    {
+    .chain(
+        commit
+            .feature_offsets_len
+            .map(|len| (FEATURE_OFFSETS_FILENAME, len)),
+    ) {
         let path = output_dir.join(name);
         let metadata = fs::symlink_metadata(&path)
             .with_context(|| format!("stat committed shard file {}", path.display()))?;
@@ -2186,6 +2199,7 @@ mod scratch_cleanup_tests {
         .unwrap();
         fs::write(output.join(EDGES_FILENAME), b"").unwrap();
         fs::write(output.join("build_stats.json"), b"{}").unwrap();
+        fs::write(output.join(FEATURE_OFFSETS_FILENAME), b"").unwrap();
         let features = output.join(FEATURES_FILENAME);
         fs::write(&features, b"row").unwrap();
         let marker = index_shard_commit_path(root.path(), "users", "shard-00000");
@@ -2199,6 +2213,9 @@ mod scratch_cleanup_tests {
         )
         .unwrap();
         assert!(shard_output_is_committed(&output, &marker, None, Some(1)).unwrap());
+        fs::write(output.join(FEATURE_OFFSETS_FILENAME), b"extra").unwrap();
+        assert!(shard_output_is_committed(&output, &marker, None, Some(1)).is_err());
+        fs::write(output.join(FEATURE_OFFSETS_FILENAME), b"").unwrap();
         fs::write(&features, b"ro").unwrap();
         assert!(shard_output_is_committed(&output, &marker, None, Some(1)).is_err());
         fs::remove_file(&features).unwrap();

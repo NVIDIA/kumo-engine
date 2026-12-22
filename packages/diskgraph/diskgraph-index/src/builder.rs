@@ -4,7 +4,7 @@
 
 use crate::layout::{
     NodeEdgeStats, OffsetFileHeader, RelationLayout, DELTA_CHUNK, EDGES_FILENAME,
-    FEATURES_FILENAME, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
+    FEATURES_FILENAME, FEATURE_OFFSETS_FILENAME, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
 };
 use crate::streaming::EdgeShardInput;
 use crate::truncate::truncate_count_vector;
@@ -728,7 +728,8 @@ pub(crate) fn split_requested() -> Result<bool> {
 
 /// Consumes aligned node and edge shards in a single pass.
 /// - features.bin (split only): packed node data in the same node order
-/// - offsets.bin: delta-encoded offsets into edges.bin and, when split, features.bin
+/// - offsets.bin: shared header and delta-encoded offsets into edges.bin
+/// - feature_offsets.bin (split only): delta-encoded offsets into features.bin
 /// - edges.bin: packed edge payload blobs (relation id + dst id + optional dest_sort_key)
 ///
 /// Entry layout:
@@ -1163,6 +1164,7 @@ pub(crate) fn delta_encode_offsets_into(
 
 struct OffsetChunkWriter {
     pub(crate) writer: BufWriter<File>,
+    feature_writer: Option<BufWriter<File>>,
     chunk_buf: Vec<u64>,
     feature_offsets: Vec<u64>,
     scratch: Vec<u8>,
@@ -1173,8 +1175,18 @@ struct OffsetChunkWriter {
 
 impl OffsetChunkWriter {
     fn try_new(path: &Path, delta_bytes: u8, node_data_len_bytes: u8) -> Result<Self> {
-        // Use a larger buffer to reduce flushes on many small writes.
-        let mut writer = BufWriter::with_capacity(32 * 1024 * 1024, File::create(path)?);
+        // Keep the total buffer budget constant across layouts.
+        let split = node_data_len_bytes == 0;
+        let capacity = (if split { 16 } else { 32 }) * 1024 * 1024;
+        let mut writer = BufWriter::with_capacity(capacity, File::create(path)?);
+        let feature_writer = if split {
+            Some(BufWriter::with_capacity(
+                capacity,
+                File::create(path.with_file_name(FEATURE_OFFSETS_FILENAME))?,
+            ))
+        } else {
+            None
+        };
         let header_len =
             bincode::serialized_size(&OffsetFileHeader::new(0, 0)).unwrap_or(32) as usize;
         let mut scratch = vec![0; header_len];
@@ -1182,6 +1194,7 @@ impl OffsetChunkWriter {
         scratch.clear();
         Ok(Self {
             writer,
+            feature_writer,
             chunk_buf: Vec::with_capacity(DELTA_CHUNK),
             feature_offsets: Vec::new(),
             scratch,
@@ -1209,11 +1222,13 @@ impl OffsetChunkWriter {
         }
         self.scratch.clear();
         delta_encode_offsets_into(&self.chunk_buf, &mut self.scratch, self.delta_bytes)?;
-        if !self.feature_offsets.is_empty() {
+        self.writer.write_all(&self.scratch)?;
+        if let Some(writer) = &mut self.feature_writer {
+            self.scratch.clear();
             delta_encode_offsets_into(&self.feature_offsets, &mut self.scratch, self.delta_bytes)?;
+            writer.write_all(&self.scratch)?;
             self.feature_offsets.clear();
         }
-        self.writer.write_all(&self.scratch)?;
         self.chunk_buf.clear();
         Ok(())
     }
@@ -1221,6 +1236,9 @@ impl OffsetChunkWriter {
     fn finish(mut self, node_count: u64, edge_count: u64) -> Result<u64> {
         self.flush_chunk()?;
         self.writer.flush()?;
+        if let Some(writer) = &mut self.feature_writer {
+            writer.flush()?;
+        }
         let mut header = OffsetFileHeader::new(node_count, self.total_offsets);
         header.delta_bytes = self.delta_bytes;
         header.node_data_len_bytes = self.node_data_len_bytes;

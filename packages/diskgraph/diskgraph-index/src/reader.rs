@@ -4,9 +4,10 @@
 
 use crate::layout::{
     EdgeListView, OffsetFileHeader, RelationLayout, RelationSegment, DELTA_CHUNK, EDGES_FILENAME,
-    FEATURES_FILENAME, LAYOUT_VERSION, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
+    FEATURES_FILENAME, FEATURE_OFFSETS_FILENAME, LAYOUT_VERSION, OFFSETS_FILENAME,
+    SPLIT_LAYOUT_VERSION,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use diskgraph_core::errors::DiskgraphError;
 #[cfg(unix)]
 use libc::madvise;
@@ -14,6 +15,11 @@ use memmap2::Mmap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
+
+struct SplitFeatures {
+    offsets: Mmap,
+    data: Mmap,
+}
 
 #[derive(Clone, Copy)]
 enum SplitStream {
@@ -26,7 +32,7 @@ enum SplitStream {
 pub struct ShardReader {
     offsets_mmap: Mmap,
     edges: Mmap,
-    features: Option<Mmap>,
+    features: Option<SplitFeatures>,
     header: OffsetFileHeader,
     header_len: usize,
     layouts: Arc<Vec<RelationLayout>>,
@@ -81,10 +87,25 @@ impl ShardReader {
                     DiskgraphError::InvalidMetadata("invalid split offsets header".into()).into(),
                 );
             }
+            let file = File::open(dir.join(FEATURE_OFFSETS_FILENAME)).with_context(|| {
+                format!(
+                    "cannot open {FEATURE_OFFSETS_FILENAME} in {}. Rebuild split indexes created with paired offsets",
+                    dir.display()
+                )
+            })?;
+            let row_offsets = unsafe { Mmap::map(&file)? };
+            if row_offsets.len() != offsets.len() - header_len {
+                return Err(
+                    DiskgraphError::InvalidMetadata("split offset length mismatch".into()).into(),
+                );
+            }
             let file = File::open(dir.join(FEATURES_FILENAME))?;
             let data = unsafe { Mmap::map(&file)? };
             advise_random(&data);
-            Some(data)
+            Some(SplitFeatures {
+                offsets: row_offsets,
+                data,
+            })
         } else {
             None
         };
@@ -112,9 +133,9 @@ impl ShardReader {
             edge_count,
             has_node_data,
         };
-        if let Some(data) = &reader.features {
+        if let Some(features) = &reader.features {
             if reader.split_offset(header.nodes, SplitStream::Topology)? != reader.edges.len()
-                || reader.split_offset(header.nodes, SplitStream::Features)? != data.len()
+                || reader.split_offset(header.nodes, SplitStream::Features)? != features.data.len()
             {
                 return Err(
                     DiskgraphError::InvalidMetadata("split shard size mismatch".into()).into(),
@@ -138,6 +159,7 @@ impl ShardReader {
 
     pub fn offsets_len(&self) -> u64 {
         self.offsets_mmap.len() as u64
+            + self.features.as_ref().map_or(0, |f| f.offsets.len() as u64)
     }
 
     pub fn edges_len(&self) -> u64 {
@@ -146,21 +168,15 @@ impl ShardReader {
 
     /// Total mapped payload, including node data in either layout.
     pub fn data_len(&self) -> u64 {
-        self.edges_len() + self.features.as_ref().map_or(0, |data| data.len() as u64)
+        self.edges_len() + self.features.as_ref().map_or(0, |f| f.data.len() as u64)
     }
 
-    /// Split shards store two ordinary delta chunks side by side, including
-    /// the final (possibly short) pair. Both are indexed by the same local ID.
     fn split_offset(&self, idx: u64, stream: SplitStream) -> Result<usize> {
-        let width = self.header.delta_bytes;
-        let chunk = idx as usize / DELTA_CHUNK;
-        let within = idx % DELTA_CHUNK as u64;
-        let mut start = self.header_len + 2 * chunk * chunk_bytes(DELTA_CHUNK, width);
-        if matches!(stream, SplitStream::Features) {
-            let count = (self.header.total_offsets as usize - chunk * DELTA_CHUNK).min(DELTA_CHUNK);
-            start += chunk_bytes(count, width);
-        }
-        Ok(decode_offset(&self.offsets_mmap, width, start, within)? as usize)
+        let (offsets, start) = match stream {
+            SplitStream::Topology => (&self.offsets_mmap, self.header_len),
+            SplitStream::Features => (&self.features.as_ref().expect("split shard").offsets, 0),
+        };
+        Ok(decode_offset(offsets, self.header.delta_bytes, start, idx)? as usize)
     }
 
     fn split_slice<'a>(
@@ -188,7 +204,7 @@ impl ShardReader {
         if let Some(features) = &self.features {
             self.check_node(node_idx)?;
             return self
-                .split_slice(node_idx, SplitStream::Features, features)
+                .split_slice(node_idx, SplitStream::Features, &features.data)
                 .map(Some);
         }
         Ok(self.edges_for_node(node_idx)?.node_data()?)
@@ -209,7 +225,7 @@ impl ShardReader {
         if let Some(features) = &self.features {
             let raw = self.split_slice(node_idx, SplitStream::Topology, &self.edges)?;
             let split_data = if include_features {
-                Some(self.split_slice(node_idx, SplitStream::Features, features)?)
+                Some(self.split_slice(node_idx, SplitStream::Features, &features.data)?)
             } else {
                 None
             };

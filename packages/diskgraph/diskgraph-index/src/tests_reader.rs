@@ -5,7 +5,7 @@
 use crate::builder::delta_encode_offsets_into;
 use crate::layout::{
     OffsetFileHeader, RelationLayout, DELTA_CHUNK, EDGES_FILENAME, FEATURES_FILENAME,
-    OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
+    FEATURE_OFFSETS_FILENAME, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
 };
 use crate::reader::{decode_offset, ShardReader};
 use std::sync::Arc;
@@ -175,11 +175,11 @@ fn split_reader_rejects_one_byte_deltas() {
     header.delta_bytes = 1;
     let mut bytes = bincode::serialize(&header).unwrap();
     // Each stream starts at zero and contains a single one-byte record.
-    for _ in 0..2 {
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&0u64.to_le_bytes());
-        bytes.push(1);
-    }
+    let start = bytes.len();
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.push(1);
+    std::fs::write(dir.path().join(FEATURE_OFFSETS_FILENAME), &bytes[start..]).unwrap();
     std::fs::write(dir.path().join(OFFSETS_FILENAME), bytes).unwrap();
     std::fs::write(dir.path().join(EDGES_FILENAME), [0]).unwrap();
     std::fs::write(dir.path().join(FEATURES_FILENAME), [0]).unwrap();
@@ -187,7 +187,7 @@ fn split_reader_rejects_one_byte_deltas() {
 }
 
 #[test]
-fn split_reader_handles_partial_and_full_chunk_pairs() {
+fn split_reader_handles_partial_and_full_chunks() {
     let layouts = Arc::new(vec![RelationLayout {
         relation_id: 0,
         dst_bits: 8,
@@ -204,12 +204,13 @@ fn split_reader_handles_partial_and_full_chunk_pairs() {
             header.node_data_len_bytes = 0;
             header.delta_bytes = width;
             let mut bytes = bincode::serialize(&header).unwrap();
+            let mut feature_offsets = Vec::new();
             let positions: Vec<_> = (0..=n).collect();
             for chunk in positions.chunks(DELTA_CHUNK) {
                 let edges: Vec<_> = chunk.iter().map(|i| 2 * i).collect();
                 delta_encode_offsets_into(&edges, &mut bytes, width).unwrap();
                 let rows: Vec<_> = chunk.iter().map(|i| i / 2).collect();
-                delta_encode_offsets_into(&rows, &mut bytes, width).unwrap();
+                delta_encode_offsets_into(&rows, &mut feature_offsets, width).unwrap();
             }
             std::fs::write(dir.path().join(OFFSETS_FILENAME), bytes).unwrap();
             std::fs::write(
@@ -219,8 +220,16 @@ fn split_reader_handles_partial_and_full_chunk_pairs() {
             .unwrap();
             let features = dir.path().join(FEATURES_FILENAME);
             let open = || ShardReader::open(dir.path(), layouts.clone(), true);
+            let path = dir.path().join(FEATURE_OFFSETS_FILENAME);
+            std::fs::write(&path, &feature_offsets).unwrap();
             assert!(open().is_err());
             std::fs::write(&features, (0..(n / 2) as u8).collect::<Vec<_>>()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let err = open().err().expect("missing feature offsets");
+            assert!(err.to_string().contains(FEATURE_OFFSETS_FILENAME));
+            std::fs::write(&path, &feature_offsets[1..]).unwrap();
+            assert!(open().is_err());
+            std::fs::write(&path, &feature_offsets).unwrap();
             let reader = open().unwrap();
             for i in 0..n {
                 let view = reader.edges_for_node(i).unwrap();
@@ -249,24 +258,29 @@ fn split_reader_handles_partial_and_full_chunk_pairs() {
 
 #[test]
 fn split_reads_decode_only_the_requested_offsets() {
-    // Keep the final pair intact so open can validate both file lengths.
+    // Keep the final chunks intact so open can validate both file lengths.
     for bad_stream in 0..2 {
         let dir = tempfile::tempdir().unwrap();
         let mut header = OffsetFileHeader::new(64, 65);
         header.version = SPLIT_LAYOUT_VERSION;
         header.node_data_len_bytes = 0;
-        let mut bytes = bincode::serialize(&header).unwrap();
-        for stream in 0..2 {
+        for (stream, name) in [OFFSETS_FILENAME, FEATURE_OFFSETS_FILENAME]
+            .iter()
+            .enumerate()
+        {
+            let mut bytes = if stream == 0 {
+                bincode::serialize(&header).unwrap()
+            } else {
+                Vec::new()
+            };
             let start = bytes.len();
             delta_encode_offsets_into(&[0; DELTA_CHUNK], &mut bytes, 2).unwrap();
             if stream == bad_stream {
                 bytes[start..start + 2].fill(0); // Invalid offset count.
             }
-        }
-        for _ in 0..2 {
             delta_encode_offsets_into(&[0], &mut bytes, 2).unwrap();
+            std::fs::write(dir.path().join(name), bytes).unwrap();
         }
-        std::fs::write(dir.path().join(OFFSETS_FILENAME), bytes).unwrap();
         std::fs::write(dir.path().join(EDGES_FILENAME), []).unwrap();
         std::fs::write(dir.path().join(FEATURES_FILENAME), []).unwrap();
         let reader = ShardReader::open(dir.path(), Arc::new(Vec::new()), true).unwrap();

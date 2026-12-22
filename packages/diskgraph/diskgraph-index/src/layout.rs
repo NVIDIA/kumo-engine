@@ -15,12 +15,14 @@ use serde::{Deserialize, Serialize};
 /// v3: compact count varints (1–2 bytes, capped at 10k per relation per node).
 /// v2: zero-edge nodes write no counts or data; offsets may repeat (delta 0).
 pub const LAYOUT_VERSION: u32 = 4;
-/// v5 pairs each edge-offset chunk with a feature-offset chunk in the same file.
+/// v5 stores each offset stream separately. The header in
+/// offsets.bin describes both streams, which share a chunk size and width.
 /// RowPack bytes live in features.bin, with no in-record length prefix.
 pub const SPLIT_LAYOUT_VERSION: u32 = 5;
 
 /// Filename conventions for artifacts emitted per shard.
 pub const OFFSETS_FILENAME: &str = "offsets.bin";
+pub const FEATURE_OFFSETS_FILENAME: &str = "feature_offsets.bin";
 pub const EDGES_FILENAME: &str = "edges.bin";
 pub const FEATURES_FILENAME: &str = "features.bin";
 
@@ -36,7 +38,7 @@ pub struct OffsetFileHeader {
     pub delta_chunk: u16,
     /// Offsets refer to byte positions in the edge blob.
     pub edge_blob_word_size: u16,
-    /// Number of bytes per delta in offsets.bin (2, 3, or 4).
+    /// Number of bytes per delta in each offset stream (2, 3, or 4).
     pub delta_bytes: u8,
     /// Width of node_data_len in edges.bin (2, 3, or 4). Zero for split shards.
     pub node_data_len_bytes: u8,

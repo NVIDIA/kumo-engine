@@ -59,7 +59,10 @@ def test_fetch_features_across_offset_chunks(
     [offsets] = list(index.rglob("offsets.bin"))
     split = layout == "split"
     assert offsets.with_name("features.bin").is_file() == split
-    assert offsets.read_bytes()[24] == delta_bytes
+    assert offsets.with_name("feature_offsets.bin").is_file() == split
+    header = offsets.read_bytes()
+    assert int.from_bytes(header[:4], "little") == (5 if split else 4)
+    assert header[24] == delta_bytes
 
     # Readers discover the layout even when the process would build the other one.
     monkeypatch.setenv("DISKGRAPH_INDEX_LAYOUT", "fused" if split else "split")
