@@ -131,10 +131,12 @@ Set `DISKGRAPH_INDEX_LAYOUT=split` during ingestion to write topology to
 the same node IDs and share `offsets.bin`. Shards without node data keep the
 ordinary layout. The default (`fused`) stores both payloads in `edges.bin`.
 
-Readers detect the layout per shard. Existing indexes stay readable and
-unchanged. To try the split format, build a new index and use a reader
-that supports version 5. Keep the layout setting consistent when resuming
-an interrupted build. The setting also applies to newly built task indexes.
+Readers use the version in each shard's `offsets.bin` header. They accept
+version 4 (fused) and version 5 (split) and reject unknown versions.
+Existing v4 indexes need no migration. To try split storage, build a new
+index and use a reader that supports v5. Keep the layout setting consistent
+when resuming an interrupted build. Newly built task indexes use the same
+setting and can have a different layout from the base graph.
 
 ### 5) Explore (and optionally benchmark)
 

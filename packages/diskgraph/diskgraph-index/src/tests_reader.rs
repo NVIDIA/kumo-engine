@@ -151,6 +151,22 @@ fn truncated_offsets_fail_on_the_same_indices_as_legacy() {
 }
 
 #[test]
+fn unknown_layout_cannot_fall_back_to_fused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut bytes, mut header, header_len) = offsets_file(&[0, 3], 2);
+    header.version = 99;
+    bincode::serialize_into(&mut bytes[..header_len], &header).unwrap();
+    std::fs::write(dir.path().join(OFFSETS_FILENAME), bytes).unwrap();
+    std::fs::write(dir.path().join(EDGES_FILENAME), [1, 0, 42]).unwrap();
+    let err = ShardReader::open(dir.path(), Arc::new(Vec::new()), true)
+        .err()
+        .expect("unknown layout must be rejected before reading rows");
+    assert!(err
+        .to_string()
+        .contains("unsupported offsets layout version 99"));
+}
+
+#[test]
 fn split_reader_rejects_one_byte_deltas() {
     let dir = tempfile::tempdir().unwrap();
     let mut header = OffsetFileHeader::new(1, 2);

@@ -4,7 +4,7 @@
 
 use crate::layout::{
     EdgeListView, OffsetFileHeader, RelationLayout, RelationSegment, DELTA_CHUNK, EDGES_FILENAME,
-    FEATURES_FILENAME, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
+    FEATURES_FILENAME, LAYOUT_VERSION, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
 };
 use anyhow::Result;
 use diskgraph_core::errors::DiskgraphError;
@@ -55,7 +55,16 @@ impl ShardReader {
         }
         let header: OffsetFileHeader = bincode::deserialize(&offsets[..header_len])
             .map_err(|_| DiskgraphError::InvalidMetadata("invalid offsets header".into()))?;
-        let split = header.version == SPLIT_LAYOUT_VERSION;
+        let split = match header.version {
+            LAYOUT_VERSION => false,
+            SPLIT_LAYOUT_VERSION => true,
+            version => {
+                return Err(DiskgraphError::InvalidMetadata(format!(
+                    "unsupported offsets layout version {version}, expected {LAYOUT_VERSION} or {SPLIT_LAYOUT_VERSION}"
+                ))
+                .into());
+            }
+        };
         if !matches!(header.delta_bytes, 2..=4) {
             return Err(
                 DiskgraphError::InvalidMetadata("offset delta width invalid".into()).into(),
