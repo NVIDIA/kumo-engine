@@ -47,7 +47,6 @@ from kumo.engine.pquery.prediction_table import PredictionTable
 from kumo.engine.pquery.training_table import TrainingTable
 
 logger = logging.getLogger(__name__)
-_READY_LOG_INTERVAL = 60.0
 
 
 def prediction_runtime(
@@ -246,46 +245,6 @@ def _stop_samplers(actors: Sequence[SamplerActor]) -> None:
             time.sleep(0.05)
 
 
-def _wait_ready(replicas: Sequence[SamplerActor], timeout: float | None) -> None:
-    """Wait for every sampler to open, logging progress while restores run.
-
-    Args:
-        replicas: Samplers whose node-local artifacts are being restored.
-        timeout: Seconds before failing, or None to wait without a limit.
-
-    Raises:
-        ray.exceptions.GetTimeoutError: Samplers were not ready within timeout.
-        ray.exceptions.RayError: A sampler failed to start.
-    """
-    ray = get_ray()
-    started = time.monotonic()
-    next_log = started + _READY_LOG_INTERVAL
-    pending = [actor.ready.remote() for actor in replicas]
-    total = len(pending)
-    while pending:
-        now = time.monotonic()
-        wait = max(0.0, next_log - now)
-        if timeout is not None:
-            remaining = timeout - (now - started)
-            if remaining <= 0:
-                raise ray.exceptions.GetTimeoutError(
-                    f"{len(pending)} of {total} samplers were not ready "
-                    f"after {timeout:g} s."
-                )
-            wait = min(wait, remaining)
-        done, pending = ray.wait(pending, num_returns=1, timeout=wait)
-        ray.get(done)
-        if pending and time.monotonic() >= next_log:
-            logger.info(
-                "%d of %d samplers ready after %.0f s",
-                total - len(pending),
-                total,
-                time.monotonic() - started,
-            )
-            next_log += _READY_LOG_INTERVAL
-    logger.info("%d samplers ready after %.0f s", total, time.monotonic() - started)
-
-
 def _stop_producer_sampling(cluster: ComputeCluster, producer: Any, owner: str) -> None:
     """Release owned producer state, retiring an uncertain producer for recovery.
 
@@ -387,7 +346,10 @@ def sampling_context(
                 )
                 actors.append(actor)
                 replicas.append(actor)
-        _wait_ready(replicas, cluster.config.startup_timeout)
+        ray.get(
+            [actor.ready.remote() for actor in replicas],
+            timeout=cluster.config.startup_timeout,
+        )
         datamodule.shutdown_dataloader_workers()
         datamodule.sampling_backend = RayBackendConfig(
             tuple(replicas),
