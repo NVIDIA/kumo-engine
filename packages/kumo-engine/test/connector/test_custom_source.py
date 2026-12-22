@@ -2,6 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pyarrow as pa
@@ -107,3 +108,47 @@ def test_training_validation_rejects_schema_mismatch(tmp_path):
     with pytest.raises(ValueError, match="matching schemas"):
         validate_training_source(tmp_path, _QUERY, _Graph(),
                                  TrainingTableSpec())
+
+
+def test_validation_casts_decimal_entity_keys_to_int64(tmp_path):
+    # Warehouses stage exact-numeric keys as decimals: Snowflake NUMBER(p,0)
+    # as decimal128(38,0), BigQuery NUMERIC as decimal128(38,9).
+    keys = [Decimal(2**62), None, Decimal(-7)]
+    pq.write_table(
+        pa.table({
+            "ENTITY1": pa.array(keys, pa.decimal128(38, 0)),
+            "ENTITY": pa.array(keys, pa.decimal128(38, 0)),
+            "TARGET1": [0, 1, 0],
+        }), tmp_path / "part-0.parquet")
+    pq.write_table(
+        pa.table({
+            "ENTITY1": pa.array([Decimal(3)], pa.decimal128(38, 9)),
+            "ENTITY": pa.array([Decimal(3)], pa.decimal128(38, 0)),
+            "TARGET1": [1],
+        }), tmp_path / "part-1.parquet")
+
+    validate_training_source(tmp_path, _QUERY, _Graph(), TrainingTableSpec())
+
+    first = pq.read_table(tmp_path / "part-0.parquet")
+    assert first.schema.field("ENTITY1").type == pa.int64()
+    assert first["ENTITY1"].to_pylist() == [2**62, None, -7]
+    # `ENTITY` is a feature column spelled like a key; it stays as stored.
+    assert first.schema.field("ENTITY").type == pa.decimal128(38, 0)
+    second = pq.read_table(tmp_path / "part-1.parquet")
+    assert second["ENTITY1"].to_pylist() == [3]
+
+
+@pytest.mark.parametrize("key, dtype", [
+    (Decimal("1.5"), pa.decimal128(9, 1)),
+    (Decimal(2**63), pa.decimal128(38, 0)),
+])
+def test_unrepresentable_decimal_entity_key_is_refused(tmp_path, key, dtype):
+    source = tmp_path / "keys.parquet"
+    stored = pa.table({"ENTITY1": pa.array([Decimal(1), key], dtype)})
+    pq.write_table(stored, source)
+
+    with pytest.raises(ValueError, match="not a whole number in the int64"):
+        validate_prediction_source(source, _QUERY, _Graph())
+
+    assert pq.read_table(source).equals(stored)
+    assert [path.name for path in tmp_path.iterdir()] == ["keys.parquet"]
