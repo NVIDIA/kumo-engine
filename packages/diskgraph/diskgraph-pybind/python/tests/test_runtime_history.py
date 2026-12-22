@@ -6,7 +6,7 @@
 
 import json
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -19,32 +19,26 @@ from diskgraph import (
     RuntimeHistoryTimings,
     RuntimeIndex,
     SamplerEngine,
+    ingest,
 )
 from diskgraph.sampling_options import SamplingOptions
+from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingPlan
 from test_runtime_batch_iterator_e2e import (
     _sampling_plan,
 )
 from test_runtime_batch_iterator_e2e import (
     seed_table_fixture as seed_table_fixture,  # noqa: PLC0414
 )
+from test_stateless_sampling import _assert_equal
 
 
-@pytest.mark.parametrize("batch_size", [1, 3])
-@pytest.mark.parametrize("temporal", [False, True])
-def test_runtime_history_uses_batch_anchors(
-    seed_table_fixture: dict[str, str | int],
-    tmp_path: Path,
-    batch_size: int,
-    temporal: bool,
-) -> None:
-    """Match each history row and merge index to its batch seed and cutoff."""
-    sampler = SamplerEngine(cast(str, seed_table_fixture["parent_root"]))
+def _orders_history_plan(sampler: SamplerEngine) -> dict[str, object]:
     relation = next(
         relation["name"]
         for relation in json.loads(sampler.get_type_mapping())["edge_relations"]
         if relation["src_type"] == "users"
     )
-    plan = {
+    return {
         "frames": [
             {
                 "name": "recent",
@@ -68,6 +62,88 @@ def test_runtime_history_uses_batch_anchors(
         ],
         "aggregates": [{"name": "count", "frame": "recent", "operation": "count"}],
     }
+
+
+@pytest.mark.parametrize("fetch_during_traversal", [False, True])
+def test_graph_and_history_match_across_storage_layouts(
+    seed_table_fixture: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fetch_during_traversal: bool,
+) -> None:
+    """Compare two temporal hops, features and ordered history against fused storage."""
+    manifest = json.loads(Path(seed_table_fixture["manifest_path"]).read_text())
+    manifest["task"] = {"is_temporal": True}
+    fanout = FanoutSpec(4, "temporal_most_recent", "uniform_fallback")
+    options = SamplingOptions(
+        stage="train",
+        entity_node_type="users",
+        batch_size=3,
+        sampling_plan=SamplingPlan(
+            [LayerSpec(default_fanout=fanout) for _ in range(2)]
+        ),
+        fused=fetch_during_traversal,
+    )
+    outputs = {}
+    for graph_layout in ("fused", "split"):
+        parent = tmp_path / graph_layout
+        monkeypatch.setenv("DISKGRAPH_INDEX_LAYOUT", graph_layout)
+        ingest(
+            config_json=json.dumps(seed_table_fixture["parent_config"]),
+            output_dir=str(parent),
+            col_stats=False,
+        )
+        assert any(parent.rglob("features.bin")) == (graph_layout == "split")
+        manifest["graph"]["index_path"] = str(parent)
+
+        for task_layout in ("fused", "split"):
+            task = tmp_path / f"{graph_layout}-{task_layout}"
+            monkeypatch.setenv("DISKGRAPH_INDEX_LAYOUT", task_layout)
+            ingest(
+                config_json=json.dumps(seed_table_fixture["seed_config"]),
+                output_dir=str(task),
+                col_stats=True,
+                parent_index_path=str(parent),
+            )
+            assert any(task.rglob("features.bin")) == (task_layout == "split")
+            manifest["stages"]["train"]["index_path"] = str(task)
+            path = task / "manifest.json"
+            path.write_text(json.dumps(manifest))
+
+            # Readers must infer each layout from its own files.
+            monkeypatch.delenv("DISKGRAPH_INDEX_LAYOUT")
+            sampler = SamplerEngine(str(parent), num_threads=2)
+            index = RuntimeIndex(str(path), rnd_seed=42, num_threads=2)
+            iterator, _ = index.iter(options)
+            history = _orders_history_plan(sampler)
+            iterator.with_history(sampler, "users", json.dumps(history), "[]")
+            outputs[graph_layout, task_layout] = list(iterator)
+
+    expected = outputs.pop(("fused", "fused"))
+    assert len(expected) == 2
+    for batch in expected:
+        counts = batch.graphs["main"].num_sampled_edges_dict
+        assert sorted(e.counts.to_pylist() for e in counts) == [[0, 6], [6, 0]]
+        assert batch.raw_features["orders"].num_rows == 6
+        assert batch.history is not None
+        sequence = batch.history.sequences[0]
+        assert sequence.offsets.to_pylist() == [0, 2, 4, 6]
+        assert batch.history.aggregates[0].values.to_pylist() == [2, 2, 2]
+    for batches in outputs.values():
+        _assert_equal(batches, expected)
+
+
+@pytest.mark.parametrize("batch_size", [1, 3])
+@pytest.mark.parametrize("temporal", [False, True])
+def test_runtime_history_uses_batch_anchors(
+    seed_table_fixture: dict[str, str | int],
+    tmp_path: Path,
+    batch_size: int,
+    temporal: bool,
+) -> None:
+    """Match each history row and merge index to its batch seed and cutoff."""
+    sampler = SamplerEngine(cast(str, seed_table_fixture["parent_root"]))
+    plan = _orders_history_plan(sampler)
     manifest = json.loads(
         Path(cast(str, seed_table_fixture["manifest_path"])).read_text()
     )
