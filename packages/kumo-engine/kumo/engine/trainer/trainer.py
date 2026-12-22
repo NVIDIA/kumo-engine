@@ -11,6 +11,7 @@ import logging
 import os
 import platform
 import shutil
+import sys
 import time
 import warnings
 from dataclasses import dataclass, field, replace
@@ -126,6 +127,7 @@ from kumo.engine.graph import (
 )
 from kumo.engine.pquery.prediction_table import PredictionTable
 from kumo.engine.pquery.training_table import TrainingTable
+from kumo.engine.removals import RecordRemovalError, RemovalEvidence
 from kumo.engine.trainer import _run_manifest
 from kumo.engine.trainer._provenance import (
     FitRecord,
@@ -368,6 +370,10 @@ class PredictionResult:
 
     explanations: PredictionExplanations = field(
         default_factory=PredictionExplanations.unavailable)
+
+    removal_evidence: 'RemovalEvidence | None' = field(default=None,
+                                                       compare=False,
+                                                       repr=False)
 
     def visualize(self) -> 'PredictionExplainabilityView':
         """Display retained batch cohorts and subgraphs without running
@@ -1093,6 +1099,8 @@ def _materialize_prediction(prediction_table: PredictionTable,
         tt_id=ingest_tt_id,
         task_dataset=task_dataset,
         compiler_options=prediction_table.compiler_options,
+        history_semantics=getattr(prediction_table, 'history_semantics',
+                                  'window_end'),
     )
     generated = GeneratedPredictionTable(
         staging_dir=str(prediction_table.staging_dir),
@@ -1181,9 +1189,15 @@ class Trainer:
         self._snapshot_id: Optional[str] = None
         self._graph_config: Optional[Dict[str, Any]] = None
         self._timestamp_precision = 'seconds'
+        self._history_semantics: str = 'window_end'
         self._training_query: Optional[str] = None
         self._training_table_generation_plan: Optional[
             TrainingTableGenerationPlan] = None
+
+    @property
+    def history_semantics(self) -> str:
+        """Temporal history evaluation semantics saved by the last fit/load."""
+        return self._history_semantics
 
     @property
     def model_plan(self) -> ModelPlan:
@@ -1374,6 +1388,10 @@ class Trainer:
             model_plan=model_plan,
             training_table_generation_plan=train_table.generation_plan,
             search=AutoMLSearchOptions(),
+            history_semantics=getattr(train_table, 'history_semantics',
+                                      'window_end'),
+            virtual_versions=(snapshot.versioned_tables() or None if callable(
+                getattr(snapshot, 'versioned_tables', None)) else None),
         )
         if scoring_defaults is not None:
             scoring_defaults = normalized_scoring_defaults(
@@ -1413,6 +1431,8 @@ class Trainer:
             predictive_query=train_table.query,
             snapshot_id=snapshot.id,
             timestamp_precision=index_timestamp_precision(snapshot.index_path),
+            history_semantics=getattr(train_table, 'history_semantics',
+                                      'window_end'),
             graph_config=snapshot.graph_config,
             training_table_generation=train_table.generation_plan,
             export_config=export_config,
@@ -1577,6 +1597,7 @@ class Trainer:
         predictive_query: str,
         snapshot_id: str,
         timestamp_precision: str = 'seconds',
+        history_semantics: str = 'window_end',
         training_table_generation: TrainingTableGenerationPlan,
         export_config: Optional[ModelOutputConfig],
         graph_config: Optional[Dict[str, Any]] = None,
@@ -1597,6 +1618,7 @@ class Trainer:
             training_table_generation=training_table_generation,
             graph_config=graph_config,
             timestamp_precision=timestamp_precision,
+            history_semantics=history_semantics,
         )
         if scoring_defaults is not None:
             write_scoring_defaults(training_result.bundle_dir,
@@ -1631,6 +1653,7 @@ class Trainer:
         self._snapshot_id = snapshot_id
         self._graph_config = graph_config
         self._timestamp_precision = timestamp_precision
+        self._history_semantics = history_semantics
         self._training_query = predictive_query
         self._training_table_generation_plan = training_table_generation
 
@@ -1664,6 +1687,7 @@ class Trainer:
         prediction_table: Optional[PredictionTable] = None,
         mlops: Optional[Any] = None,
         explanations: bool | PredictionExplanationOptions = False,
+        retain_removal_inputs: bool = False,
     ) -> PredictionResult:
         r"""Score a snapshot and return durable file-backed results.
 
@@ -1706,6 +1730,10 @@ class Trainer:
 
         Omitted arguments fall back to the bundle's :attr:`scoring_defaults`.
 
+        ``retain_removal_inputs=True`` captures the actual sampled inputs for
+        binary CPU predictions, one seed per batch, in ``result.removal_evidence``.
+        It does not compute gradients or request explanation replay.
+
         ``explanations=True`` replays a bounded sample of these prediction
         inputs to generate column cohorts and sampled graphs when supported.
         The optional replay adds computation. Its failure leaves predictions
@@ -1716,6 +1744,16 @@ class Trainer:
 
         With MLOps on, the run is stored under ``predictions/<id>/``.
         """
+        if type(retain_removal_inputs) is not bool:
+            raise TypeError('retain_removal_inputs must be a boolean')
+        if retain_removal_inputs:
+            import torch
+            if (sys.platform != 'linux' or self._accelerator != 'cpu'
+                    or num_workers != 1 or torch.get_num_threads() != 1):
+                raise RecordRemovalError(
+                    'unsupported_runtime',
+                    'Record removal retention requires Linux, accelerator=cpu, '
+                    'num_workers=1 and one Torch thread')
         if not isinstance(explanations, (bool, PredictionExplanationOptions)):
             raise ValueError('explanations must be a boolean or '
                              'PredictionExplanationOptions')
@@ -1748,6 +1786,18 @@ class Trainer:
         check_prediction_precision(
             self._timestamp_precision,
             index_timestamp_precision(snapshot.index_path))
+        if prediction_table is not None:
+            table_semantics = getattr(
+                prediction_table, 'history_semantics', 'window_end')
+            if table_semantics != self._history_semantics:
+                raise ValueError(
+                    f"PredictionTable was generated with "
+                    f"history_semantics={table_semantics!r}, but this Trainer "
+                    f"was fitted with "
+                    f"history_semantics={self._history_semantics!r}; "
+                    f"regenerate the prediction table with "
+                    f"history_semantics={self._history_semantics!r}."
+                )
         table = (prediction_table if prediction_table is not None else
                  self._prediction_table(
                      snapshot, entities, prediction_time, strict=(
@@ -1757,10 +1807,10 @@ class Trainer:
             return self._predict(
                 table, snapshot=snapshot, output_config=output_config,
                 num_classes_to_return=num_classes_to_return,
-                num_workers=num_workers,
-                binary_classification_threshold=(
-                    binary_classification_threshold),
-                settings=settings, explanations=explanations)
+                num_workers=num_workers, binary_classification_threshold=(
+                    binary_classification_threshold), settings=settings,
+                explanations=explanations,
+                retain_removal_inputs=retain_removal_inputs)
 
     def _prediction_table(self, snapshot: GraphSnapshot,
                           entities: Optional[SourceTable],
@@ -1785,9 +1835,18 @@ class Trainer:
         query = PredictiveQuery._from_snapshot(snapshot, self._training_query)
         plan = self._training_table_generation_plan
         return (query.generate_prediction_table(
-            snapshot, prediction_time=prediction_time, plan=plan)
+            snapshot,
+            prediction_time=prediction_time,
+            plan=plan,
+            history_semantics=self._history_semantics,
+        )
                 if entities is None else PredictionTable.from_source_table(
-                    entities, pq=query, snapshot=snapshot, plan=plan))
+                    entities,
+                    pq=query,
+                    snapshot=snapshot,
+                    plan=plan,
+                    history_semantics=self._history_semantics,
+                ))
 
     def _predict(
         self,
@@ -1801,6 +1860,7 @@ class Trainer:
         settings: Optional[Any] = None,
         extra_fields: Sequence[str] = (),
         explanations: bool | PredictionExplanationOptions = False,
+        retain_removal_inputs: bool = False,
     ) -> PredictionResult:
         from kumo_core.pquery import normalize_graph, parse_and_validate_query
         from kumo_core.prediction import score_prediction
@@ -1818,6 +1878,10 @@ class Trainer:
         cluster = compute_cluster()
         if cluster is not None and num_workers != 1:
             raise ValueError("Cluster sampling requires prediction num_workers=1.")
+        if retain_removal_inputs and cluster is not None:
+            raise RecordRemovalError(
+                'unsupported_runtime',
+                'Record removal retention requires local sampling')
 
         training_result = self._fitted('predict')
         enabled = bool(explanations)
@@ -1827,9 +1891,23 @@ class Trainer:
             binary_classification_threshold = (
                 defaults.binary_classification_threshold)
         graph_config = snapshot.graph_config
+        versioned_tables_fn = getattr(snapshot, 'versioned_tables', None)
+        virtual_versions = (versioned_tables_fn() or None
+                            if callable(versioned_tables_fn) else None)
         task_type = TaskType(
-            prediction_task_type(self._training_query, prediction_table.query,
-                                 graph_config))
+            prediction_task_type(
+                self._training_query,
+                prediction_table.query,
+                graph_config,
+                virtual_versions=virtual_versions,
+            ) if virtual_versions else prediction_task_type(
+                self._training_query,
+                prediction_table.query,
+                graph_config,
+            ))
+        if retain_removal_inputs and task_type is not TaskType.BINARY_CLASSIFICATION:
+            raise ValueError(
+                'Record removal retention requires binary node classification')
         threshold = (None if binary_classification_threshold is None
                      and task_type is TaskType.BINARY_CLASSIFICATION else
                      resolve_classification_threshold(
@@ -1838,8 +1916,18 @@ class Trainer:
         artifact_type = (PredictionArtifactType.PREDICTIONS
                          if PredictionArtifactType.PREDICTIONS in artifacts else
                          PredictionArtifactType.EMBEDDINGS)
+        if retain_removal_inputs and PredictionArtifactType.PREDICTIONS not in artifacts:
+            raise ValueError(
+                'Record removal retention requires prediction outputs')
         native_graph = normalize_graph(graph_config)
-        parsed = parse_and_validate_query(prediction_table.query, native_graph)
+        parsed = (parse_and_validate_query(
+            prediction_table.query,
+            native_graph,
+            virtual_versions=virtual_versions,
+        ) if virtual_versions else parse_and_validate_query(
+            prediction_table.query,
+            native_graph,
+        ))
         _reject_pairwise_candidates(training_result.artifact_paths,
                                     parsed.query, native_graph, task_type)
         if num_classes_to_return is None and parsed.query.top_k is None:
@@ -1909,11 +1997,16 @@ class Trainer:
             accelerator=self._accelerator,
             count_edges=count_edges(training_result.manifest, task_type),
             diskgraph_runtime=sampling_runtime,
+            removal_capture_root=(str(run_dir / 'removal_inputs')
+                                  if retain_removal_inputs else None),
         )
 
-        result = PredictionResult(selection, artifact_type,
-                                  explanations=PredictionExplanations.from_run(
-                                      run_dir))
+        from kumo.engine.removals import RemovalEvidence
+        retained = (RemovalEvidence.load(run_dir / 'removal_inputs')
+                    if retain_removal_inputs else None)
+        result = PredictionResult(
+            selection, artifact_type, removal_evidence=retained,
+            explanations=PredictionExplanations.from_run(run_dir))
         manifest = _run_manifest.start(
             result=result, trainer=self, snapshot=snapshot,
             prediction_table=prediction_table,
@@ -2123,6 +2216,8 @@ class Trainer:
         trainer._snapshot_id = spec.snapshot_id
         trainer._graph_config = spec.graph_config
         trainer._timestamp_precision = spec.timestamp_precision
+        trainer._history_semantics = getattr(spec, 'history_semantics',
+                                             'window_end')
         trainer._training_query = spec.predictive_query
         trainer._training_table_generation_plan = from_json_dict(
             spec.training_table_generation, TrainingTableGenerationPlan)

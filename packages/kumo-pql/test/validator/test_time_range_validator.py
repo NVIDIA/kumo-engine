@@ -32,12 +32,29 @@ def test_target_cannot_have_negative_dates(
     graph = create_mock_graph()
     parser = PQLParser()
     validator = TimeRangeValidator(graph)
-    parsed_query = parser.to_parsed_predictive_query(
-        'PREDICT COUNT(TRANS.*, -10, 0) FOR EACH USERS.USERS_ID')
-    response = validator.validate_time_ranges(parsed_query)
-    assert re.search(('TARGET cannot have an '
-                      'aggregation in the past. Both start and end need '
-                      'to be non negative.'), response.message()) is not None
+    for query in [
+        'PREDICT COUNT(TRANS.*, -10, 0) FOR EACH USERS.USERS_ID',
+        'PREDICT COUNT(TRANS.*, -INF, 7) FOR EACH USERS.USERS_ID',
+        'PREDICT FIRST(TRANS.TYPE, -INF, 7) FOR EACH USERS.USERS_ID',
+        'PREDICT LAST(TRANS.TYPE, -INF, 0) FOR EACH USERS.USERS_ID',
+        ('PREDICT LAST(TRANS.VALUE, -INF, 7) '
+         'FORECAST 2 TIMEFRAMES FOR EACH USERS.USERS_ID'),
+        ('PREDICT COUNT(TRANS.*, 0, 7) FOR EACH USERS.USERS_ID '
+         'ASSUMING LAST(TRANS.TYPE, -INF, 7) = "A"'),
+    ]:
+        parsed_query = parser.to_parsed_predictive_query(query)
+        response = validator.validate_time_ranges(parsed_query)
+        assert not response.ok, query
+        assert re.search('cannot have an aggregation in the past',
+                         response.message()) is not None
+
+    for ok_query in [
+        'PREDICT LAST(TRANS.TYPE, -INF, 7) FOR EACH USERS.USERS_ID',
+        'PREDICT LAST(TRANS.TYPE, -INF, 7) = "A" FOR EACH USERS.USERS_ID',
+    ]:
+        parsed_query = parser.to_parsed_predictive_query(ok_query)
+        response = validator.validate_time_ranges(parsed_query)
+        assert response.ok, f'{ok_query}: {response.message()}'
 
 
 @pytest.mark.parametrize('add_time_cols', [False, True])

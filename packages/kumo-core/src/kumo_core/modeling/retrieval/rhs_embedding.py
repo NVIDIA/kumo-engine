@@ -113,6 +113,7 @@ class RHSEmbedding(torch.nn.Module):
         # Feature cache:
         self._feats: list[TensorData] | None = None
         self._filtered_feats: bool = False
+        self._feats_anchor_ns: int | None = None
 
         # Output cache:
         self._out_cache: Tensor | None = None
@@ -191,6 +192,7 @@ class RHSEmbedding(torch.nn.Module):
         if self._feats is not None and self._filtered_feats:
             self._feats = None
             self._filtered_feats = False
+            self._feats_anchor_ns = None
 
         if index is None:
             self._filtered_index = None
@@ -231,6 +233,15 @@ class RHSEmbedding(torch.nn.Module):
 
     # Feature Fetching ########################################################
 
+    @staticmethod
+    def _store_anchor_ns(feature_store: FeatureStore | None) -> int | None:
+        if feature_store is None:
+            return None
+        getter = getattr(feature_store, 'current_anchor_ns', None)
+        if callable(getter):
+            return getter()
+        return getattr(feature_store, '_anchor_time_ns', None)
+
     def fetch_feats(
         self,
         feature_store: FeatureStore,
@@ -240,7 +251,9 @@ class RHSEmbedding(torch.nn.Module):
         if not self.emb_mode.use_rhs_feature:
             return  # Nothing to do.
 
-        if self._feats is not None and not self._filtered_feats:
+        current_anchor = self._store_anchor_ns(feature_store)
+        if (self._feats is not None and not self._filtered_feats
+                and self._feats_anchor_ns == current_anchor):
             return  # Nothing to do.
 
         if self._filtered_index is None:
@@ -282,6 +295,7 @@ class RHSEmbedding(torch.nn.Module):
             torch_frame.cat([feats[i] for feats in batches], dim=0)
             for i in range(len(batches[0]))
         ]
+        self._feats_anchor_ns = current_anchor
 
     # Caching Logic ###########################################################
 
@@ -331,6 +345,14 @@ class RHSEmbedding(torch.nn.Module):
             raise RuntimeError("Creating a MIPS index while holding cached "
                                "RHS outputs in memory will lead to "
                                "oversubscription of memory")
+
+        if (self.emb_mode.use_rhs_feature and feature_store is not None
+                and self._feats is not None
+                and self._feats_anchor_ns
+                != self._store_anchor_ns(feature_store)):
+            self._feats = None
+            self._filtered_feats = False
+            self._feats_anchor_ns = None
 
         if self._filtered_index is None:
             index = torch.arange(self.num_nodes, device=self.device)
@@ -401,6 +423,13 @@ class RHSEmbedding(torch.nn.Module):
                 out = self.lookup_embedding(index)
 
         if self.encoder is not None and self.projector is not None:
+            if (self._feats is not None and feature_store is not None
+                    and self._feats_anchor_ns
+                    != self._store_anchor_ns(feature_store)):
+                self._feats = None
+                self._filtered_feats = False
+                self._feats_anchor_ns = None
+
             if self._feats is None:
                 if torch.is_grad_enabled():
                     raise RuntimeError(

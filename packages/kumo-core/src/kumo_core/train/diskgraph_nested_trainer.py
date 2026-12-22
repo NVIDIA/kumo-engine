@@ -32,7 +32,11 @@ from kumo_core.diskgraph.lightning_data import (
     suppress_iterable_len_warning,
     suppress_lightning_leafspec_warning,
 )
-from kumo_core.diskgraph.metadata import normalize_diskgraph_edge_type
+from kumo_core.diskgraph.metadata import (
+    normalize_diskgraph_edge_type,
+    read_index_metadata_dict,
+    resolve_index_metadata_path,
+)
 from kumo_core.diskgraph.stores import iter_primary_key_batches, rhs_catalog
 from kumo_core.embedding_models import EmbeddingModelStore
 from kumo_core.encoders.config import EncodersConfig
@@ -688,19 +692,17 @@ def _build_runtime_feature_store(
 
 def _load_index_metadata(
     graph_runtime_metadata: dict[str, Any] | None, ) -> dict[str, Any]:
-    """Helper to parse ``index_metadata.json`` from the index path if it exists."""
+    """Helper to parse index metadata (v2 or v1) from the index path if it exists."""
     graph_index_path = (graph_runtime_metadata or {}).get('graph_index_path')
     if not graph_index_path:
         return {}
-    idx_meta_path = osp.join(graph_index_path, 'index_metadata.json')
-    if not osp.exists(idx_meta_path):
+    idx_meta_path = resolve_index_metadata_path(graph_index_path)
+    if not idx_meta_path.is_file():
         return {}
-    import json
     try:
-        with open(idx_meta_path) as f:
-            return json.load(f) or {}
+        return read_index_metadata_dict(graph_index_path) or {}
     except Exception as e:
-        logger.warning("[TT-NG] Failed to load index_metadata.json: %s", e)
+        logger.warning("[TT-NG] Failed to load %s: %s", idx_meta_path.name, e)
         return {}
 
 
@@ -1419,6 +1421,7 @@ class DiskgraphNestedTrainer(Trainer):
         task_manifest: DiskgraphTaskManifest | None = None,
         binary_labels: bool = True,
         prediction_counts: Counts | None = None,
+        removal_capture: dict[str, Any] | None = None,
     ) -> PredOutput:
         """TT-NG batch prediction over the wheel-backed predict stage.
 
@@ -1488,6 +1491,9 @@ class DiskgraphNestedTrainer(Trainer):
         output_partition_ids = output_partition_ids or [partition_id]
 
         callbacks = []
+        if removal_capture is not None:
+            from kumo_core.explain.removal_capture import RemovalCapture
+            callbacks.append(RemovalCapture(**removal_capture))
         if progress_log_dir is not None:
             callbacks.append(
                 PredictionProgressLogger(
@@ -1688,6 +1694,9 @@ class DiskgraphNestedTrainer(Trainer):
                                 name,
                                 pa.array(probabilities[:, index], from_pandas=True),
                             )
+
+            if removal_capture is not None and emit_predictions:
+                table = table.append_column('prediction_id', pa.array(prediction['prediction_id']))
 
             embedding = None
             if emit_embeddings:

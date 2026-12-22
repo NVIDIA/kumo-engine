@@ -321,3 +321,137 @@ def test_partial_feature_columns_preserve_available_mappers(
     torch.testing.assert_close(
         next(iter(result.feat_dict.values())).flatten(), torch.tensor([4.0, 1.0])
     )
+
+
+def _fusion_rhs() -> RHSEmbedding:
+    return RHSEmbedding(
+        emb_mode=RHSEmbeddingMode.FUSION,
+        num_nodes=6,
+        embedding_dim=4,
+        encoder_dict={"value": Numerical(na_strategy=NAStrategy.ZERO)},
+    )
+
+
+def test_anchored_feature_read_forwards_anchor_time(
+    store: DiskgraphFeatureStore,
+) -> None:
+    engine = Mock()
+    engine.fetch_features.return_value = [
+        {"type": "feature", "batch": pa.record_batch({"value": [4.0, 1.0]})}
+    ]
+    store._engine = engine
+
+    anchor_sec = 1_768_000_000
+    with store.at_anchor(torch.tensor([anchor_sec * 1_000_000_000])):
+        store["items", "tf", torch.tensor([4, 1])]
+    assert store._anchor_time_ns is None
+    store["items", "tf", torch.tensor([4, 1])]
+
+    reqs = [call.args[0][0] for call in engine.fetch_features.call_args_list]
+    assert reqs[0]["anchor_time"] == anchor_sec
+    assert "anchor_time" not in reqs[1]
+
+
+def test_rhs_feature_prefetch_refetches_when_anchor_changes(
+    store: DiskgraphFeatureStore,
+) -> None:
+    model = _fusion_rhs()
+    engine = Mock()
+    engine.fetch_features.side_effect = [
+        [{"type": "feature", "batch": pa.record_batch({"value": [1.0] * 6})}],
+        [{"type": "feature", "batch": pa.record_batch({"value": [9.0] * 6})}],
+    ]
+    store._engine = engine
+
+    with store.at_anchor(100 * 1_000_000_000):
+        model.fetch_feats(store, "items")
+        model.fetch_feats(store, "items")
+    with store.at_anchor(200 * 1_000_000_000):
+        model.fetch_feats(store, "items")
+
+    assert [c.args[0][0]["anchor_time"] for c in engine.fetch_features.call_args_list] == [100, 200]
+
+
+def test_anchored_feature_store_thread_and_pickle_safety(
+    store: DiskgraphFeatureStore,
+    tmp_path,
+) -> None:
+    import threading
+
+    seen: dict[str, int | None] = {}
+    barrier = threading.Barrier(2)
+
+    def worker(name: str, anchor_ns: int) -> None:
+        with store.at_anchor(anchor_ns):
+            barrier.wait()
+            seen[name] = store.current_anchor_ns()
+
+    threads = [
+        threading.Thread(target=worker, args=("t1", 111_000_000_000)),
+        threading.Thread(target=worker, args=("t2", 222_000_000_000)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert seen == {"t1": 111_000_000_000, "t2": 222_000_000_000}
+    assert store.current_anchor_ns() is None
+
+    with store.at_anchor(333_000_000_000):
+        assert "_anchor_time_ns" not in store.__getstate__()
+        assert pickle.loads(pickle.dumps(store)).current_anchor_ns() is None
+
+    with pytest.raises(ValueError, match="single anchor timestamp"):
+        with store.at_anchor(torch.tensor([100, 200])):
+            pass
+    with store.at_anchor(torch.tensor([500, 500])):
+        assert store.current_anchor_ns() == 500
+
+    def _unit_store(name: str, unit: str) -> DiskgraphFeatureStore:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "index_metadata.json").write_text(json.dumps({"timestamp_unit": unit}))
+        return DiskgraphFeatureStore(
+            str(d), store._table_schema_dict, store._diskgraph_num_nodes, store._entity_table_names
+        )
+
+    assert _unit_store("idx_min", "minutes")._get_ns_per_index_unit() == 60_000_000_000
+    with pytest.raises(ValueError, match="Unsupported DiskGraph timestamp_unit"):
+        _unit_store("idx_bad", "fortnights")._get_ns_per_index_unit()
+
+
+def test_rhs_embedding_forward_invalidates_stale_anchor_cache(
+    store: DiskgraphFeatureStore,
+) -> None:
+    model = _fusion_rhs()
+    engine = Mock()
+    engine.fetch_features.side_effect = [
+        [{"type": "feature", "batch": pa.record_batch({"value": [1.0] * 6})}],
+        [{"type": "feature", "batch": pa.record_batch({"value": [9.0, 9.0]})}],
+    ]
+    store._engine = engine
+
+    with store.at_anchor(100 * 1_000_000_000):
+        model.fetch_feats(store, "items")
+    with store.at_anchor(200 * 1_000_000_000), torch.no_grad():
+        out = model(torch.tensor([0, 1]), feature_store=store, table_name="items")
+    assert out.shape == (2, 4)
+    assert [c.args[0][0]["anchor_time"] for c in engine.fetch_features.call_args_list] == [100, 200]
+
+
+def test_sampler_kwargs_edge_key_roundtrip() -> None:
+    from kumo_core.io.json import from_json_dict, to_json_dict
+    from kumo_core.training.config import SamplerKwargs, _KUMO_EDGE_KEY, _unglue_edge_type_key
+    from torch_geometric.sampler.base import NumNeighbors
+
+    assert _unglue_edge_type_key(
+        f"ds.tickets__events{_KUMO_EDGE_KEY}rel{_KUMO_EDGE_KEY}ds.groups"
+    ) == ("ds.tickets__events", "rel", "ds.groups")
+
+    edges = [("src_", "rel", "_dst"), ("tickets__events", "rev_fk", "tickets")]
+    cfg = SamplerKwargs(num_neighbors=NumNeighbors({edges[0]: [4], edges[1]: [8]}))
+    dumped = to_json_dict(cfg)
+    for src, rel, dst in edges:
+        assert f"{src}{_KUMO_EDGE_KEY}{rel}{_KUMO_EDGE_KEY}{dst}" in dumped["num_neighbors"]["values"]
+    resolved = from_json_dict(dumped, SamplerKwargs).num_neighbors.get_values(edges)
+    assert resolved == {edges[0]: [4], edges[1]: [8]}

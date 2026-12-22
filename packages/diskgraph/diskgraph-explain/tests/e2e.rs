@@ -11,6 +11,7 @@ use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use diskgraph_explain::run;
 use diskgraph_explain::ExplainConfig;
+use diskgraph_ingest::versions::{build_versions, HistorySpec};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
@@ -184,9 +185,7 @@ fn write_config(path: &PathBuf, users: &PathBuf, devices: &PathBuf, edges: &Path
     Ok(())
 }
 
-#[test]
-fn e2e_explain_with_graph_features() -> Result<()> {
-    let tmp = TempDir::new()?;
+fn ingest_and_config(tmp: &TempDir) -> Result<ExplainConfig> {
     let users = tmp.path().join("users.parquet");
     let devices = tmp.path().join("devices.parquet");
     let edges = tmp.path().join("edges.parquet");
@@ -209,7 +208,7 @@ fn e2e_explain_with_graph_features() -> Result<()> {
         options,
     )?;
 
-    let config: ExplainConfig = serde_json::from_value(serde_json::json!({
+    Ok(serde_json::from_value(serde_json::json!({
         "input_parquet": input,
         "output_parquet": explanations,
         "index_path": index_path,
@@ -231,11 +230,15 @@ fn e2e_explain_with_graph_features() -> Result<()> {
         "attributes": [
             {"table": "devices", "columns": [{"name": "os", "kind": "categorical"}]}
         ]
-    }))?;
+    }))?)
+}
 
-    run(config)?;
+#[test]
+fn e2e_explain_with_graph_features() -> Result<()> {
+    let tmp = TempDir::new()?;
+    run(ingest_and_config(&tmp)?)?;
 
-    let expl_file = File::open(&explanations)?;
+    let expl_file = File::open(tmp.path().join("explanations.parquet"))?;
     let expl_reader = ParquetRecordBatchReaderBuilder::try_new(expl_file)?.build()?;
     let mut rows = 0;
     let mut has_android = false;
@@ -258,5 +261,119 @@ fn e2e_explain_with_graph_features() -> Result<()> {
     assert_eq!(rows, 6);
     assert!(has_android);
 
+    Ok(())
+}
+
+#[test]
+fn explain_refuses_index_with_versions() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let config = ingest_and_config(&tmp)?;
+    let audit = tmp.path().join("users_audit.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("column_name", DataType::Utf8, false),
+        Field::new("old_value", DataType::Utf8, false),
+        Field::new("new_value", DataType::Utf8, false),
+        Field::new(
+            "changed_at",
+            DataType::Timestamp(TimeUnit::Second, None),
+            false,
+        ),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["u1"])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["country"])),
+            Arc::new(StringArray::from(vec!["ca"])),
+            Arc::new(StringArray::from(vec!["us"])),
+            Arc::new(TimestampSecondArray::from(vec![1_000])),
+        ],
+    )?;
+    write_parquet(&audit, schema, batch)?;
+    let spec = HistorySpec::from_json(
+        &serde_json::json!({"tables": {"users": {"audit_log": {
+            "paths": [audit], "key": "id", "column": "column_name",
+            "old_value": "old_value", "new_value": "new_value", "changed_at": "changed_at"
+        }}}})
+        .to_string(),
+    )?;
+    build_versions(&tmp.path().join("index"), &spec)?;
+
+    let error = run(config).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("versions sidecar"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn explain_refuses_index_with_edge_versions() -> Result<()> {
+    use diskgraph_index::edge_versions::{
+        relation_shard_dir, write_edge_manifest, EdgeVersionDirection, EdgeVersionsManifest,
+        ForwardEdgeEntry, ForwardShardWriter, RelationEdgeVersionsMeta, EDGE_VERSIONS_DIR,
+        EDGE_VERSIONS_FORMAT_VERSION,
+    };
+    use diskgraph_index::graph::GraphIndexReader;
+    use diskgraph_index::versions::VERSIONS_DIR;
+    use std::collections::BTreeMap;
+
+    let tmp = TempDir::new()?;
+    let config = ingest_and_config(&tmp)?;
+    let index_path = tmp.path().join("index");
+    let reader = GraphIndexReader::open(&index_path.join("index_metadata.json"), &index_path)?;
+    let rel = reader
+        .metadata()
+        .edge_relations
+        .iter()
+        .find(|r| r.src_type == "users" && r.dst_type == "devices")
+        .expect("users -> devices relation")
+        .clone();
+    let users = reader.table("users").unwrap();
+    let (min_id, max_id) = users.shard_id_range(0).unwrap();
+    let nodes = max_id - min_id + 1;
+    let build_id = reader.metadata().index_build_id.clone().unwrap();
+    let clock = reader.metadata().timestamp_unit;
+    let has_sort_key = rel.dest_sort_key_bits.is_some();
+    drop(reader);
+
+    let edges_root = index_path.join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR);
+    let shard_dir = relation_shard_dir(&edges_root, &rel.name, 0);
+    let mut writer = ForwardShardWriter::create(&shard_dir, 0, nodes, has_sort_key)?;
+    writer.push(&ForwardEdgeEntry {
+        local: 0,
+        times: vec![1_000],
+        dsts: vec![0],
+        sort_keys: if has_sort_key { vec![0] } else { vec![] },
+    })?;
+    let shard_meta = writer.finish()?;
+
+    let mut relations = BTreeMap::new();
+    relations.insert(
+        rel.name.clone(),
+        RelationEdgeVersionsMeta {
+            direction: EdgeVersionDirection::Forward,
+            src_type: rel.src_type.clone(),
+            dst_type: rel.dst_type.clone(),
+            has_sort_key,
+            shards: vec![shard_meta],
+        },
+    );
+    write_edge_manifest(
+        &edges_root,
+        &EdgeVersionsManifest {
+            format_version: EDGE_VERSIONS_FORMAT_VERSION,
+            base_index_build_id: build_id,
+            timestamp_unit: clock,
+            relations,
+        },
+    )?;
+
+    let error = run(config).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("versions sidecar"),
+        "{error:#}"
+    );
     Ok(())
 }

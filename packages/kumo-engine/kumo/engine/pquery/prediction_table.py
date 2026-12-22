@@ -19,6 +19,7 @@ from kumo_core.pquery import (
     latest_temporal_timestamp,
     normalize_graph,
     resolve_query_forecast,
+    validate_history_semantics,
 )
 from kumo_core.prediction import (
     GeneratedPredictionTable,
@@ -76,6 +77,7 @@ class PredictionTable:
     skipped_sample: Tuple[Any, ...] = ()
     skip_reason: Optional[str] = None
     skipped_dir: Optional[Path] = None
+    history_semantics: str = 'window_end'
 
     @property
     def requested_rows(self) -> int:
@@ -90,6 +92,7 @@ class PredictionTable:
         pq: "PredictiveQuery",  # noqa: F821
         snapshot: GraphSnapshot,
         plan: Optional[TrainingTableGenerationPlan] = None,
+        history_semantics: str = 'window_end',
     ) -> "PredictionTable":
         r"""Materialize caller-supplied entities and anchor times.
 
@@ -112,6 +115,7 @@ class PredictionTable:
 
         if not isinstance(pq, PredictiveQuery):
             raise TypeError("pq must be a kumo.engine PredictiveQuery")
+        history_semantics = validate_history_semantics(history_semantics)
         pq._require_matching_snapshot(snapshot)
         run_id = new_run_id()
         run_dir = prediction_table_scratch_dir(run_id)
@@ -119,13 +123,14 @@ class PredictionTable:
                                           run_dir / "source-table")
         request, _ = _build_prediction_table_request(
             snapshot,
-            pq._parsed,
+            pq._parse_for_snapshot(snapshot),
             prediction_time=None,
             run_id=run_id,
             scratch_dir=run_dir,
             artifact_dir=run_dir,
             generation_plan=plan,
             supplied_rows=True,
+            history_semantics=history_semantics,
         )
         # Custom rows own their individual anchor times. Planning resolves only
         # graph/task/forecast metadata and must not replace the supplied
@@ -150,6 +155,7 @@ class PredictionTable:
             source='custom',
             skipped_dir=(Path(generated.skipped_rows_dir)
                          if skipped and generated.skipped_rows_dir else None),
+            history_semantics=history_semantics,
             **skipped,
         )
 
@@ -164,6 +170,7 @@ def _build_prediction_table_request(
     artifact_dir: Path,
     generation_plan: Optional[TrainingTableGenerationPlan] = None,
     supplied_rows: bool = False,
+    history_semantics: str = 'window_end',
 ) -> Tuple[PredictionTableRequest, str]:
     """Resolve task metadata shared by generated and supplied populations."""
     native_graph = normalize_graph(snapshot.graph_config)
@@ -203,6 +210,7 @@ def _build_prediction_table_request(
             timestamps=timestamps,
             supplied_rows=supplied_rows,
             purpose=TaskPlanPurpose.PREDICTION,
+            history_semantics=history_semantics,
         )
     return PredictionTableRequest(
         query=parsed,
@@ -212,6 +220,7 @@ def _build_prediction_table_request(
         tt_id=f'pred_{run_id}',
         task_dataset=plan.task_dataset,
         compiler_options=plan.train_table.compiler_options,
+        history_semantics=history_semantics,
     ), plan.graph_index_id
 
 
@@ -224,6 +233,7 @@ def _compile_prediction_table(
     scratch_dir: Path,
     artifact_dir: Path,
     generation_plan: Optional[TrainingTableGenerationPlan] = None,
+    history_semantics: str = 'window_end',
 ) -> Tuple[PredictionTableRequest, GeneratedPredictionTable, str]:
     r"""Compile and generate a prediction table against ``snapshot``.
 
@@ -238,6 +248,7 @@ def _compile_prediction_table(
         scratch_dir=scratch_dir,
         artifact_dir=artifact_dir,
         generation_plan=generation_plan,
+        history_semantics=history_semantics,
     )
     generated = generate_prediction_table(request)
     return request, generated, graph_index_id

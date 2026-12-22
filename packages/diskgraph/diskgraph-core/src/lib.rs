@@ -25,3 +25,5 @@ pub mod sortkey;
 pub mod storage;
 pub mod time;
 pub mod tt_builder;
+
+pub use tt_builder::HistorySemantics;

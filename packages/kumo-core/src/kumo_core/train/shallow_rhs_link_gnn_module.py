@@ -12,6 +12,17 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 from kumo_core.diskgraph.lightning_data import DiskgraphLightningDataModule
+from kumo_core.diskgraph.stores import (
+    anchored_feature_store,
+    table_has_versioned_features,
+)
+from kumo_core.evaluation.locality import LocalityScore
+from kumo_core.modeling.heads.link_prediction import LinkPredHead
+from kumo_core.modeling.retrieval.rhs_embedding import RHSEmbedding
+from kumo_core.sampling.edge_exclusion import (
+    drop_edge_index,
+    drop_edge_label_index,
+)
 from kumo_core.train.base_link_module import (
     DEFAULT_LR_SCHEDULER,
     DEFAULT_LR_SCHEDULER_INTERVAL,
@@ -22,10 +33,6 @@ from kumo_core.train.mapping import TTNG_RHS_PRIMARY_KEY_INDEX_NAME
 from kumo_core.types import TaskType
 from kumoapi.model_plan import RHSEmbeddingMode, WeightMode
 from kumoapi.train import TrainingStage
-from kumo_core.evaluation.locality import LocalityScore
-from kumo_core.modeling.heads.link_prediction import LinkPredHead
-from kumo_core.modeling.retrieval.rhs_embedding import RHSEmbedding
-from kumo_core.sampling.edge_exclusion import drop_edge_index, drop_edge_label_index
 from torch import Tensor
 from torch_frame import TensorFrame
 from torch_geometric import is_torch_instance
@@ -415,17 +422,149 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
 
     # Training Callbacks ######################################################
 
+    def _rhs_has_versioned_features(self) -> bool:
+        """Return True iff the RHS table has versioned (changed) columns.
+
+        Fails closed: if a DiskGraph ``index_path`` is present and
+        ``diskgraph.versioned_tables_info`` raises, the exception propagates
+        rather than silently falling back to non-versioned behavior.
+        """
+        cached = getattr(self, '_rhs_versioned_cache', None)
+        if cached is not None:
+            return cached
+        dm = self.datamodule
+        index_path = None
+        if dm is not None:
+            # Prefer DiskgraphLightningDataModule's manifest metadata so we do
+            # not access ``dm.feature_store`` when runtime feature access is
+            # detached (e.g. lookup-only RHS mode, where ``dm.data`` raises).
+            task_manifest = getattr(dm, 'task_manifest', None)
+            runtime_meta = getattr(
+                task_manifest, 'graph_runtime_metadata', None)
+            if isinstance(runtime_meta, dict):
+                index_path = runtime_meta.get('graph_index_path')
+            if not isinstance(index_path, str):
+                data = getattr(dm, '_data', None)
+                if data is not None:
+                    index_path = getattr(data[0], '_index_path', None)
+                elif not hasattr(dm, '_data'):
+                    fs = getattr(dm, 'feature_store', None)
+                    index_path = getattr(fs, '_index_path', None)
+        is_versioned = (
+            table_has_versioned_features(index_path, self.rhs_name)
+            if isinstance(index_path, str) else False
+        )
+        self._rhs_versioned_cache = is_versioned
+        return is_versioned
+
+    def _rhs_feature_anchor_ns(self, stage: TrainingStage) -> Any | None:
+        """Return the stage anchor timestamp (ns) for temporal RHS reads.
+
+        Returns ``None`` for static link prediction so unanchored reads of
+        changed columns on versioned RHS tables continue to fail closed.
+        For ``VAL`` and ``TEST`` on versioned RHS tables, anchors at the stage
+        minimum (rather than stage maximum) so earlier eval seeds never score
+        against future RHS state.
+        """
+        if self.task_type != TaskType.TEMPORAL_LINK_PREDICTION:
+            return None
+        dm = self.datamodule
+        if stage == TrainingStage.TRAIN:
+            if self._rhs_has_versioned_features():
+                # Avoid pre-caching future state from train_max; per-batch
+                # train_step will re-anchor to each batch's exact seed_time.
+                rng = getattr(dm, '_stage_time_dict', {}).get(
+                    TrainingStage.TRAIN)
+                if rng is not None:
+                    return int(rng[0])
+            return getattr(dm, 'train_time', None)
+        if stage in (TrainingStage.VAL, TrainingStage.TEST):
+            if self._rhs_has_versioned_features():
+                rng = getattr(dm, '_stage_time_dict', {}).get(stage)
+                if rng is not None:
+                    min_t, max_t = int(rng[0]), int(rng[1])
+                    if min_t != max_t:
+                        warned = getattr(self, '_warned_eval_rhs_anchor_stages',
+                                         None)
+                        if warned is None:
+                            warned = set()
+                            self._warned_eval_rhs_anchor_stages = warned
+                        if stage not in warned:
+                            warned.add(stage)
+                            logger.warning(
+                                "ShallowRHS/Hybrid %s evaluation spans "
+                                "multiple anchor timestamps (%d..%d) for "
+                                "versioned RHS table %r; anchoring RHS "
+                                "features to the stage minimum (%d) to "
+                                "prevent future RHS leakage into earlier eval "
+                                "seeds. Use single-anchor evaluation for "
+                                "exact per-seed RHS features.",
+                                stage.value,
+                                min_t,
+                                max_t,
+                                self.rhs_name,
+                                min_t,
+                            )
+                    return min_t
+            return getattr(
+                dm,
+                'val_time' if stage == TrainingStage.VAL else 'test_time',
+                None,
+            )
+        if stage == TrainingStage.PRED:
+            return getattr(dm, 'predict_time', None)
+        return None
+
+    def _sync_train_rhs_features_for_batch(self, batch: HeteroData) -> None:
+        """Keep cached RHS features temporally anchored to each train batch
+        when the RHS table has versioned columns (prevents future leakage
+        across training timeframes in ShallowRHS / Hybrid)."""
+        if (self.task_type != TaskType.TEMPORAL_LINK_PREDICTION
+                or not self.rhs_emb_mode.use_rhs_feature
+                or not self._rhs_has_versioned_features()):
+            return
+        seed_time = getattr(batch[self.lhs_name], 'seed_time', None)
+        if seed_time is None or seed_time.numel() == 0:
+            return
+        min_t = int(seed_time.min().item())
+        max_t = int(seed_time.max().item())
+        if min_t != max_t and not getattr(self, '_warned_mixed_rhs_anchor',
+                                          False):
+            self._warned_mixed_rhs_anchor = True
+            logger.warning(
+                "ShallowRHS/Hybrid training batch mixes distinct anchor "
+                "timestamps (%d..%d) for versioned RHS table %r; anchoring "
+                "RHS features to the batch minimum (%d) to avoid future "
+                "leakage. Use LinkPredOutputType.TWO_TOWER for exact per-seed "
+                "point-in-time RHS features.",
+                min_t,
+                max_t,
+                self.rhs_name,
+                min_t,
+            )
+        if self.rhs_embedding._feats_anchor_ns != min_t:
+            with anchored_feature_store(self.datamodule.feature_store, min_t):
+                self.rhs_embedding.fetch_feats(
+                    self.datamodule.feature_store,
+                    self.rhs_name,
+                )
+
     def on_fit_start(self):
         # Pre-fetch RHS features. Only feature/fusion modes have features (and
         # expose feature_store on TT-NG); guarding is a no-op for lookup/legacy.
         self.rhs_embedding.filter(self._canonical_rhs_node_ids(self.device))
         if self.rhs_emb_mode.use_rhs_feature:
-            self.rhs_embedding.fetch_feats(
+            with anchored_feature_store(
                 self.datamodule.feature_store,
-                self.rhs_name,
-            )
+                self._rhs_feature_anchor_ns(TrainingStage.TRAIN),
+            ):
+                self.rhs_embedding.fetch_feats(
+                    self.datamodule.feature_store,
+                    self.rhs_name,
+                )
 
     def train_step(self, batch: HeteroData, batch_idx: int) -> Tensor:
+        self._sync_train_rhs_features_for_batch(batch)
         # Collect ground-truth links:
         if self.task_type == TaskType.TEMPORAL_LINK_PREDICTION:
             rhs_y_index, lhs_y_batch, edge_weight = self.get_ground_truth(batch)
@@ -539,17 +678,18 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
     def on_evaluation_start(self, stage: TrainingStage):
         super().on_evaluation_start(stage)
 
+        eval_anchor = self._rhs_feature_anchor_ns(stage)
         self.valid_rhs_node_idx = self._canonical_rhs_node_ids(self.device)
         if self.task_type == TaskType.TEMPORAL_LINK_PREDICTION:
-            if stage == TrainingStage.VAL:
-                stage_time = self.datamodule.val_time
-            else:
-                assert stage == TrainingStage.TEST
-                stage_time = self.datamodule.test_time
-            # ``val_time`` / ``test_time`` may be ``None`` on TT-NG; then we
-            # can't apply the temporal filter, so retain the canonical set.
-            if stage_time is not None:
-                seed_time = int(stage_time[0])
+            # Anchor candidate validity at the same timestamp as RHS feature
+            # fetches so nodes created after the stage-min feature anchor are
+            # never leaked into the candidate set on versioned RHS tables.
+            if eval_anchor is not None:
+                seed_time = (
+                    int(eval_anchor.reshape(-1)[0].item())
+                    if isinstance(eval_anchor, torch.Tensor)
+                    else int(eval_anchor)
+                )
                 self.valid_rhs_node_idx = (
                     self._get_valid_rhs_idx_for_seed_time(
                         seed_time, self.device))
@@ -558,10 +698,14 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
         # Only feature/fusion modes (re)fetch features; lookup builds the MIPS
         # index from the learned table and must not touch feature_store.
         if self.rhs_emb_mode.use_rhs_feature:
-            self.rhs_embedding.fetch_feats(
+            with anchored_feature_store(
                 self.datamodule.feature_store,
-                self.rhs_name,
-            )
+                eval_anchor,
+            ):
+                self.rhs_embedding.fetch_feats(
+                    self.datamodule.feature_store,
+                    self.rhs_name,
+                )
 
         self._mips_index = self.rhs_embedding.get_mips_index()
 
@@ -697,10 +841,14 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
         self.valid_rhs_node_idx = None
         self.rhs_embedding.filter(self._canonical_rhs_node_ids(self.device))
         if self.rhs_emb_mode.use_rhs_feature:
-            self.rhs_embedding.fetch_feats(
+            with anchored_feature_store(
                 self.datamodule.feature_store,
-                self.rhs_name,
-            )
+                self._rhs_feature_anchor_ns(TrainingStage.TRAIN),
+            ):
+                self.rhs_embedding.fetch_feats(
+                    self.datamodule.feature_store,
+                    self.rhs_name,
+                )
         self.clear_mips_index()
 
     # Prediction Callbacks ####################################################
@@ -718,10 +866,18 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
         # Pass feature_store only for feature/fusion (lookup builds the MIPS
         # index from the learned table).
         if self.rhs_emb_mode.use_rhs_feature:
-            self._mips_index = self.rhs_embedding.get_mips_index(
-                feature_store=self.datamodule.feature_store,
-                table_name=self.rhs_name,
-            )
+            with anchored_feature_store(
+                self.datamodule.feature_store,
+                self._rhs_feature_anchor_ns(TrainingStage.PRED),
+            ):
+                self.rhs_embedding.fetch_feats(
+                    self.datamodule.feature_store,
+                    self.rhs_name,
+                )
+                self._mips_index = self.rhs_embedding.get_mips_index(
+                    feature_store=self.datamodule.feature_store,
+                    table_name=self.rhs_name,
+                )
         else:
             self._mips_index = self.rhs_embedding.get_mips_index()
 

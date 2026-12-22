@@ -260,15 +260,30 @@ def test_last_first_fkey(
     graph = create_mock_graph()
     parser = PQLParser()
     validator = PredictiveQueryValidator(graph)
+
+    # Non-loop FK is allowed for FIRST/LAST.
     query = (f'PREDICT {aggr}(TRANS.STORE, 0, 2) '
              f'FOR EACH USERS.USERS_ID')
-    parsed_query = parser.to_parsed_predictive_query(query)
     validated_query, response = validator.validate_predictive_query(
-        parsed_query)
-    assert not response.ok
-    assert validated_query is None
-    assert response.errors[0].title == (
-        'Aggregation not supported on foreign key columns')
+        parser.to_parsed_predictive_query(query))
+    assert response.ok
+    assert validated_query is not None
+
+    # Entity-loop FK and PK are still rejected.
+    loop_query = (f'PREDICT {aggr}(TRANS.USER, 0, 2) '
+                  f'FOR EACH USERS.USERS_ID')
+    validated_loop, loop_resp = validator.validate_predictive_query(
+        parser.to_parsed_predictive_query(loop_query))
+    assert not loop_resp.ok and validated_loop is None
+    assert loop_resp.errors[0].title == 'Nothing to predict'
+
+    pk_query = (f'PREDICT {aggr}(TRANS.TRANSACTION_ID, 0, 2) '
+                f'FOR EACH USERS.USERS_ID')
+    validated_pk, pk_resp = validator.validate_predictive_query(
+        parser.to_parsed_predictive_query(pk_query))
+    assert not pk_resp.ok and validated_pk is None
+    assert pk_resp.errors[0].title == (
+        'Aggregation not supported on primary key columns')
 
 
 def test_entity_table_in_target_filter_link_prediction(

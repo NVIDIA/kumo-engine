@@ -137,17 +137,23 @@ def default_target_time_range(
     assert range_start is not None
     assert range_end is not None
     assert min_date is not None
-    assert target_filter_range is not None
+    if entity_filter_range is None and target_filter_range is None:
+        return range_start, range_end, None
     if entity_filter_range is None:
         filtered_range = target_filter_range
+    elif target_filter_range is None:
+        filtered_range = entity_filter_range
     else:
         filtered_range = DateOffsetRange.merge_ranges(
             entity_filter_range, target_filter_range)
     f_buffer = None
     assert filtered_range is not None
     if filtered_range.start_date_offset is not None:
+        target_start = (target_range.start_date_offset
+                        if target_range.start_date_offset is not None
+                        else DateOffset(days=0))
         filter_history = DateOffsetRange.date_offset_subtract(
-            target_range.start_date_offset, filtered_range.start_date_offset)
+            target_start, filtered_range.start_date_offset)
         if min_date + filter_history > range_start:
             f_buffer = min_date + filter_history - range_start
             range_start = min_date + filter_history

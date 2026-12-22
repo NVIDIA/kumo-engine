@@ -349,6 +349,7 @@ pub struct DiskGraphTTBuilder {
     current_ops: Vec<BuilderOp>,
     target_stype: Option<String>,
     fkey_mapping: Option<Vec<tt::TTFKeySpec>>,
+    history_semantics: tt::HistorySemantics,
 }
 
 struct TemporalArgs {
@@ -393,7 +394,24 @@ impl DiskGraphTTBuilder {
             current_ops: Vec::new(),
             target_stype: None,
             fkey_mapping: None,
+            history_semantics: tt::HistorySemantics::WindowEnd,
         })
+    }
+
+    /// Set history semantics for temporal aggregations over versioned tables/edges.
+    /// Accepted values: "window_end" (default), "fact_time", "anytime_in_window".
+    fn set_history_semantics(&mut self, semantics: &str) -> PyResult<()> {
+        self.history_semantics = match semantics {
+            "window_end" => tt::HistorySemantics::WindowEnd,
+            "fact_time" => tt::HistorySemantics::FactTime,
+            "anytime_in_window" => tt::HistorySemantics::AnytimeInWindow,
+            other => {
+                return Err(crate::DiskgraphConfigError::new_err(format!(
+                    "unknown history_semantics {other:?} (expected 'window_end', 'fact_time', or 'anytime_in_window')"
+                )));
+            }
+        };
+        Ok(())
     }
 
     /// `FOR EACH {table}.{column}`.
@@ -791,6 +809,7 @@ impl DiskGraphTTBuilder {
             lp_resolution: None,
             lp_rhs_is_temporal: false,
             fact_pseudo_time: None,
+            history_semantics: self.history_semantics,
         })
     }
 }

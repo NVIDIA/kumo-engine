@@ -19,7 +19,7 @@ from kumoapi.model_plan import (
     RHSEmbeddingMode,
     WeightMode,
 )
-from pydantic import ConfigDict, model_validator
+from pydantic import ConfigDict, field_serializer, model_validator
 from pydantic.dataclasses import dataclass
 from pydantic_core import ArgsKwargs
 from torch_geometric.sampler.base import NumNeighbors, SubgraphType
@@ -72,7 +72,7 @@ def _unglue_edge_type_key(key: Any) -> Any:
     # PyG's EdgeTypeStr rejects. Other valid keys must remain unchanged, or
     # get_table_name() would strip their data-source prefixes.
     if isinstance(key, str) and key.count(_KUMO_EDGE_KEY) == 2:
-        return _normalize_edge_type_key(key) or key
+        return tuple(key.split(_KUMO_EDGE_KEY, 2))
     return key
 
 
@@ -211,6 +211,37 @@ class SamplerKwargs(CastMixin):
     temporal_strategy: Literal['uniform', 'last'] = 'last'
     subgraph_type: SubgraphType = SubgraphType.directional
     adaptive_sampling: bool = False
+
+    @field_serializer('num_neighbors')
+    def _serialize_num_neighbors(self, num_neighbors: NumNeighbors) -> Any:
+        values = num_neighbors.values
+        if isinstance(values, dict):
+            serialized_values = {}
+            for key, value in values.items():
+                if hasattr(key, 'to_tuple'):
+                    src, rel, dst = key.to_tuple()
+                elif isinstance(key, (tuple, list)) and len(key) == 3:
+                    src, rel, dst = key
+                else:
+                    serialized_values[str(key)] = value
+                    continue
+                try:
+                    roundtripped = EdgeTypeStr(
+                        str(EdgeTypeStr(src, rel, dst))).to_tuple()
+                except Exception:
+                    roundtripped = None
+                if roundtripped != (src, rel, dst):
+                    serialized_key = (
+                        f'{src}{_KUMO_EDGE_KEY}{rel}{_KUMO_EDGE_KEY}{dst}'
+                    )
+                else:
+                    serialized_key = str(EdgeTypeStr(src, rel, dst))
+                serialized_values[serialized_key] = value
+            return {
+                'values': serialized_values,
+                'default': num_neighbors.default,
+            }
+        return {'values': values, 'default': num_neighbors.default}
 
     @model_validator(mode='before')
     @classmethod

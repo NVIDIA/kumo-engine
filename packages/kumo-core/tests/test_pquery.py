@@ -1991,3 +1991,136 @@ def test_task_window_is_the_whole_target_range(pql):
         target.end, target.unit)
     assert options["unix_step_size"] == compute_unix_step(
         target.end - target.start, target.unit)
+
+
+def test_open_start_last_target_time_range():
+    from kumo_core.training.timestamps import default_target_time_range
+    from kumoapi.pquery.AST.date_offset_range import DateOffsetRange
+    from kumoapi.typing import TimeUnit
+    from pandas import Timedelta, Timestamp
+
+    bounds = [(Timestamp("2025-01-01"), Timestamp("2025-03-01"))]
+    target_range = DateOffsetRange(None, 7, TimeUnit.DAYS)
+
+    start, end, buf = default_target_time_range(
+        bounds,
+        target_range=target_range,
+        entity_filter_range=None,
+        target_filter_range=None,
+    )
+    assert start == Timestamp("2025-01-01")
+    assert end == Timestamp("2025-03-01")
+    assert buf is None
+
+    entity_range = DateOffsetRange(-14, 0, TimeUnit.DAYS)
+    start_f, end_f, buf_f = default_target_time_range(
+        bounds,
+        target_range=target_range,
+        entity_filter_range=entity_range,
+        target_filter_range=None,
+    )
+    assert start_f == Timestamp("2025-01-15")
+    assert end_f == Timestamp("2025-03-01")
+    assert buf_f == Timedelta(days=14)
+
+
+def test_virtual_versions_propagates_fkeys_task_type_and_ast_detection():
+    from kumo_core.pquery import add_virtual_versions_tables
+    from kumoapi.graph import ColumnKey
+
+    temporal_cfg = {
+        "tables": [
+            {
+                "table_name": "groups",
+                "source_table_name": "main.schema.groups",
+                "pkey": {"name": "group_id", "dtype": "int64", "stype": "ID"},
+                "cols": [{"name": "region", "dtype": "string", "stype": "categorical"}],
+                "fkeys": [],
+            },
+            {
+                "table_name": "tickets",
+                "source_table_name": "main.schema.tickets",
+                "pkey": {"name": "ticket_id", "dtype": "int64", "stype": "ID"},
+                "time_col": {"name": "created_at", "dtype": "time", "stype": "timestamp"},
+                "cols": [
+                    {"name": "score", "dtype": "float64", "stype": "numerical"},
+                    {"name": "parent_id", "dtype": "int64", "stype": "ID"},
+                ],
+                "fkeys": [
+                    {
+                        "name": "group_id",
+                        "dtype": "int64",
+                        "stype": "ID",
+                        "dst_table": "groups",
+                        "dst_key": "group_id",
+                    },
+                    {
+                        "name": "parent_id",
+                        "dtype": "int64",
+                        "stype": "ID",
+                        "dst_table": "tickets",
+                        "dst_key": "ticket_id",
+                    },
+                ],
+            },
+        ],
+    }
+    virtual_versions = {
+        "tickets": {
+            "changed_columns": ["score"],
+            "mutable_fkeys": ["group_id"],
+        }
+    }
+
+    # 1. add_virtual_versions_tables propagates non-self-loop FK col_groups
+    #    without adding self-loop FKs to the base PK group.
+    api_graph = add_virtual_versions_tables(
+        to_api_graph(normalize_graph(temporal_cfg)),
+        virtual_versions,
+    )
+    groups_fk_group = next(
+        g for g in api_graph.col_groups
+        if ColumnKey("groups", "group_id") in g.columns
+    )
+    assert ColumnKey("tickets__versions", "group_id") in groups_fk_group.columns
+    tickets_pk_group = next(
+        g for g in api_graph.col_groups
+        if ColumnKey("tickets", "ticket_id") in g.columns
+    )
+    assert ColumnKey("tickets__versions", "ticket_id") in tickets_pk_group.columns
+    assert ColumnKey("tickets__versions", "parent_id") not in tickets_pk_group.columns
+
+    # 2. _task_type resolves FK on T__versions via base_table (LIST_DISTINCT -> link pred).
+    lp = parse_and_validate_query(
+        "PREDICT LIST_DISTINCT(tickets__versions.group_id, 0, 7, days) "
+        "RANK TOP 5 FOR EACH tickets.ticket_id",
+        temporal_cfg,
+        virtual_versions=virtual_versions,
+    )
+    assert lp.task_type == "temporal_link_prediction"
+    assert lp.rhs_node_type == "groups"
+
+    # 3. parse_and_validate_query inspects parsed AST tables, not raw substrings:
+    #    a string literal mentioning 'users__versions' on a non-temporal graph
+    #    must not add virtual tables or fail static-query validation.
+    static_cfg = {
+        "tables": [
+            {
+                "table_name": "users",
+                "source_table_name": "main.schema.users",
+                "pkey": {"name": "id", "dtype": "int64", "stype": "ID"},
+                "cols": [
+                    {"name": "note", "dtype": "string", "stype": "categorical"},
+                    {"name": "score", "dtype": "float64", "stype": "numerical"},
+                ],
+                "fkeys": [],
+            },
+        ],
+    }
+    validated = parse_and_validate_query(
+        "PREDICT users.score FOR EACH users.id "
+        "WHERE users.note = 'users__versions'",
+        static_cfg,
+        virtual_versions={"users": {"changed_columns": ["score"]}},
+    )
+    assert validated.task_type == "regression"

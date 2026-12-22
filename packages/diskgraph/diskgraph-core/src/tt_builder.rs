@@ -78,6 +78,18 @@ pub fn is_seed_task_column(name: &str) -> bool {
 use crate::time::{Abs, Dur, UnitSystem};
 use serde::{Deserialize, Serialize};
 
+// ─── History semantics ───────────────────────────────────────────────────────
+
+/// Temporal evaluation semantics for aggregations over versioned tables and mutable FKs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySemantics {
+    #[default]
+    WindowEnd,
+    FactTime,
+    AnytimeInWindow,
+}
+
 // ─── Top-level plan ──────────────────────────────────────────────────────────
 
 /// A fully-specified training-table execution plan, parameterised by
@@ -134,6 +146,10 @@ pub struct DiskGraphTTPlan<U: UnitSystem> {
     /// Static LP fact table; gen writes a per-row pseudo time for it.
     #[serde(default)]
     pub fact_pseudo_time: Option<FactPseudoTimeSpec>,
+
+    /// Evaluation semantics for versioned tables and mutable FKs.
+    #[serde(default)]
+    pub history_semantics: HistorySemantics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -937,6 +953,7 @@ mod tests {
             lp_resolution: None,
             lp_rhs_is_temporal: false,
             fact_pseudo_time: None,
+            history_semantics: HistorySemantics::default(),
         };
 
         let json = serde_json::to_string(&plan).unwrap();

@@ -169,6 +169,7 @@ impl TypeState {
             self.index_map.shrink_to(threshold);
         }
 
+        self.builders = None;
         self.builder_rows = 0;
         self.builder_bytes = 0;
     }

@@ -49,7 +49,10 @@ from .task_dataset import (
 )
 from .train.autoregression import FUTURE_LABELS_COL
 from .training.runtime import DiskgraphTrainingRuntime
-from .training.table import apply_reference_resolution
+from .training.table import (
+    apply_reference_resolution,
+    validate_history_semantics,
+)
 from .training.validation import require_single_anchor, validate_anchor_time
 from .types.enums import PredictionArtifactType, TaskType
 
@@ -71,6 +74,10 @@ class PredictionTableRequest:
     tt_id: str
     task_dataset: TaskDatasetMaterializeSpec
     compiler_options: Mapping[str, Any] | None = None
+    history_semantics: str = "window_end"
+
+    def __post_init__(self) -> None:
+        validate_history_semantics(self.history_semantics)
 
 
 @dataclass(frozen=True)
@@ -125,6 +132,7 @@ def generate_prediction_table(
         "is_prediction": True,
         "target_stype": query.target_stype,
         "entity_time_col": request.graph.table(query.entity_table).time_column,
+        "history_semantics": request.history_semantics,
     }
     forecast_options = dict(request.compiler_options or {})
     allowed = {"lag_offsets_secs", "yoy_offsets_secs", "future_offsets_secs"}
@@ -553,6 +561,7 @@ class _PredictionWorkerConfig(NamedTuple):
     ignore_time_col: bool = False
     accelerator: str = 'auto'
     count_edges: Optional[Dict[str, Tuple[float, ...]]] = None
+    removal_capture_root: str | None = None
 
 
 def _score_prediction_shard(
@@ -599,6 +608,29 @@ def _score_prediction_shard(
     collector = PredictionArtifactStatsCollector(
         str(generation),
         tuple(sorted(config.artifacts, key=lambda kind: kind.value)))
+    capture = None
+    if config.removal_capture_root is not None:
+        from kumo_core.explain.removal_capture import bundle_fingerprints
+        from kumo_core.train.diskgraph_nested_trainer import _edge_types_from_index_metadata
+        trainer.eval_loader_kwargs = dict(trainer.eval_loader_kwargs or {}, batch_size=1)
+        capture = {
+            'root': config.removal_capture_root,
+            'provenance': {
+                'run_id': config.run_id, 'graph_snapshot_id': config.graph_snapshot_id,
+                'source_config_sha256': config.source_config_sha256,
+                'runtime_config_sha256': config.runtime_config_sha256,
+                'model_reconstruction': {
+                    'task': task.to_dict(), 'metadata': dict(manifest.metadata),
+                    'feature_schema': dict(manifest.feature_schema),
+                    'graph_runtime_metadata': {
+                        'node_types': manifest.graph_runtime_metadata.get('node_types', []),
+                        'edge_types': [{'src': src, 'rel': rel, 'dst': dst}
+                                       for src, rel, dst in _edge_types_from_index_metadata(manifest.graph_runtime_metadata)],
+                    },
+                },
+                **bundle_fingerprints(config.model_dir),
+            },
+        }
     trainer.predict(
         output_dir=str(generation),
         artifact_stats_collector=collector,
@@ -620,6 +652,7 @@ def _score_prediction_shard(
         task_manifest=manifest,
         binary_labels=config.binary_threshold is not None,
         prediction_counts=counts,
+        removal_capture=capture,
     )
     if counts is not None:
         from kumo_core.prediction_counts import save_counts
@@ -656,6 +689,7 @@ def score_prediction(
     accelerator: str = 'auto',
     count_edges: Mapping[str, Tuple[float, ...]] | None = None,
     diskgraph_runtime: DiskgraphTrainingRuntime | None = None,
+    removal_capture_root: str | None = None,
 ) -> Any:
     """Score partitions and publish bounded metadata using the hosted protocol.
 
@@ -671,6 +705,10 @@ def score_prediction(
     validate_prediction_workers(num_workers)
     if diskgraph_runtime is not None and num_workers != 1:
         raise ValueError("Cluster sampling requires prediction num_workers=1.")
+    if removal_capture_root is not None and (num_workers != 1 or accelerator != 'cpu'):
+        raise ValueError('Input retention requires one local CPU scorer')
+    if removal_capture_root is not None and diskgraph_runtime is not None:
+        raise ValueError('Input retention requires local sampling')
     from .task_dataset import DiskgraphTaskManifest
 
     prediction_dir = Path(output_dir) if output_dir is not None else (
@@ -735,6 +773,7 @@ def score_prediction(
         embedding_models=embedding_models,
         accelerator=accelerator,
         count_edges=None if count_edges is None else dict(count_edges),
+        removal_capture_root=removal_capture_root,
     )
     if worker_count == 1:
         references = [

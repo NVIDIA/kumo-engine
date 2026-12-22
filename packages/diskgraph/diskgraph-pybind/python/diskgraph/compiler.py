@@ -4,7 +4,7 @@
 
 import json
 from copy import deepcopy
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from kumoapi.pquery.AST import (Aggregation, ASTNode, Column, Condition,
                                 Constant, Filter, Join, LogicalOperation)
@@ -132,6 +132,9 @@ class DiskGraphPlanCompiler:
         yoy_offsets_secs: Optional[List[int]] = None,
         split: Optional[SplitSpec] = None,
         start_time: Optional[int] = None,
+        history_semantics: Literal[
+            "window_end", "fact_time", "anytime_in_window"
+        ] = "window_end",
     ) -> str:
         """
         Build the DiskGraph execution plan.
@@ -169,6 +172,9 @@ class DiskGraphPlanCompiler:
             split: Optional canonical SplitSpec. Legacy dict payloads are not supported.
             start_time: Optional training start time in ``input_timestamp_unit``,
                 for warning when the index clock truncates the first anchor before it.
+            history_semantics: Point-in-time evaluation semantics for versioned tables
+                and mutable foreign keys: ``"window_end"`` (default, Semantics A),
+                ``"fact_time"`` (Semantics B), or ``"anytime_in_window"`` (Semantics C).
         """
         task_type = task_type.lower()
         if task_type not in VALID_TASK_TYPES:
@@ -177,6 +183,7 @@ class DiskGraphPlanCompiler:
         # 0. Target semantic type
         self.builder.set_target_stype(target_stype)
         self.builder.set_is_prediction(is_prediction)
+        self.builder.set_history_semantics(history_semantics)
 
         # 1. Temporal Spec — pass raw timestamps with declared source unit to
         # Rust, which converts to the index unit system via UnitSystem trait.

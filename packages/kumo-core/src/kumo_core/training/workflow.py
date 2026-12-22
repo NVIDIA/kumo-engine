@@ -52,6 +52,7 @@ from ..pquery import (
     resolve_query_forecast,
     table_row_count,
     to_plan_graph,
+    validate_history_semantics,
 )
 from ..resolved_task import (
     ResolvedNumericalTask,
@@ -169,8 +170,10 @@ class TrainingWorkflowRequest:
     #: Explicit train-table anchor timestamps. Empty derives them from the
     #: DiskGraph column statistics of the query's own time columns.
     timestamps: tuple[int, ...] = ()
+    history_semantics: str = "window_end"
 
     def __post_init__(self) -> None:
+        validate_history_semantics(self.history_semantics)
         if not isinstance(self.query, ValidatedNativeQuery):
             raise TypeError("query must be ValidatedNativeQuery")
         if not isinstance(self.graph, NativeGraph):
@@ -221,12 +224,23 @@ class TrainingWorkflowRequest:
             search: search_options.AutoMLSearchOptions | None = None,
             custom_training_table: PreparedCustomTrainingTable | None = None,
             timestamps: tuple[int, ...] = (),
+            history_semantics: str = "window_end",
+            virtual_versions: Mapping[str, Any] | None = None,
     ) -> "TrainingWorkflowRequest":
         """Validate plain graph/query inputs before any materialization."""
 
         resolved_graph = normalize_graph(graph)
+        validated_query = (
+            parse_and_validate_query(
+                predictive_query,
+                resolved_graph,
+                virtual_versions=virtual_versions,
+            )
+            if virtual_versions else
+            parse_and_validate_query(predictive_query, resolved_graph)
+        )
         return cls(
-            query=parse_and_validate_query(predictive_query, resolved_graph),
+            query=validated_query,
             graph=resolved_graph,
             prepared_graph=prepared_graph,
             run_id=run_id,
@@ -239,6 +253,7 @@ class TrainingWorkflowRequest:
             search=search or search_options.AutoMLSearchOptions(),
             custom_training_table=custom_training_table,
             timestamps=timestamps,
+            history_semantics=validate_history_semantics(history_semantics),
         )
 
 
@@ -368,6 +383,7 @@ def build_training_task_plan(
         graph_index_id=request.prepared_graph.index_id,
         timestamps=request.timestamps,
         purpose=purpose,
+        history_semantics=request.history_semantics,
     )
 
 

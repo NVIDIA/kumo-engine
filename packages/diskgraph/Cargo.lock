@@ -1919,6 +1919,7 @@ dependencies = [
  "libc",
  "lz4_flex 0.12.2",
  "memmap2",
+ "rayon",
  "rustyline",
  "serde",
  "serde_json",

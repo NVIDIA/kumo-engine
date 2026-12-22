@@ -47,8 +47,8 @@ def wheel(tmp_path, platform='manylinux_2_34_aarch64', updates=None,
     info = 'kumo_engine-1.0.dist-info'
     windows = platform == 'win_amd64'
     files = {name + '/__init__.py': b'# package' for name in
-             ('kumo/engine', 'kumo/pytorch', 'kumo_core', 'kumoapi', 'kumopql',
-              'diskgraph')}
+             ('kumo/engine', 'kumo/fm', 'kumo/pytorch', 'kumo_core',
+              'kumoapi', 'kumopql', 'diskgraph')}
     files.update({
         info + '/METADATA': b'Name: kumo-engine\nRequires-Python: >=3.11\n'
         b'License-Expression: Apache-2.0\n',
@@ -58,6 +58,7 @@ def wheel(tmp_path, platform='manylinux_2_34_aarch64', updates=None,
         'kumo_bundle_manifest.json': b'{}',
         'diskgraph/_c.pyd' if windows else 'diskgraph/_c.abi3.so':
         pe() if windows else elf(),
+        'kumo/fm/native_json.py': b'# pure-Python FM JSON wrapper',
         'diskgraph/bin/ingest.exe' if windows else 'diskgraph/bin/ingest':
         pe('kernel32.dll') if windows else elf(),
     })
@@ -136,6 +137,7 @@ def test_unknown_dependency_diagnostics(tmp_path):
 
 @pytest.mark.parametrize('missing', [
     'diskgraph/bin/ingest',
+    'kumo/fm/__init__.py',
     'kumo_engine-1.0.dist-info/licenses/THIRD-PARTY.txt'])
 def test_missing_payload(tmp_path, missing):
     with pytest.raises(ValueError, match='Missing wheel payload'):

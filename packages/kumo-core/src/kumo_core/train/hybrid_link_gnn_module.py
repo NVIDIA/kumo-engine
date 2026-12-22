@@ -476,6 +476,7 @@ class HybridLinkGNNLightningModule(ShallowRHSLinkGNNLightningModule):
     # Training Callbacks ######################################################
 
     def train_step(self, batch: HeteroData, batch_idx: int) -> Tensor:
+        self._sync_train_rhs_features_for_batch(batch)
         out = self.common_step(batch)  # NOTE `lhs_emb` is unprojected.
 
         rhs_y_index, lhs_y_batch, edge_weight = self.get_ground_truth(batch)

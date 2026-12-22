@@ -330,3 +330,75 @@ keep their recorded `run_id`, even when the directory is renamed. Prediction Par
 exports, connector reloads, and model bundles do not include these diagnostics.
 Keep `xai.run_root` until diagnostics are no longer needed; scratch cleanup
 removes them.
+
+
+## Experimental exact record removal
+
+Retain a prediction's sampled inputs to measure how its score changes when one related source record is omitted.
+The trained model, target, prediction time and surviving sampled records stay fixed.
+Each requested physical record is removed independently, including all its sampled occurrences and incident edges.
+Source data is never changed and replacement neighbors are not sampled.
+
+The initial scope is Linux CPU binary node classification with binary cross-entropy or focal loss, float32 weights and one Torch thread.
+Retention supports dense features and nested multicategorical features; sequence feature columns are not supported.
+Exact removal uses the native model and does not require an estimator architecture profile.
+Replay requires the original Torch version and compatible CPU numerical settings.
+Construct the trainer with `accelerator="cpu"` before fitting, or reload a saved model with `Trainer.load(model_dir, accelerator="cpu")`; the default `"auto"` is not accepted for retention.
+
+```python
+import torch
+from kumo.engine import RemovalEvidence, RecordRemovalResult
+
+torch.set_num_threads(1)
+prediction = trainer.predict(snapshot, retain_removal_inputs=True)
+prediction_id = prediction.frame.iloc[0]["prediction_id"]
+prediction.removal_evidence.export("retained-removal-inputs")
+
+bundle = RemovalEvidence.load("retained-removal-inputs")
+result = bundle.record_removals(
+    model=trainer, prediction_id=prediction_id, method="exact", max_records=128,
+)
+print(result.frame)
+
+# Evaluate selected records independently, using their stable owner IDs.
+owner_ids = result.frame["owner_id"].tolist()[:3]
+selected = bundle.record_removals(
+    model=trainer, prediction_id=prediction_id, method="exact",
+    records=owner_ids, max_records=128,
+)
+selected.export("record-removals.json")
+restored = RecordRemovalResult.load("record-removals.json")
+```
+
+Retention is opt-in and adds `prediction_id` to the prediction dataframe only when enabled.
+That ID directly selects the original evidence, even when an entity has multiple prediction times.
+`removal_evidence` contains the sampled inputs and score metadata needed to reproduce those predictions.
+It scores one seed per batch with one local CPU scorer and increases storage.
+Export the retained inputs before deleting the prediction scratch directory.
+Evidence and result exports contain no model weights; keep the fitted trainer or a trusted saved model bundle for replay.
+
+Each call chooses one method; this interface provides `method="exact"`.
+Rows expose `raw_without`, `probability_without`, `raw_change`, `probability_change`, and `status`.
+Changes are **without minus original**, in the recorded encoded-positive class, with its original class label included.
+Native calibration is applied at each endpoint; probability changes are fractions, not percentage points.
+Singleton effects are neither additive joint effects nor causal effects.
+Target aliases and training context are protected.
+
+Loading checks the shared manifest and indexes the authenticated inventory once, without reading the sampled neighborhoods.
+Each request checks shared metadata and the requested record and sample; missing or corrupt unrelated samples do not block it.
+Call `bundle.validate()` to audit all payloads explicitly; exporting performs that full audit.
+Original raw score and calibrated probability must replay exactly before any removals execute.
+Scoring runs in a separate process to isolate the caller's numerical settings.
+Exact scoring reuses unchanged table encodings and eligible relation outputs within a request while re-encoding the entire changed table.
+Unsupported reuse paths execute full native scoring.
+
+`result.data["coverage"]` reports eligible, protected, selected and completed counts.
+With `records=None`, `max_records` caps selection in stable owner-ID order and reports truncation; this is not an importance ranking.
+An explicit `records` list returns only those owners, and an empty list returns an empty result.
+The 120-second `timeout_seconds` default bounds the scoring subprocess, excluding evidence validation and model staging.
+`max_sample_bytes` defaults to 64 MiB per retained sample.
+
+`RecordRemovalError.code` distinguishes invalid or incomplete evidence, unsupported runtimes or methods, mismatched models, protected owners and budget refusals.
+Missing original samples cannot be recovered by resampling; create a new prediction with a new identity instead.
+Keep result exports outside retained evidence directories, including after reopening results.
+Joint removals, dependency propagation and feature edits are outside this interface.

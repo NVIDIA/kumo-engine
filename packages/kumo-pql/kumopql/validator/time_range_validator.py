@@ -307,8 +307,15 @@ class TimeRangeValidator:
                              f"as it would fail during batch prediction due to "
                              f"unavailable future data. Consider using the "
                              f"ASSUMING clause for future scenarios instead.")))
+        allow_carry_forward_last = (
+            query_name == self.TARGET
+            and node.aggr == AggregationType.LAST
+            and problem_type != ProblemType.FORECAST
+            and node.aggr_time_range.is_open
+            and node.aggr_time_range.end > 0
+        )
         if ((node.aggr_time_range.is_open or node.aggr_time_range.start < 0)
-                and not allow_past_looking):
+                and not allow_past_looking and not allow_carry_forward_last):
             response.errors.append(
                 ValidationError(
                     title="Invalid time range",

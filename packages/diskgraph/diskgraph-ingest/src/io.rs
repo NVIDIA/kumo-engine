@@ -29,7 +29,7 @@ fn is_temp_rel_path(rel: &str) -> bool {
 /// files and anything already in `known`, and emits the (rel_path,
 /// absolute_path, size) tuple. Bytes are NOT read here — the mirror
 /// submit streams them from disk directly so memory stays bounded.
-fn walk_local_files(
+pub(crate) fn walk_local_files(
     root: &Path,
     dir: &Path,
     known: &std::collections::HashSet<String>,

@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use crate::coercion::CoercionKind;
 use crate::graph_config::IngestedType;
+use crate::versions::VersionsReport;
 
 // ============================================================================
 // Key Parsing Errors (runtime)
@@ -220,4 +221,17 @@ pub enum ConvertError {
         column: String,
         format: String,
     },
+}
+
+#[derive(Debug, Error)]
+#[error("build_versions refused the history: {}", refusal_counts(.0))]
+pub struct VersionsGateError(pub VersionsReport);
+
+fn refusal_counts(report: &VersionsReport) -> String {
+    report
+        .refusals
+        .iter()
+        .map(|(reason, group)| format!("{reason} ({})", group.count))
+        .collect::<Vec<_>>()
+        .join("; ")
 }

@@ -1,8 +1,8 @@
 # Releasing kumo-engine
 
 `kumo-engine` is published as one wheel that bundles `kumo-api`, `kumo-pql`,
-`kumo-core`, `kumo-pytorch`, DiskGraph and every provider package
-(`kumo-snowflake`, `kumo-databricks`, ...).
+`kumo-core`, `kumo-pytorch`, `kumo-fm`, DiskGraph and every provider package (`kumo-snowflake`,
+`kumo-databricks`, ...).
 Provider *code* ships in every install; their third-party dependencies come
 with the matching extra:
 
@@ -20,8 +20,12 @@ Provider code must be imported at the point of use, never at module top level,
 so a bare install can still `import kumo.engine`
 (`packages/kumo-engine/test/test_optional_imports.py` enforces this).
 
-`kumo-api`, `kumo-pql`, `kumo-core`, `kumo-pytorch` and every provider are
-always bundled.
+`kumo-api`, `kumo-pql`, `kumo-core`, `kumo-pytorch`, `kumo-fm` and every provider
+are always bundled. The explicit experimental package list in the build script
+contains PyTorch and FM; other experimental packages stay excluded.
+`pip install kumo-engine` includes FM dependencies, including PyArrow 24,
+without DuckDB or SDM.
+Frozen-bundle and DuckDB benchmark tooling is not included in the wheel.
 Kumo-owned source uses Apache-2.0; bundled third-party source and native
 components retain their obligations in `THIRD-PARTY.txt`.
 `kumo-glove-6b-50d` stays a separate PyPI dependency through the `text` extra;
@@ -30,7 +34,7 @@ uses by default to encode text columns; without it, a text column cannot be
 encoded and the error asks for `pip install "kumo-engine[text]"`.
 `torch-geometric>=2.8.1,<3` is also resolved separately at install time.
 
-`kumo-pytorch` (`kumo.pytorch`, experimental) is the only bundled package from `packages/experimental/`. Like a provider, its code ships in every install, and the `pytorch` extra adds the dependencies only it needs.
+Like a provider, `kumo-pytorch` (`kumo.pytorch`, experimental) ships its code in every install, and the `pytorch` extra adds the dependencies only it needs.
 
 Faiss is selected at install time: `faiss-gpu==1.14.3` on Linux x86-64 and
 `faiss-cpu==1.14.3` on macOS and Windows. These markers live on the engine's direct
@@ -74,6 +78,7 @@ The root [`VERSION`](../../VERSION) file is the only place the version is
 written, and it is shared by kumo-engine, kumo-sdk, the platform, the Studio
 images and the Helm charts. `scripts/stamp_version.py` copies it into
 `kumo.engine._version` (which becomes the engine wheel's metadata version),
+`kumo.fm.__about__` (the experimental FM component version),
 `kumoai_studio/_version.py` (the SDK wheel's version), the platform's
 `common_utils/version_file.py` and the charts; CI checks they agree.
 

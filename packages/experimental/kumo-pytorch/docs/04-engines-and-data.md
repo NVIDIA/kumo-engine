@@ -128,6 +128,13 @@ parquet = kp.Dataset(
 request = kp.SampleRequest(sample_id="user-1-jan-10", entity_id=1, as_of_time=datetime(2024, 1, 10))
 ```
 
+For a small request built in code, `plan.materialize` also accepts
+`AnchorTable(InMemoryRows(rows), ...)` with nonempty, consistently typed rows.
+This supports native columnar graph batches without writing a caller-owned anchor
+Parquet file. The native seed extension and its scratch files remain task-owned
+under the engine's captured Kumo root; base datasets still require local Parquet.
+Empty in-memory anchors have no declared Arrow schema and are refused.
+
 Each table in the schema is bound to one Parquet source, which can be a single
 file, a directory or a glob. A dataset binds exactly the contract's tables, and
 it doesn't name an engine. The DiskGraph engine reads `Parquet` sources, and the
@@ -296,6 +303,51 @@ sources move, open it with `from_snapshot(snapshot)` without a dataset.
 column by column, without building a Python record per event. It refuses raw types
 that a model tensor can't hold (strings, dates, decimals) before fetching any
 rows, rather than converting them.
+
+### Temporal history (audit logs, snapshots, and SCD2)
+
+When entity tables mutate over time, pass `history` (a mapping or path to a JSON
+file) to `DiskGraphEngine` to build point-in-time version sidecars alongside the
+base index. Each table entry under `history["tables"]` declares exactly one
+source kind:
+
+- `audit_log`: change rows with key, column, old/new value, and `changed_at`
+  columns (or a single top-level unified `audit_log` with `table_column`).
+- `snapshots`: either one Parquet file per snapshot paired 1:1 with ISO-8601
+  `times`, or stacked Parquet files carrying a `snapshot_time` column (with
+  optional `ignore_columns`).
+- `scd2`: Slowly Changing Dimension type 2 Parquet files with `valid_from` and
+  `valid_to` columns (and optional `ignore_columns`).
+
+All history paths must be local Parquet files; directories and globs are
+expanded for `audit_log`, `scd2`, and stacked `snapshots` (`snapshot_time`),
+while dated `snapshots` (`times`) require each path entry to resolve to a single
+Parquet file. Pass `allow_mutable_fkeys=True` when history mutates foreign-key
+columns so temporal edge-version sidecars are built too.
+
+<!-- test: skip (history files and dataset belong to the caller) -->
+```python
+engine = kp.DiskGraphEngine(
+    history={
+        "tables": {
+            "accounts": {
+                "scd2": {
+                    "paths": ["/path/to/accounts_scd2.parquet"],
+                    "valid_from": "valid_from",
+                    "valid_to": "valid_to",
+                    "ignore_columns": ["is_current"],
+                }
+            }
+        }
+    },
+    allow_mutable_fkeys=True,
+)
+```
+
+Dataset ingestion supports `history_mode="versions"` (in-place version sidecars
+serving the original schema). Pre-built `versions` or `event_table` snapshots
+can also be opened directly via `DiskGraphEngine.from_snapshot(snapshot)`
+without the source Parquet files.
 
 ### What it supports
 

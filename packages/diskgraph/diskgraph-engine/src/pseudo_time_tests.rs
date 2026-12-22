@@ -50,6 +50,8 @@ fn sample(times: &[u8], fanout: u32, seed: u64, mode: SamplingMode) -> Result<Ve
     engine.sample_segment_edges(
         &node,
         0,
+        node.global_id,
+        0,
         &segment,
         &spec,
         &[],

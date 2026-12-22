@@ -858,18 +858,18 @@ use super::{
 };
 
 /// Test case for roundtrip testing
-struct RoundtripTestCase {
-    name: &'static str,
-    logical_type: IngestedType,
-    encoding: ColumnEncoding,
-    array: ArrayRef,
-    hints: RowAccessHints,
+pub(super) struct RoundtripTestCase {
+    pub(super) name: &'static str,
+    pub(super) logical_type: IngestedType,
+    pub(super) encoding: ColumnEncoding,
+    pub(super) array: ArrayRef,
+    pub(super) hints: RowAccessHints,
     /// Function to verify decoded JSON value
     verify: fn(&serde_json::Value) -> bool,
 }
 
 /// All roundtrip test cases - single source of truth
-fn all_roundtrip_test_cases() -> Vec<RoundtripTestCase> {
+pub(super) fn all_roundtrip_test_cases() -> Vec<RoundtripTestCase> {
     vec![
         // ===== Signed Integers =====
         RoundtripTestCase {

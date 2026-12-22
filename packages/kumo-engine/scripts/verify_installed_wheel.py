@@ -22,8 +22,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
-MODULES = ('kumo.engine', 'kumo.pytorch', 'kumo_core', 'kumoapi', 'kumopql',
-           'diskgraph._c')
+MODULES = ('kumo.engine', 'kumo.fm', 'kumo.fm.native_json',
+           'kumo.pytorch', 'kumo_core', 'kumoapi', 'kumopql', 'diskgraph._c')
 
 
 def check_origin(origin: str | None, prefix: Path) -> str:
@@ -91,6 +91,8 @@ def main() -> None:
     origins = {name: check_origin(importlib.import_module(name).__file__,
                                   Path(sys.prefix)) for name in MODULES}
     diskgraph = importlib.import_module('diskgraph')
+    if not callable(getattr(diskgraph, 'encode_fm_rows', None)):
+        raise ValueError('Installed diskgraph module is missing encode_fm_rows')
     package = Path(check_origin(diskgraph.__file__, Path(sys.prefix))).parent
     ingest = package / 'bin' / ('ingest.exe' if sys.platform == 'win32' else 'ingest')
     if not ingest.is_file() or not os.access(ingest, os.X_OK):

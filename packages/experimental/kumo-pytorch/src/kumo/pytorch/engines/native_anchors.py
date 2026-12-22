@@ -16,9 +16,10 @@ import heapq
 import json
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import UTC
+from datetime import UTC, datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from kumo.pytorch._storage import verify_task_manifest
 from kumo.pytorch.anchors import ALL_ANCHORS, AllAnchors, AnchorTable
 from kumo.pytorch.contract.dtypes import _arrow_scalar_value, _arrow_values
 from kumo.pytorch.contract.sample import SampleRequest, TargetValue, sample_value_types
+from kumo.pytorch.dataset import InMemoryRows
 from kumo.pytorch.engines.parquet_anchors import (
     _anchor_key_array,
     _entity_id_type,
@@ -36,7 +38,9 @@ from kumo.pytorch.engines.parquet_anchors import (
     _physical,
     check_parquet_anchors,
 )
+from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED
 from kumo.pytorch.materialization import _diskgraph_dtype
+from kumo.pytorch.spec import ValidationIssue
 
 
 def _column_values(pa: Any, values: Any, dtype: Any) -> list[Any]:
@@ -67,6 +71,71 @@ def _column_values(pa: Any, values: Any, dtype: Any) -> list[Any]:
     ]
 
 
+def _check_memory_rows(table: AnchorTable) -> None:
+    rows = table.source.rows
+    if not rows:
+        raise ValueError("in-memory anchors require at least one row")
+    columns = set(table.columns)
+    for position, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            raise TypeError(f"in-memory anchor row {position} must be a mapping")
+        missing = columns - row.keys()
+        if missing:
+            raise ValueError(f"in-memory anchor row {position} lacks columns {sorted(missing)}")
+
+
+def _memory_arrow_table(table: AnchorTable) -> Any:
+    import pyarrow as pa
+
+    # Explicitly project every row so later-only, unbound keys cannot change inference.
+    columns = tuple(dict.fromkeys(table.columns))
+    rows = table.source.rows
+    try:
+        arrays: dict[str, Any] = {}
+        for name in columns:
+            values = [row[name] for row in rows]
+            array = pa.array(values)
+            if (
+                pa.types.is_timestamp(array.type)
+                and array.type.unit != "ns"
+                and any(isinstance(v, datetime) and getattr(v, "nanosecond", 0) for v in values)
+            ):
+                array = pa.array(values, type=pa.timestamp("ns", tz=array.type.tz))
+            arrays[name] = array
+        return pa.Table.from_pydict(arrays)
+    except (ValueError, TypeError) as error:
+        raise ValueError(
+            f"in-memory anchors require consistent Arrow-compatible column types: {error}"
+        ) from error
+
+
+def check_native_anchors(table: AnchorTable) -> tuple[ValidationIssue, ...]:
+    if not isinstance(table.source, InMemoryRows):
+        return check_parquet_anchors(table)
+    if table.candidates:
+        entry = DISKGRAPH_UNSUPPORTED["DG-CANDIDATE-SETS"]
+        return (
+            ValidationIssue(
+                "anchors.candidates",
+                "native anchor materialization does not serve candidate sets yet",
+                entry.next_step,
+                entry.code,
+            ),
+        )
+    try:
+        _check_memory_rows(table)
+        _memory_arrow_table(table)
+    except (ValueError, TypeError) as error:
+        return (
+            ValidationIssue(
+                "anchors.source.rows",
+                str(error),
+                "supply nonempty anchor rows containing every bound column",
+            ),
+        )
+    return ()
+
+
 class NativeAnchors:
     """An AnchorTask backed by a TT-NG seed extension, with bounded reads.
 
@@ -80,8 +149,9 @@ class NativeAnchors:
         import pyarrow.compute as pc
         import pyarrow.parquet as pq
 
-        if issues := check_parquet_anchors(table):
+        if issues := check_native_anchors(table):
             raise ValueError(issues[0].describe())
+        memory_data = _memory_arrow_table(table) if isinstance(table.source, InMemoryRows) else None
         self._source, self._sample, self._table = source, sample, table
         self._feature_types = sample_value_types(source.schema, sample)
         self._pa, self._pc = pa, pc
@@ -97,18 +167,34 @@ class NativeAnchors:
         self._length_caches: dict[tuple[str, str], RuntimeLengthCache] = {}
         self._last_length_planning_stats = (0, 0)
         try:
-            self._materialize(pq)
+            self._materialize(pq, memory_data)
         except BaseException:
             self.close()
             raise
 
-    def _materialize(self, pq: Any) -> None:
+    def _materialize(self, pq: Any, memory_data: Any = None) -> None:
         pa, pc = self._pa, self._pc
         table = self._table
-        physical = _physical(table)
-        files = _files(table.source.path)
-        schema = pq.read_schema(files[0])
-        projected = sorted(set(physical.values()))
+        if isinstance(table.source, InMemoryRows):
+            physical = {name: name for name in table.columns}
+            projected = sorted(set(physical.values()))
+            data = memory_data.select(projected)
+            schema = data.schema
+            batches = ((batch, None) for batch in data.to_batches(max_chunksize=32768))
+        else:
+            physical = _physical(table)
+            projected = sorted(set(physical.values()))
+            files = _files(table.source.path)
+            schema = pq.read_schema(files[0])
+            batches = chain.from_iterable(
+                (
+                    (batch, file)
+                    for batch in pq.ParquetFile(file).iter_batches(
+                        columns=projected, batch_size=32768
+                    )
+                )
+                for file in files
+            )
         snapshot = hashlib.sha256(pa.schema([schema.field(name) for name in projected]).serialize())
         self._types = {name: schema.field(column).type for name, column in physical.items()}
         entity = self._source._tables[self._sample.entity.table]
@@ -131,90 +217,87 @@ class NativeAnchors:
         view = Path(self._source._index_path)
         extension = Path(self._temporary.name)
         try:
-            for file in files:
-                for batch in pq.ParquetFile(file).iter_batches(columns=projected, batch_size=32768):
-                    # A record-batch message alone omits dictionary values.
-                    sink = pa.BufferOutputStream()
-                    with pa.ipc.new_stream(sink, batch.schema.remove_metadata()) as writer:
-                        writer.write_batch(batch)
-                    snapshot.update(sink.getvalue())
-                    columns = {name: batch.column(column) for name, column in physical.items()}
-                    # Files may differ in physical type, so each batch is read on its own.
-                    columns[table.entity_id] = _entity_ids(columns[table.entity_id], key, file)
-                    entities = _anchor_key_array(columns[table.entity_id], key)
-                    dense = self._source._sampler.lookup_node_ids(
-                        self._sample.entity.table, entities
+            for batch, file in batches:
+                # A record-batch message alone omits dictionary values.
+                sink = pa.BufferOutputStream()
+                with pa.ipc.new_stream(sink, batch.schema.remove_metadata()) as writer:
+                    writer.write_batch(batch)
+                snapshot.update(sink.getvalue())
+                columns = {name: batch.column(column) for name, column in physical.items()}
+                # Files may differ in physical type, so each batch is read on its own.
+                columns[table.entity_id] = _entity_ids(
+                    columns[table.entity_id], key, file or "<in-memory>"
+                )
+                entities = _anchor_key_array(columns[table.entity_id], key)
+                dense = self._source._sampler.lookup_node_ids(self._sample.entity.table, entities)
+                if any(value is None for value in dense):
+                    raise ValueError("anchor table contains an unknown graph entity")
+                split = (
+                    columns[table.split]
+                    if table.split is not None
+                    else pa.nulls(batch.num_rows, type=pa.string())
+                )
+                if split.type != pa.string():
+                    split = pc.cast(split, pa.string(), safe=True)
+                payload = {}
+                for name, values in columns.items():
+                    if name in self._ipc:
+                        encoded = []
+                        for i in range(batch.num_rows):
+                            sink = pa.BufferOutputStream()
+                            with pa.ipc.new_stream(
+                                sink, pa.schema([("value", values.type)])
+                            ) as writer:
+                                writer.write_batch(
+                                    pa.record_batch([values.slice(i, 1)], names=["value"])
+                                )
+                            encoded.append(sink.getvalue().to_pybytes())
+                        values = pa.array(encoded, type=pa.binary())
+                    elif pa.types.is_timestamp(values.type):
+                        # The payload is not an index clock. Keep subsecond
+                        # precision here; only the reserved cutoff is seconds.
+                        values = pc.cast(values, pa.int64())
+                    payload[self._aliases[name]] = values
+                payload["anchor_position"] = pa.array(
+                    range(position, position + batch.num_rows), type=pa.int64()
+                )
+                payload["ENTITY1"] = entities
+                payload["entity_node_id"] = pa.array(dense, type=pa.uint64())
+                for index, column in enumerate(table.targets.values(), 1):
+                    # Named RDL labels also occupy the existing native TT target slots.
+                    target = columns[column]
+                    if target.type in (pa.float32(), pa.float64(), pa.int64(), pa.bool_()):
+                        payload[f"TARGET{index}"] = target
+                if table.as_of_time is not None:
+                    times = columns[table.as_of_time]
+                    if times.null_count:
+                        raise ValueError("anchor prediction times cannot be NULL")
+                    payload["TIMESTAMP"] = self._source._clock_array(
+                        self._source._cutoff_array(times)
                     )
-                    if any(value is None for value in dense):
-                        raise ValueError("anchor table contains an unknown graph entity")
-                    split = (
-                        columns[table.split]
-                        if table.split is not None
-                        else pa.nulls(batch.num_rows, type=pa.string())
-                    )
-                    if split.type != pa.string():
-                        split = pc.cast(split, pa.string(), safe=True)
-                    payload = {}
-                    for name, values in columns.items():
-                        if name in self._ipc:
-                            encoded = []
-                            for i in range(batch.num_rows):
-                                sink = pa.BufferOutputStream()
-                                with pa.ipc.new_stream(
-                                    sink, pa.schema([("value", values.type)])
-                                ) as writer:
-                                    writer.write_batch(
-                                        pa.record_batch([values.slice(i, 1)], names=["value"])
-                                    )
-                                encoded.append(sink.getvalue().to_pybytes())
-                            values = pa.array(encoded, type=pa.binary())
-                        elif pa.types.is_timestamp(values.type):
-                            # The payload is not an index clock. Keep subsecond
-                            # precision here; only the reserved cutoff is seconds.
-                            values = pc.cast(values, pa.int64())
-                        payload[self._aliases[name]] = values
-                    payload["anchor_position"] = pa.array(
-                        range(position, position + batch.num_rows), type=pa.int64()
-                    )
-                    payload["ENTITY1"] = entities
-                    payload["entity_node_id"] = pa.array(dense, type=pa.uint64())
-                    for index, column in enumerate(table.targets.values(), 1):
-                        # Named RDL labels also occupy the existing native TT target slots.
-                        target = columns[column]
-                        if target.type in (pa.float32(), pa.float64(), pa.int64(), pa.bool_()):
-                            payload[f"TARGET{index}"] = target
+                data = pa.table(payload)
+                for split_name in pc.unique(split).to_pylist():
+                    if split_name not in by_split:
+                        stage = {
+                            "split": split_name,
+                            "name": f"stage_{len(by_split)}",
+                            "count": 0,
+                        }
+                        stage["path"] = self.path / f"{stage['name']}.parquet"
+                        self._stages.append(stage)
+                        by_split[split_name] = stage
+                        writers[split_name] = self._source._diskgraph.TaskParquetWriter(
+                            str(stage["path"])
+                        )
+                    stage = by_split[split_name]
+                    mask = pc.is_null(split) if split_name is None else pc.equal(split, split_name)
+                    selected = data.filter(mask)
+                    writers[split_name].write_batch(selected.to_batches()[0])
+                    stage["count"] += len(selected)
                     if table.as_of_time is not None:
-                        times = columns[table.as_of_time]
-                        if times.null_count:
-                            raise ValueError("anchor prediction times cannot be NULL")
-                        payload["TIMESTAMP"] = self._source._clock_array(
-                            self._source._cutoff_array(times)
-                        )
-                    data = pa.table(payload)
-                    for split_name in pc.unique(split).to_pylist():
-                        if split_name not in by_split:
-                            stage = {
-                                "split": split_name,
-                                "name": f"stage_{len(by_split)}",
-                                "count": 0,
-                            }
-                            stage["path"] = self.path / f"{stage['name']}.parquet"
-                            self._stages.append(stage)
-                            by_split[split_name] = stage
-                            writers[split_name] = self._source._diskgraph.TaskParquetWriter(
-                                str(stage["path"])
-                            )
-                        stage = by_split[split_name]
-                        mask = (
-                            pc.is_null(split) if split_name is None else pc.equal(split, split_name)
-                        )
-                        selected = data.filter(mask)
-                        writers[split_name].write_batch(selected.to_batches()[0])
-                        stage["count"] += len(selected)
-                        if table.as_of_time is not None:
-                            # One scalar per Parquet batch, so `latest_time` never reads anchors.
-                            stage.setdefault("latest", []).append(pc.max(times.filter(mask)))
-                    position += batch.num_rows
+                        # One scalar per Parquet batch, so `latest_time` never reads anchors.
+                        stage.setdefault("latest", []).append(pc.max(times.filter(mask)))
+                position += batch.num_rows
         finally:
             for writer in writers.values():
                 writer.close()
@@ -472,6 +555,7 @@ class NativeAnchors:
     def bind_token_lengths(self, assembler, contract, statistics):
         """Reuse #307's constant costs and optional recipe-bound per-node files."""
         from kumo.pytorch.column_stats import (
+            _required_columns,
             _stored_column,
             read_token_lengths,
             token_length_columns,
@@ -490,6 +574,19 @@ class NativeAnchors:
                 stored = _stored_column(contract.sample, contract.schema, variant)
                 if stored is not None and variant[0] in {"events", "current_events"}:
                     selected.setdefault(stored[0], set()).add(stored[1])
+        versioned_columns = getattr(self._source, "_versioned_changed_columns", None) or {}
+        if versioned_columns:
+            required_cols = _required_columns(contract, name)
+            for tbl in sorted(selected.keys() | required_cols.keys()):
+                referenced = sorted(
+                    (selected.get(tbl, set()) | set(required_cols.get(tbl, ())))
+                    & versioned_columns.get(tbl, frozenset())
+                )
+                if referenced:
+                    raise ValueError(
+                        f"native token length planning does not support versioned changed columns "
+                        f"{referenced!r} on table {tbl!r}; batch by sample count alone"
+                    )
         cutoff = statistics.get("cutoff")
         ticks = (
             None
@@ -1312,16 +1409,24 @@ class NativeAnchors:
             }
 
         def assemble(requests: Sequence[SampleRequest], runtime: Any, final: bool):
-            with runtime_features(source, runtime):
-                for batch in assembler.batches(
+            iterator = iter(
+                assembler.batches(
                     requests,
                     batch_size=batch_size,
                     epoch=epoch,
                     seed=seed,
                     drop_last=drop_last if final else False,
                     output_format=output_format,
-                ):
-                    yield _surface_padding(batch)
+                )
+            )
+            while True:
+                with runtime_features(source, runtime):
+                    try:
+                        batch = next(iterator)
+                    except StopIteration:
+                        return
+                    padded = _surface_padding(batch)
+                yield padded
 
         named = {}
         if len(neighborhoods) > 1:

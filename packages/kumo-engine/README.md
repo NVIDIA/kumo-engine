@@ -23,7 +23,10 @@ pip install kumo-engine
 | GPU | An NVIDIA GPU for production workloads. The quickstart and other small datasets also run on a CPU or an Apple silicon GPU. The Apple silicon GPU needs macOS 15 or later. On macOS 14, pass `accelerator="cpu"` to `Trainer`, `Trainer.load` and `Trainer.load_from_connector`. |
 | Storage | A local NVMe SSD for production workloads. Network-attached volumes, such as Amazon EBS, make sampling much slower. |
 
-The base package reads and writes local CSV and Parquet files. Optional extras add connectors and additional features; combine them as needed, for example `pip install "kumo-engine[snowflake,text]"`.
+The base package reads and writes local CSV and Parquet files and includes
+experimental snapshot-backed FM payload loading through `kumo.fm`. Optional
+extras add connectors and additional features; combine them as needed, for
+example `pip install "kumo-engine[snowflake,text]"`.
 
 | Extra | Adds |
 | --- | --- |
@@ -266,6 +269,10 @@ See the [training and batch prediction explanations guide](https://github.com/NV
 ### Train Your Own PyTorch Model (Experimental)
 
 `kumo.pytorch` builds point-in-time-correct batches from your tables, using the same DiskGraph engine, for a PyTorch model you write yourself. Install it with `pip install "kumo-engine[pytorch]"`. Its API can change in any release without deprecation warnings. See the [kumo-pytorch README](https://github.com/NVIDIA/kumo-engine/blob/main/packages/experimental/kumo-pytorch/README.md).
+
+### Track Mutable Tables (Temporal History)
+
+If your tables have mutable attributes or foreign keys, pass an audit log to `graph.snapshot(history=..., history_mode="versions" | "event_table", allow_mutable_fkeys=...)` for leakage-free point-in-time sampling and training-table generation (with configurable `history_semantics` and virtual `T__versions` views). See the [Temporal History guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/docs/temporal-history.md).
 
 ### Run in Production
 

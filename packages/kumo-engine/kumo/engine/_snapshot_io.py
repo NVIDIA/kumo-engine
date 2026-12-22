@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 _FORMAT = 1
 _MANIFEST = 'kumo_snapshot.json'
 _INDEX_MANIFEST = '_MANIFEST.json'
+_EVENT_TABLE_GRAPH_CONFIG_FILE = '_event_table_graph_config.json'
 _RANGE_BYTES = 64 << 20
 _CHUNK = 8 << 20
 _ATTEMPTS = 3
@@ -280,6 +281,12 @@ def export(snapshot: Any, connector: Any, path: str,
             crc32 = checksums.result()
         _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
         _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)
+        event_cfg = source / _EVENT_TABLE_GRAPH_CONFIG_FILE
+        event_cfg_bytes: Optional[bytes] = None
+        if event_cfg.is_file():
+            event_cfg_bytes = event_cfg.read_bytes()
+            _write(filesystem, f'{base}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}',
+                   event_cfg_bytes)
         marker = {
             'format': _FORMAT,
             'snapshot_id': snapshot.id,
@@ -292,6 +299,10 @@ def export(snapshot: Any, connector: Any, path: str,
             'range_bytes': _RANGE_BYTES,
             'crc32': crc32,
         }
+        if event_cfg_bytes is not None:
+            marker['event_table_graph_config_sha256'] = _fingerprint(
+                event_cfg_bytes)
+            marker['event_table_graph_config_size'] = len(event_cfg_bytes)
         _commit(filesystem, root, generation, json.dumps(marker).encode())
     except BaseException:
         if observer is not None:
@@ -323,8 +334,27 @@ def _holds_copy(connector: Any, location: str, snapshot_id: str,
                     remote.get(f'index/{name}') != size
                     for name, size in listed.items()):
             return False
-        return _read_bytes(filesystem,
-                           f'{root}/{PROVENANCE_FILE}') == snapshot_manifest
+        if _read_bytes(filesystem,
+                       f'{root}/{PROVENANCE_FILE}') != snapshot_manifest:
+            return False
+        event_cfg = index / _EVENT_TABLE_GRAPH_CONFIG_FILE
+        if event_cfg.is_file():
+            local_bytes = event_cfg.read_bytes()
+            if (manifest.get('event_table_graph_config_sha256')
+                    != _fingerprint(local_bytes)
+                    or manifest.get('event_table_graph_config_size')
+                    != len(local_bytes)
+                    or remote.get(_EVENT_TABLE_GRAPH_CONFIG_FILE)
+                    != len(local_bytes)):
+                return False
+            return _read_bytes(
+                filesystem,
+                f'{root}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}',
+            ) == local_bytes
+        if (manifest.get('event_table_graph_config_sha256') is not None
+                or _EVENT_TABLE_GRAPH_CONFIG_FILE in remote):
+            return False
+        return True
     except Exception:
         return False
 
@@ -399,6 +429,16 @@ def read(connector: Any, path: str) -> Tuple[str, dict]:
             or not isinstance(generation, str)
             or not _GENERATION.fullmatch(generation)):
         raise _corrupt(path, 'malformed manifest')
+    cfg_sha = manifest.get('event_table_graph_config_sha256')
+    cfg_size = manifest.get('event_table_graph_config_size')
+    if (cfg_sha is not None
+            and (not isinstance(cfg_sha, str) or not _KEY.fullmatch(cfg_sha))):
+        raise _corrupt(path, 'malformed event_table_graph_config_sha256')
+    if (cfg_size is not None
+            and (type(cfg_size) is not int or cfg_size < 0)):
+        raise _corrupt(path, 'malformed event_table_graph_config_size')
+    if (cfg_sha is None) != (cfg_size is None):
+        raise _corrupt(path, 'incomplete event_table_graph_config metadata')
     return f'{root}/{generation}', manifest
 
 
@@ -444,7 +484,7 @@ def _download(root: str, staging: Path, client: FileSystem,
 
 def _index_files(
         path: str, root: str, manifest: dict, connector: Any
-) -> Tuple[bytes, List[Tuple[str, int]], Optional[bytes]]:
+) -> Tuple[bytes, List[Tuple[str, int]], Optional[bytes], Optional[bytes]]:
     from kumo_core.sources.layout import confined
 
     filesystem, _ = _location(connector, path)
@@ -462,7 +502,28 @@ def _index_files(
         snapshot_manifest = _read_bytes(filesystem, f'{root}/{PROVENANCE_FILE}')
     except FileNotFoundError:
         snapshot_manifest = None
-    return index_manifest, files, snapshot_manifest
+    expected_cfg_sha = manifest.get('event_table_graph_config_sha256')
+    expected_cfg_size = manifest.get('event_table_graph_config_size')
+    try:
+        event_table_graph_config = _read_bytes(
+            filesystem, f'{root}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}')
+    except FileNotFoundError:
+        if expected_cfg_sha is not None:
+            raise _corrupt(
+                path,
+                f'missing {_EVENT_TABLE_GRAPH_CONFIG_FILE}',
+            ) from None
+        event_table_graph_config = None
+    else:
+        if expected_cfg_sha is not None:
+            if (len(event_table_graph_config) != expected_cfg_size
+                    or _fingerprint(event_table_graph_config)
+                    != expected_cfg_sha):
+                raise _corrupt(
+                    path,
+                    f'{_EVENT_TABLE_GRAPH_CONFIG_FILE} failed its checksum',
+                )
+    return index_manifest, files, snapshot_manifest, event_table_graph_config
 
 
 def exported_build_id(connector: Any, path: str, root: str) -> Optional[str]:
@@ -485,7 +546,7 @@ def load_into(connector: Any, path: str, root: str, manifest: dict,
     from kumo_core.sources.transfer import discard_destination
 
     span = manifest['range_bytes']
-    index_manifest, files, snapshot_manifest = _index_files(
+    index_manifest, files, snapshot_manifest, event_table_graph_config = _index_files(
         path, root, manifest, connector)
     staging = target.with_name(f'{target.name}.loading')
     discard_destination(str(target))
@@ -509,6 +570,9 @@ def load_into(connector: Any, path: str, root: str, manifest: dict,
         (staging / _EXPORT_IDENTITY).write_text(export_identity(manifest))
         if snapshot_manifest is not None:
             (staging / PROVENANCE_FILE).write_bytes(snapshot_manifest)
+        if event_table_graph_config is not None:
+            (staging / _EVENT_TABLE_GRAPH_CONFIG_FILE).write_bytes(
+                event_table_graph_config)
         for directory in sorted({(staging / name).parent
                                  for name, _ in files} | {staging}):
             fsync_directory(directory)

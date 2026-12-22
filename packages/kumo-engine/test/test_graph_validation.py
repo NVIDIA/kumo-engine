@@ -7,6 +7,7 @@ import re
 from base64 import b64decode
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 from xml.etree import ElementTree
 
@@ -903,3 +904,287 @@ def test_visualize_table_cap_precedes_source_access(count):
             assert len(root.findall(
                 './{http://www.w3.org/2000/svg}g[@data-kumo-card]')) == 30
         backend.assert_not_called()
+
+
+def test_snapshot_history_argument_validation_and_file_fingerprinting(tmp_path):
+    from kumo.engine.graph import _fingerprint_history_files
+
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+
+    with pytest.raises(ValueError, match='history_mode can only be set'):
+        graph.snapshot(history=None, history_mode='event_table')
+    with pytest.raises(ValueError, match='allow_mutable_fkeys=True requires history'):
+        graph.snapshot(history=None, allow_mutable_fkeys=True)
+
+    audit_file = tmp_path / 'audit.parquet'
+    audit_file.write_bytes(b'v1')
+    spec = {'tables': {'t': {'audit_log': {'paths': [str(audit_file)]}}}}
+    entries1, unknown1 = _fingerprint_history_files(spec)
+    assert not unknown1 and len(entries1) == 1
+    audit_file.write_bytes(b'v2-modified')
+    entries2, unknown2 = _fingerprint_history_files(spec)
+    assert not unknown2 and entries2 != entries1
+    # Same byte length and identical mtime still invalidate via SHA-256 content digest.
+    st = audit_file.stat()
+    audit_file.write_bytes(b'v3-MODIFIED')
+    import os
+    os.utime(audit_file, ns=(st.st_atime_ns, st.st_mtime_ns))
+    entries3, unknown3 = _fingerprint_history_files(spec)
+    assert not unknown3 and entries3 != entries2
+    for kind in ('scd2', 'snapshots'):
+        kind_spec = {'tables': {'t': {kind: {'paths': [str(audit_file)]}}}}
+        assert _fingerprint_history_files(kind_spec) == (entries3, False)
+
+    remote_spec = {'audit_log': {'paths': ['s3://bucket/audit.parquet']}}
+    _, unknown_remote = _fingerprint_history_files(remote_spec)
+    assert unknown_remote is True
+
+
+def test_history_helpers_accept_pathlike_objects(tmp_path):
+    from kumo.engine.graph import (
+        _extract_history_paths,
+        _fingerprint_history_files,
+        _normalize_history,
+    )
+
+    audit = tmp_path / 'audit.parquet'
+    snap1 = tmp_path / 's1.parquet'
+    snap2 = tmp_path / 's2.parquet'
+    scd2 = tmp_path / 'scd2.parquet'
+    for path, content in (
+        (audit, b'audit'),
+        (snap1, b's1'),
+        (snap2, b's2'),
+        (scd2, b'scd2'),
+    ):
+        path.write_bytes(content)
+
+    def _stringify(obj):
+        if isinstance(obj, Path):
+            return str(obj)
+        if isinstance(obj, dict):
+            return {k: _stringify(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_stringify(item) for item in obj]
+        return obj
+
+    cases = [
+        ({'audit_log': {'paths': [audit]}}, [str(audit)]),
+        ({'audit_log': {'path': audit}}, [str(audit)]),
+        ({'tables': {'t': {'audit_log': {'paths': audit}}}}, [str(audit)]),
+        (
+            {'tables': {'t': {'snapshots': {
+                'paths': (snap1, snap2),
+                'times': ['2026-01-01', '2026-02-01'],
+            }}}},
+            sorted([str(snap1), str(snap2)]),
+        ),
+        (
+            {'tables': {'t': {'scd2': {
+                'paths': [scd2],
+                'valid_from': 'vf',
+                'valid_to': 'vt',
+            }}}},
+            [str(scd2)],
+        ),
+    ]
+
+    for path_spec, expected_paths in cases:
+        str_spec = _stringify(path_spec)
+        assert _normalize_history(path_spec) == _normalize_history(str_spec)
+        assert _extract_history_paths(path_spec) == expected_paths
+        fp_path, unknown_path = _fingerprint_history_files(path_spec)
+        fp_str, unknown_str = _fingerprint_history_files(str_spec)
+        assert not unknown_path and not unknown_str
+        assert fp_path == fp_str and len(fp_path) == len(expected_paths)
+
+
+@pytest.mark.parametrize('bad_value', [0, -1, True, False, 1.5, '50'])
+def test_snapshot_rejects_invalid_max_versions_per_node(bad_value):
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+
+    with pytest.raises(ValueError, match='max_versions_per_node must be'):
+        graph.snapshot(history=history, max_versions_per_node=bad_value)
+    with pytest.raises(ValueError, match='max_versions_per_node must be'):
+        graph.snapshot(history=None, max_versions_per_node=bad_value)
+
+
+@pytest.mark.parametrize('bad_value', [0, -5, True, False, 12.5, '256'])
+def test_snapshot_rejects_invalid_mem_budget_mb(bad_value):
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+
+    with pytest.raises(ValueError, match='mem_budget_mb must be'):
+        graph.snapshot(history=history, mem_budget_mb=bad_value)
+    with pytest.raises(ValueError, match='mem_budget_mb must be'):
+        graph.snapshot(history=None, mem_budget_mb=bad_value)
+
+
+@pytest.mark.parametrize('max_versions', [None, 100])
+def test_snapshot_rejects_max_versions_per_node_in_event_table_mode(max_versions):
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+
+    with pytest.raises(
+        ValueError,
+        match="max_versions_per_node is only supported when history_mode='versions'",
+    ):
+        graph.snapshot(
+            history=history,
+            history_mode='event_table',
+            max_versions_per_node=max_versions,
+        )
+
+
+def test_snapshot_accepts_valid_max_versions_and_mem_budget_and_forwards(monkeypatch):
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+    captured = []
+
+    def fake_no_lock(self, graph_key, persist_dir, timestamp_precision='seconds',
+                     record_sources=True, events=None, *, timed=False,
+                     history_json=None, history_mode='versions',
+                     allow_mutable_fkeys=False, max_versions_per_node=50,
+                     mem_budget_mb=None):
+        captured.append({
+            'history_json': history_json,
+            'history_mode': history_mode,
+            'max_versions_per_node': max_versions_per_node,
+            'mem_budget_mb': mem_budget_mb,
+        })
+        return SimpleNamespace(id='snap-id')
+
+    monkeypatch.setattr(Graph, '_snapshot_no_lock', fake_no_lock)
+
+    graph.snapshot(history=None)
+    graph.snapshot(history=history, max_versions_per_node=None, mem_budget_mb=256)
+    graph.snapshot(history=history, max_versions_per_node=100, mem_budget_mb=None)
+    graph.snapshot(history=history, history_mode='event_table', mem_budget_mb=256)
+
+    assert captured == [
+        {
+            'history_json': None,
+            'history_mode': 'versions',
+            'max_versions_per_node': 50,
+            'mem_budget_mb': None,
+        },
+        {
+            'history_json': captured[1]['history_json'],
+            'history_mode': 'versions',
+            'max_versions_per_node': None,
+            'mem_budget_mb': 256,
+        },
+        {
+            'history_json': captured[2]['history_json'],
+            'history_mode': 'versions',
+            'max_versions_per_node': 100,
+            'mem_budget_mb': None,
+        },
+        {
+            'history_json': captured[3]['history_json'],
+            'history_mode': 'event_table',
+            'max_versions_per_node': 50,
+            'mem_budget_mb': 256,
+        },
+    ]
+
+
+def test_compute_cluster_snapshot_forwards_max_versions_and_mem_budget(
+        tmp_path, monkeypatch):
+    from kumo.engine import _compute_cluster as cluster_module
+
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    audit = tmp_path / 'a.parquet'
+    audit.write_bytes(b'audit-v1')
+    history = {'tables': {'t': {'audit_log': {'paths': [str(audit)]}}}}
+
+    runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._closed = False
+    runtime._recover = lambda: None
+    recorded = {}
+
+    def fake_coalesce(key, fn):
+        recorded['key'] = key
+        producer = SimpleNamespace(
+            snapshot=SimpleNamespace(
+                remote=lambda *args: recorded.setdefault('remote_args', args)
+            )
+        )
+        handle_runtime = SimpleNamespace(load=lambda value: value)
+        return fn(producer, handle_runtime)
+
+    runtime._coalesce = fake_coalesce
+    monkeypatch.setattr(
+        cluster_module, 'get_ray', lambda: SimpleNamespace(get=lambda x: x)
+    )
+
+    runtime.snapshot(
+        graph,
+        'seconds',
+        True,
+        history=history,
+        history_mode='versions',
+        allow_mutable_fkeys=True,
+        max_versions_per_node=None,
+        mem_budget_mb=256,
+    )
+
+    key1 = recorded['key']
+    assert isinstance(key1, tuple)
+    assert key1[-2:] == (None, 256)
+    assert recorded['remote_args'][-2:] == (None, 256)
+
+    # Changing mem_budget_mb changes the coalesce key.
+    recorded.clear()
+    runtime.snapshot(
+        graph,
+        'seconds',
+        True,
+        history=history,
+        history_mode='versions',
+        allow_mutable_fkeys=True,
+        max_versions_per_node=None,
+        mem_budget_mb=512,
+    )
+    key2 = recorded['key']
+    assert key2 != key1 and key2[-1] == 512
+
+    # Modifying history file content (same length) changes the coalesce key.
+    audit.write_bytes(b'audit-v2')
+    recorded.clear()
+    runtime.snapshot(
+        graph,
+        'seconds',
+        True,
+        history=history,
+        history_mode='versions',
+        allow_mutable_fkeys=True,
+        max_versions_per_node=None,
+        mem_budget_mb=256,
+    )
+    key3 = recorded['key']
+    assert isinstance(key3, tuple) and key3 != key1
+
+    # Remote / unknown history paths disable coalescing (key is None).
+    recorded.clear()
+    runtime.snapshot(
+        graph,
+        'seconds',
+        True,
+        history={'audit_log': {'paths': ['s3://bucket/a.parquet']}},
+        history_mode='versions',
+        mem_budget_mb=256,
+    )
+    assert recorded['key'] is None
+
+    with pytest.raises(ValueError, match='max_versions_per_node must be'):
+        runtime.snapshot(graph, 'seconds', True, history=history, max_versions_per_node=0)
+    with pytest.raises(ValueError, match='mem_budget_mb must be'):
+        runtime.snapshot(graph, 'seconds', True, history=history, mem_budget_mb=0)

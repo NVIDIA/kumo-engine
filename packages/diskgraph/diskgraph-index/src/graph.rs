@@ -6,16 +6,19 @@ use crate::builder::{
     compute_relation_layouts, estimate_edge_record_bytes, shard_node_count, BuildStats,
     EdgeBufferPool, MemoryBudget, ShardBuildParams, ShardBuilder,
 };
+use crate::edge_versions::{EdgeVersions, RelationEdgeVersions};
 use crate::layout::{
     OffsetFileHeader, RelationLayout, EDGES_FILENAME, LAYOUT_VERSION, OFFSETS_FILENAME,
 };
 use crate::pkmap::{self, Key, PkHashTable};
 use crate::reader::ShardReader;
 use crate::streaming::EdgeShardInput;
+use crate::versions::{ShardVersions, TableVersions};
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::{
-    DatasetMetadata, EdgeRelationMetadata, NodeDataCompression, NodeShardMetadata,
-    NodeTypeMetadata, PrimaryKeyMap,
+    read_index_metadata as read_core_index_metadata, DatasetMetadata, EdgeRelationMetadata,
+    NodeDataCompression, NodeShardMetadata, NodeTypeMetadata, PrimaryKeyMap,
+    FEATURE_EDGE_VERSIONS_V1, FEATURE_VERSIONS_V2, SUPPORTED_REQUIRED_FEATURES,
 };
 use diskgraph_core::time::{convert_trunc, TimeUnit};
 use diskgraph_core::tt_builder::Value;
@@ -42,8 +45,7 @@ fn invalid_extension(message: impl Into<String>) -> anyhow::Error {
 }
 
 fn read_index_metadata(path: &Path) -> Result<DatasetMetadata> {
-    let bytes = fs::read(path).context("read index_metadata.json")?;
-    serde_json::from_slice(&bytes).context("parse index_metadata.json")
+    read_core_index_metadata(path).with_context(|| format!("read {}", path.display()))
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -822,7 +824,7 @@ fn validate_committed_shard_files(output_dir: &Path, commit: &IndexShardCommit) 
     Ok(())
 }
 
-fn sync_file_len(path: &Path) -> Result<u64> {
+pub(crate) fn sync_file_len(path: &Path) -> Result<u64> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     // Windows FlushFileBuffers requires GENERIC_WRITE on the file handle.
@@ -836,7 +838,7 @@ fn sync_file_len(path: &Path) -> Result<u64> {
     Ok(file.metadata()?.len())
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -855,7 +857,7 @@ fn sync_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("sync directory {}", path.display()))
 }
 
-fn sync_directory_chain(start: &Path, stop: &Path) -> Result<()> {
+pub(crate) fn sync_directory_chain(start: &Path, stop: &Path) -> Result<()> {
     let mut current = Some(start);
     while let Some(path) = current {
         sync_directory(path)?;
@@ -981,6 +983,7 @@ impl<'a> crate::builder::ProgressSink for ShardProgressAdapter<'a> {
 pub struct GraphIndexReader {
     metadata: DatasetMetadata,
     tables: HashMap<String, Arc<TableReader>>,
+    edge_versions: HashMap<String, Arc<RelationEdgeVersions>>,
     /// Per-column semantic types loaded from `diskgraph_config.json` at index
     /// root. Empty when the file is absent (legacy indexes pre-#28400
     /// follow-up). Used by TT-gen resolver to dispatch per-token observation
@@ -1009,7 +1012,7 @@ pub struct GraphIndexReader {
 
 impl GraphIndexReader {
     pub fn open(metadata_path: &Path, root: &Path) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], None)
+        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], None, true)
     }
 
     /// Open ONLY the named tables of an index (mmaps, pk maps, and rowpack
@@ -1025,7 +1028,21 @@ impl GraphIndexReader {
         root: &Path,
         only_tables: &std::collections::HashSet<String>,
     ) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables))
+        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables), true)
+    }
+
+    pub fn open_subset_without_versions(
+        metadata_path: &Path,
+        root: &Path,
+        only_tables: &std::collections::HashSet<String>,
+    ) -> Result<Self> {
+        Self::open_impl(
+            read_index_metadata(metadata_path)?,
+            root,
+            &[],
+            Some(only_tables),
+            false,
+        )
     }
 
     /// Open an index but augment its `node_types` with the supplied
@@ -1040,7 +1057,7 @@ impl GraphIndexReader {
         root: &Path,
         external_node_types: &[NodeTypeMetadata],
     ) -> Result<Self> {
-        Self::open_impl(metadata, root, external_node_types, None)
+        Self::open_impl(metadata, root, external_node_types, None, true)
     }
 
     fn open_impl(
@@ -1048,6 +1065,7 @@ impl GraphIndexReader {
         root: &Path,
         external_node_types: &[NodeTypeMetadata],
         only_tables: Option<&std::collections::HashSet<String>>,
+        load_versions: bool,
     ) -> Result<Self> {
         let mut tables = HashMap::new();
         tracing::info!(
@@ -1068,6 +1086,34 @@ impl GraphIndexReader {
                 layout_node_types.push(ext.clone());
             }
         }
+        for feature in &metadata.required_features {
+            ensure!(
+                SUPPORTED_REQUIRED_FEATURES.contains(&feature.as_str()),
+                "index requires unsupported feature '{feature}' (supported: {:?}); upgrade DiskGraph to open this index",
+                SUPPORTED_REQUIRED_FEATURES
+            );
+        }
+        let requires_versions = metadata
+            .required_features
+            .iter()
+            .any(|f| f == FEATURE_VERSIONS_V2);
+        let requires_edge_versions = metadata
+            .required_features
+            .iter()
+            .any(|f| f == FEATURE_EDGE_VERSIONS_V1);
+        let mut versions = if load_versions {
+            TableVersions::load_filtered(root, &metadata, only_tables, requires_versions)?
+        } else {
+            HashMap::new()
+        };
+        let edge_versions: HashMap<String, Arc<RelationEdgeVersions>> = if load_versions {
+            EdgeVersions::load_filtered(root, &metadata, only_tables, requires_edge_versions)?
+                .into_iter()
+                .map(|(name, rel)| (name, Arc::new(rel)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         for node_type in &metadata.node_types {
             if let Some(only) = only_tables {
                 if !only.contains(&node_type.name) {
@@ -1125,6 +1171,10 @@ impl GraphIndexReader {
                 }
                 None => None,
             };
+            let relation_edge_versions: Vec<Option<Arc<RelationEdgeVersions>>> = relations
+                .iter()
+                .map(|rel| edge_versions.get(&rel.name).cloned())
+                .collect();
             let table = TableReader::new(
                 node_type,
                 relations,
@@ -1134,6 +1184,8 @@ impl GraphIndexReader {
                 node_data_decoder,
                 node_type.primary_key_map.clone(),
                 pk_map,
+                versions.remove(&node_type.name),
+                relation_edge_versions,
             )?;
             tables.insert(node_type.name.clone(), Arc::new(table));
         }
@@ -1147,6 +1199,7 @@ impl GraphIndexReader {
         Ok(Self {
             metadata,
             tables,
+            edge_versions,
             column_semantic_types,
             merged_edge_relations,
             // `open` / `open_with_external_node_types` produce a reader over
@@ -1155,6 +1208,22 @@ impl GraphIndexReader {
             // place.
             tt_extension_root: None,
         })
+    }
+
+    pub fn edge_versions(&self, rel_name: &str) -> Option<&Arc<RelationEdgeVersions>> {
+        self.edge_versions.get(rel_name)
+    }
+
+    pub fn all_edge_versions(&self) -> &HashMap<String, Arc<RelationEdgeVersions>> {
+        &self.edge_versions
+    }
+
+    pub fn has_edge_versions(&self) -> bool {
+        !self.edge_versions.is_empty()
+    }
+
+    pub fn has_versions(&self) -> bool {
+        !self.edge_versions.is_empty() || self.tables.values().any(|table| table.has_versions())
     }
 
     /// Edge relations across parent + every loaded extension. Extension
@@ -1480,6 +1549,8 @@ pub struct TableReader {
     pk_map: Option<PkHashTable>,
     create_time_col: Option<String>,
     end_time_col: Option<String>,
+    versions: Option<TableVersions>,
+    edge_versions: Vec<Option<Arc<RelationEdgeVersions>>>,
 }
 
 impl TableReader {
@@ -1493,6 +1564,8 @@ impl TableReader {
         node_data_decoder: Option<diskgraph_rowpack::RowPackDecoder>,
         primary_key_map: Option<PrimaryKeyMap>,
         pk_map: Option<PkHashTable>,
+        versions: Option<TableVersions>,
+        edge_versions: Vec<Option<Arc<RelationEdgeVersions>>>,
     ) -> Result<Self> {
         let mut shard_offsets = Vec::with_capacity(node_type.shards.len());
         let mut offset = 0u64;
@@ -1516,6 +1589,8 @@ impl TableReader {
             pk_map,
             create_time_col: node_type.create_time_col.clone(),
             end_time_col: node_type.end_time_col.clone(),
+            versions,
+            edge_versions,
         })
     }
 
@@ -1581,6 +1656,39 @@ impl TableReader {
         self.shard_ranges
             .get(index)
             .map(|r| (r.min_id, r.max_id))
+    }
+
+    pub fn has_versions(&self) -> bool {
+        self.versions.is_some()
+    }
+
+    pub fn changed_columns(&self) -> &[String] {
+        match &self.versions {
+            Some(versions) => versions.changed_columns(),
+            None => &[],
+        }
+    }
+
+    pub fn shard_versions(&self, index: usize) -> Option<Arc<ShardVersions>> {
+        self.versions.as_ref()?.shard(index).cloned()
+    }
+
+    pub fn shard_versions_ref(&self, index: usize) -> Option<&ShardVersions> {
+        self.versions.as_ref()?.shard(index).map(Arc::as_ref)
+    }
+
+    pub fn edge_versions_for_relation(&self, rel_idx: usize) -> Option<&Arc<RelationEdgeVersions>> {
+        self.edge_versions.get(rel_idx)?.as_ref()
+    }
+
+    pub fn has_edge_versions(&self) -> bool {
+        self.edge_versions.iter().any(Option::is_some)
+    }
+
+    pub fn has_forward_edge_versions(&self) -> bool {
+        self.edge_versions.iter().flatten().any(|ev| {
+            ev.direction() == crate::edge_versions::EdgeVersionDirection::Forward
+        })
     }
 
     pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {

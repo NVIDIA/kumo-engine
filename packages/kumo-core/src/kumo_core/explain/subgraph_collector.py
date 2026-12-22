@@ -6,6 +6,7 @@ from __future__ import annotations
 import os.path as osp
 import shutil
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import datetime
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Literal
@@ -15,6 +16,29 @@ import numpy.typing as npt
 import pandas as pd
 import pyarrow as pa
 import torch
+from kumo_core.diskgraph.stores import (
+    anchored_feature_store,
+    table_has_versioned_features,
+)
+from kumo_core.encoders.tensor_mapper import (
+    CategoricalTensorMapper,
+    MultiCategoricalTensorMapper,
+)
+from kumo_core.explain.base import Explainer, continue_on_error
+from kumo_core.explain.schemas import (
+    ColumnData,
+    EntityOutput,
+    HistoricalItems,
+    LinkData,
+    NodeData,
+    NodeOutputData,
+    ResidualData,
+)
+from kumo_core.explain.schemas import Subgraph as OldSubgraph
+from kumo_core.features.time import to_datetime
+from kumo_core.io import filesystem as fsutil
+from kumo_core.io.json import save_json
+from kumo_core.training.config import LinkPredModuleType
 from kumoapi.explain import (
     AggregatedNodes,
     Feature,
@@ -35,23 +59,6 @@ from torch_geometric.typing import EdgeType
 from torch_geometric.utils import cumsum, scatter
 from torch_geometric.utils.sparse import index2ptr
 
-from kumo_core.encoders.tensor_mapper import CategoricalTensorMapper, MultiCategoricalTensorMapper
-from kumo_core.explain.base import Explainer, continue_on_error
-from kumo_core.explain.schemas import (
-    ColumnData,
-    EntityOutput,
-    HistoricalItems,
-    LinkData,
-    NodeData,
-    NodeOutputData,
-    ResidualData,
-)
-from kumo_core.explain.schemas import Subgraph as OldSubgraph
-from kumo_core.features.time import to_datetime
-from kumo_core.io import filesystem as fsutil
-from kumo_core.io.json import save_json
-from kumo_core.training.config import LinkPredModuleType
-
 if TYPE_CHECKING:
     from kumo_core.diskgraph.metadata import DiskgraphSchema
     from kumo_core.features.stores.feature import FeatureStore
@@ -60,6 +67,23 @@ FORMAT = Literal['csv', 'nested_json', 'output', 'historical_items', 'rfm']
 
 # Max length for the extraction of sequence stype column
 SEQUENCE_MAX_LENGTH = 2
+
+
+def _connected_tables(
+    graph_schema: DiskgraphSchema,
+    table_names: Iterable[str],
+) -> set[str]:
+    connected: set[str] = set()
+    for src_table in table_names:
+        for _, dst_table in graph_schema.get_foreign_keys(src_table):
+            connected.add(src_table)
+            connected.add(dst_table)
+    edge_types = getattr(graph_schema, 'edge_types', None)
+    if isinstance(edge_types, (list, tuple, set, frozenset)):
+        for src_table, _, dst_table in edge_types:
+            connected.add(src_table)
+            connected.add(dst_table)
+    return connected
 
 
 class SubgraphCollector(Explainer):
@@ -187,7 +211,20 @@ class SubgraphCollector(Explainer):
         if hasattr(module, 'calibrator') and module.calibrator.is_fitted:
             step_output['logits'] = module.calibrator(step_output['logits'])
 
+        connected_tables = _connected_tables(
+            graph_schema, feature_store.table_names)
         for table_name in feature_store.table_names:
+            # Isolated tables (no incident edges) need not occur in the
+            # sampled batch. Avoid creating an empty PyG store, but fail
+            # loudly if a connected table is unexpectedly missing.
+            if table_name not in batch.node_types:
+                if table_name in connected_tables:
+                    raise KeyError(
+                        f"Connected table '{table_name}' is missing from "
+                        f"sampled batch (present node types: "
+                        f"{sorted(batch.node_types)})"
+                    )
+                continue
             df = pd.DataFrame()
 
             if pkey_name := feature_store.get_pkey_name(table_name):
@@ -196,6 +233,11 @@ class SubgraphCollector(Explainer):
 
             fkeys = graph_schema.get_foreign_keys(table_name)
             for fkey_name, dst_table_name in fkeys:
+                # Inheritance can make a primary key a foreign key as well.
+                # Its source value is already known, even if the referenced
+                # parent was not sampled; topology must not replace it.
+                if fkey_name == pkey_name:
+                    continue
                 df[fkey_name] = torch.full(  # Fill with dummy values.
                     (batch[table_name].num_nodes, ),
                     fill_value=-1,
@@ -260,11 +302,34 @@ class SubgraphCollector(Explainer):
                          for value in self.formats)
         y_idx: Tensor | None = None
         y_batch: Tensor | None = None
+        y_df: pd.DataFrame | None = None
+        rhs_anchor_ns: Any | None = None
         if need_fetch and self.task_type.is_link_pred:
             assert isinstance(module.entity_table_names, tuple | list)
+            lhs_name = module.entity_table_names[0]
             rhs_name = module.entity_table_names[1]
+            rhs_seed_times: Tensor | None = None
+            rhs_is_versioned = False
+            if self.task_type == TaskType.TEMPORAL_LINK_PREDICTION:
+                rhs_is_versioned = table_has_versioned_features(
+                    getattr(feature_store, '_index_path', None),
+                    rhs_name,
+                )
+                seed_times = getattr(batch[lhs_name], 'seed_time', None)
+                if seed_times is not None and seed_times.numel() > 0:
+                    rhs_seed_times = seed_times.detach().cpu().view(-1)
+                    rhs_anchor_ns = int(rhs_seed_times.min().item())
+                elif stage == TrainingStage.PRED:
+                    rhs_anchor_ns = getattr(datamodule, 'predict_time', None)
+                elif stage == TrainingStage.TEST:
+                    rhs_anchor_ns = getattr(datamodule, 'test_time', None)
+                elif stage == TrainingStage.VAL:
+                    rhs_anchor_ns = getattr(datamodule, 'val_time', None)
             pred = step_output['target'].cpu()
-            pred_idx, pred_inverse = pred.view(-1).unique(return_inverse=True)
+            if (rhs_seed_times is not None and pred.ndim == 2
+                    and rhs_seed_times.numel() > pred.size(0)):
+                rhs_seed_times = rhs_seed_times[:pred.size(0)]
+            pred_idx = pred.view(-1).unique()
 
             # Get ground truth RHS target predictions #########################
             if stage != TrainingStage.PRED:
@@ -282,17 +347,39 @@ class SubgraphCollector(Explainer):
                 index=rhs_idx.numpy())
 
             # Retrieve raw prediction RHS features ############################
-            tf = feature_store[rhs_name, 'tf', pred_idx]
-            pred_df = _tf_to_df(tf, rhs_name, feature_store)
-            unsupported_feat_dict = getattr(tf, '_unsupported_feat_dict', {})
-            for col_name, data in unsupported_feat_dict.items():
-                pred_df[col_name] = data
-            if len(pred_df.columns) > 0:
-                pred_df = pred_df.iloc[pred_inverse.numpy()].reset_index(
-                    drop=True)
+            pred_times: Tensor | None = None
+            if (rhs_seed_times is not None and pred.ndim == 2
+                    and rhs_seed_times.numel() == pred.size(0)):
+                pred_times = rhs_seed_times.repeat_interleave(pred.size(1))
+            pred_df = _fetch_rhs_df(
+                feature_store,
+                rhs_name,
+                pred.view(-1),
+                anchor_ns=rhs_anchor_ns,
+                per_row_times=pred_times,
+                is_versioned=rhs_is_versioned,
+            )
             pkey_name = feature_store.get_pkey_name(rhs_name)
             pred_df[pkey_name] = rhs_index_map.loc[pred.view(
                 -1).numpy()][pkey_name].tolist()
+
+            if (stage != TrainingStage.PRED and 'output' in self.formats
+                    and y_idx is not None and y_batch is not None):
+                y_times: Tensor | None = None
+                if (rhs_seed_times is not None
+                        and y_batch.numel() == y_idx.numel()
+                        and rhs_seed_times.numel() > 0):
+                    y_times = rhs_seed_times[y_batch]
+                y_df = _fetch_rhs_df(
+                    feature_store,
+                    rhs_name,
+                    y_idx,
+                    anchor_ns=rhs_anchor_ns,
+                    per_row_times=y_times,
+                    is_versioned=rhs_is_versioned,
+                )
+                y_df[pkey_name] = rhs_index_map.loc[
+                    y_idx.numpy()][pkey_name].tolist()
 
         for value in self.formats:
             if value == 'csv':
@@ -304,9 +391,11 @@ class SubgraphCollector(Explainer):
                     feature_store, graph_schema, module, rhs_index_map, pred,
                     pred_df)
             elif value == 'output':
-                self.format_output(  #
-                    module, seed_entities, step_output, stage, feature_store,
-                    rhs_index_map, pred, pred_df, y_idx, y_batch)
+                with anchored_feature_store(feature_store, rhs_anchor_ns):
+                    self.format_output(  #
+                        module, seed_entities, step_output, stage,
+                        feature_store, rhs_index_map, pred, pred_df, y_idx,
+                        y_batch, y_df=y_df)
             elif value == 'historical_items':
                 self.format_historical_items(  #
                     batch, seed_entities, df_dict, stage, feature_store)
@@ -911,6 +1000,7 @@ class SubgraphCollector(Explainer):
         pred_df: pd.DataFrame | None = None,
         y_idx: Tensor | None = None,
         y_batch: Tensor | None = None,
+        y_df: pd.DataFrame | None = None,
     ) -> None:
         path = osp.join(self.root_dir, stage.value, 'output')
         fsutil.makedirs(path, exist_ok=True)
@@ -966,19 +1056,20 @@ class SubgraphCollector(Explainer):
         # Retrieve raw ground-truth RHS features ##############################
         rhs_table_name = module.rhs_name
         pkey_name = feature_store.get_pkey_name(rhs_table_name)
-        y_df: pd.DataFrame | None = None
         y_offsets: list[int] | None = None
         if stage != TrainingStage.PRED:
             assert y_idx is not None
             assert y_batch is not None
             assert rhs_index_map is not None
-            tf = feature_store[rhs_table_name, 'tf', y_idx]
-            y_df = _tf_to_df(tf, rhs_table_name, feature_store)
-            unsupported_feat_dict = getattr(tf, '_unsupported_feat_dict', {})
-            for col_name, data in unsupported_feat_dict.items():
-                y_df[col_name] = data
-            y_df[pkey_name] = rhs_index_map.loc[
-                y_idx.numpy()][pkey_name].tolist()
+            if y_df is None:
+                tf = feature_store[rhs_table_name, 'tf', y_idx]
+                y_df = _tf_to_df(tf, rhs_table_name, feature_store)
+                unsupported_feat_dict = getattr(
+                    tf, '_unsupported_feat_dict', {})
+                for col_name, data in unsupported_feat_dict.items():
+                    y_df[col_name] = data
+                y_df[pkey_name] = rhs_index_map.loc[
+                    y_idx.numpy()][pkey_name].tolist()
 
             y_count = scatter(
                 torch.ones_like(y_batch),
@@ -1095,8 +1186,11 @@ class SubgraphCollector(Explainer):
                     if pd.isna(value):
                         value = None
 
-                    stype = feature_store.get_tensor_mapper(
-                        rhs_table_name, col_name).stype
+                    try:
+                        stype = feature_store.get_tensor_mapper(
+                            rhs_table_name, col_name).stype
+                    except KeyError:
+                        continue
                     col_data = ColumnData(
                         name=col_name,
                         value=value,
@@ -1163,6 +1257,51 @@ def _tf_to_df(
                 ser = mapper.backward(feats[:, i])
             data[col_name] = ser
     return pd.DataFrame(data)
+
+
+def _fetch_rhs_df(
+    feature_store: FeatureStore,
+    rhs_name: str,
+    node_idx: Tensor,
+    *,
+    anchor_ns: Any | None = None,
+    per_row_times: Tensor | None = None,
+    is_versioned: bool = False,
+) -> pd.DataFrame:
+    """Fetch RHS features for ``node_idx``, grouping by distinct seed timestamp
+    when ``is_versioned`` and ``per_row_times`` span multiple timestamps."""
+    def _fetch_single(idx: Tensor, anchor: Any | None) -> pd.DataFrame:
+        uniq_idx, inverse = idx.unique(return_inverse=True)
+        with anchored_feature_store(feature_store, anchor):
+            tf = feature_store[rhs_name, 'tf', uniq_idx]
+        df = _tf_to_df(tf, rhs_name, feature_store)
+        unsupported_feat_dict = getattr(tf, '_unsupported_feat_dict', {})
+        for col_name, data in unsupported_feat_dict.items():
+            df[col_name] = data
+        if len(df.columns) > 0:
+            df = df.iloc[inverse.numpy()].reset_index(drop=True)
+        return df
+
+    if (is_versioned and per_row_times is not None
+            and per_row_times.numel() == node_idx.numel()
+            and per_row_times.numel() > 0):
+        unique_times = torch.unique(per_row_times, sorted=True)
+        if unique_times.numel() > 1:
+            parts: list[pd.DataFrame] = []
+            for ts in unique_times.tolist():
+                positions = torch.nonzero(
+                    per_row_times == ts, as_tuple=False
+                ).view(-1)
+                sub_df = _fetch_single(node_idx[positions], int(ts))
+                if len(sub_df.columns) == 0:
+                    sub_df = pd.DataFrame(index=positions.numpy())
+                else:
+                    sub_df.index = positions.numpy()
+                parts.append(sub_df)
+            return pd.concat(parts, axis=0).sort_index().reset_index(drop=True)
+        anchor_ns = int(unique_times[0].item())
+
+    return _fetch_single(node_idx, anchor_ns)
 
 
 def get_default_rfm(

@@ -309,6 +309,17 @@ impl SortKeyEncoder {
             lower
         }
     }
+
+    /// Widen an exclusive lower-bound sort key (`encode_upper(win_lo)`) downward
+    /// by one timestamp bucket so facts sharing the quantized lower bucket are
+    /// retained as candidates for exact timestamp filtering.
+    #[inline]
+    pub fn widen_lower_by_one_bucket(&self, lo: u64) -> Option<u64> {
+        if !self.has_timestamp || self.weight_bits >= 64 {
+            return None;
+        }
+        lo.checked_sub(1u64 << self.weight_bits)
+    }
 }
 
 #[cfg(test)]
