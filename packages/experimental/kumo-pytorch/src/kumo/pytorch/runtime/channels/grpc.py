@@ -31,7 +31,7 @@ class _GrpcPipe(Pipe):
         self._outgoing = outgoing
         self._closed = False
 
-    def _send_frame(self, kind: int, header: dict, body: bytes | None) -> None:
+    def _send_frame(self, kind: int, header: dict, body: wire.WireBuffer | None) -> None:
         self._outgoing.put(b"".join(wire.frame(kind, header, body)))
 
     def _recv_frame(self) -> tuple[int, dict, Any] | None:

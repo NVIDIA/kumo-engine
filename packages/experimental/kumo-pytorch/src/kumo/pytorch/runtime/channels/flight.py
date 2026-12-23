@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import queue
+import struct
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -18,6 +19,7 @@ from kumo.pytorch.runtime import wire
 from kumo.pytorch.runtime.channels import Handler, Pipe
 
 _SCHEMA = pa.schema([("payload", pa.large_binary())])
+_BINARY_OFFSETS = struct.Struct("<qq")
 
 
 def _metadata(kind: int, header: dict) -> pa.Buffer:
@@ -44,11 +46,13 @@ class _ServerPipe(Pipe):
 
         threading.Thread(target=pump, daemon=True).start()
 
-    def _send_frame(self, kind: int, header: dict, body: bytes | None) -> None:
+    def _send_frame(self, kind: int, header: dict, body: wire.WireBuffer | None) -> None:
         if body is None:
             self._writer.write_metadata(_metadata(kind, header))
             return
-        batch = pa.record_batch([pa.array([body], pa.large_binary())], schema=_SCHEMA)
+        offsets = pa.py_buffer(_BINARY_OFFSETS.pack(0, len(body)))
+        column = pa.Array.from_buffers(pa.large_binary(), 1, [None, offsets, pa.py_buffer(body)])
+        batch = pa.record_batch([column], schema=_SCHEMA)
         self._writer.write_with_metadata(batch, _metadata(kind, header))
 
     def _recv_frame(self) -> tuple[int, dict, Any] | None:
@@ -69,7 +73,7 @@ class _ClientPipe(Pipe):
         self._reader = reader
         self._closed = False
 
-    def _send_frame(self, kind: int, header: dict, body: bytes | None) -> None:
+    def _send_frame(self, kind: int, header: dict, body: wire.WireBuffer | None) -> None:
         self._writer.write_metadata(_metadata(kind, header))
 
     def _recv_frame(self) -> tuple[int, dict, Any] | None:
