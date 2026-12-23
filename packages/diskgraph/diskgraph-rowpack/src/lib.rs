@@ -5263,6 +5263,7 @@ pub struct RowPackDecoder {
 pub struct RowPackDecodeScratch {
     pub string: String,
     pub bytes: Vec<u8>,
+    pub float16: Vec<f16>,
     pub float32: Vec<f32>,
     pub float64: Vec<f64>,
     pub int8: Vec<i8>,
@@ -5281,6 +5282,7 @@ impl Default for RowPackDecodeScratch {
         Self {
             string: String::with_capacity(1024),
             bytes: Vec::with_capacity(1024),
+            float16: Vec::with_capacity(1024),
             float32: Vec::with_capacity(1024),
             float64: Vec::with_capacity(1024),
             int8: Vec::with_capacity(64),
@@ -7302,6 +7304,13 @@ fn append_null(builder: &mut dyn arrow_array::builder::ArrayBuilder) {
     }
     if let Some(b) = builder
         .as_any_mut()
+        .downcast_mut::<ListBuilder<Float16Builder>>()
+    {
+        b.append_null();
+        return;
+    }
+    if let Some(b) = builder
+        .as_any_mut()
         .downcast_mut::<ListBuilder<Float32Builder>>()
     {
         b.append_null();
@@ -7378,6 +7387,7 @@ pub fn builder_value_bytes(builder: &dyn arrow_array::builder::ArrayBuilder) -> 
         };
     }
     list_elements!(
+        Float16Builder,
         Float32Builder,
         Float64Builder,
         Int8Builder,
@@ -7481,7 +7491,14 @@ pub fn make_arrow_builder(
             DataType::Date32,
             Box::new(Date32Builder::with_capacity(capacity)),
         ),
-        IngestedType::Float32Array | IngestedType::Float16Array => {
+        IngestedType::Float16Array => {
+            let values_builder = Float16Builder::with_capacity(capacity * 32);
+            (
+                DataType::new_list(DataType::Float16, true),
+                Box::new(ListBuilder::new(values_builder)),
+            )
+        }
+        IngestedType::Float32Array => {
             let values_builder = Float32Builder::with_capacity(capacity * 32);
             (
                 DataType::new_list(DataType::Float32, true),
@@ -7744,7 +7761,38 @@ fn decode_and_append_to_builder(
             let fixed_len = float_array_encoding(&col.encoding).and_then(|(_, len)| len);
             let len = read_float_array_len(data, *storage, fixed_len, false)?;
             match col.logical_type {
-                IngestedType::Float16Array | IngestedType::Float32Array => {
+                IngestedType::Float16Array => {
+                    scratch.float16.clear();
+                    scratch.float16.reserve(len);
+                    match *storage {
+                        FloatStorage::F16 => {
+                            let byte_len = len * 2;
+                            if data.len() < byte_len {
+                                return Err(anyhow!("rowpack f16 truncated"));
+                            }
+                            let (head, tail) = data.split_at(byte_len);
+                            *data = tail;
+                            for chunk in head.chunks_exact(2) {
+                                scratch
+                                    .float16
+                                    .push(f16::from_le_bytes([chunk[0], chunk[1]]));
+                            }
+                        }
+                        other => {
+                            for _ in 0..len {
+                                let v = decode_float(data, other)?;
+                                scratch.float16.push(f16::from_f32(v as f32));
+                            }
+                        }
+                    }
+                    let b = builder
+                        .as_any_mut()
+                        .downcast_mut::<ListBuilder<Float16Builder>>()
+                        .unwrap();
+                    b.values().append_slice(&scratch.float16);
+                    b.append(true);
+                }
+                IngestedType::Float32Array => {
                     scratch.float32.clear();
                     for _ in 0..len {
                         let v = decode_float(data, *storage)?;
