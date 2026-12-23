@@ -54,7 +54,8 @@ def _is_supported(dtype: pa.DataType) -> bool:
             or pa.types.is_duration(dtype) or pa.types.is_binary(dtype)
             or pa.types.is_decimal(dtype)):
         return True
-    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+    if (pa.types.is_list(dtype) or pa.types.is_large_list(dtype)
+            or pa.types.is_fixed_size_list(dtype)):
         return (pa.types.is_integer(dtype.value_type)
                 or pa.types.is_floating(dtype.value_type)
                 or _is_string(dtype.value_type)
