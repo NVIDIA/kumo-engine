@@ -91,6 +91,9 @@ class ValidationError(ValueError):
             + "\n".join(f"- {issue.describe()}" for issue in self.issues)
         )
 
+    def __reduce__(self) -> tuple[type[ValidationError], tuple[tuple[ValidationIssue, ...]]]:
+        return (type(self), (self.issues,))
+
 
 def _declares_time(value: Any) -> bool:
     if isinstance(value, (TimeWindow, ActiveInterval, EventTimeDelta)):

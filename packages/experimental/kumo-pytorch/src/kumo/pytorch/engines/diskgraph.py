@@ -16,7 +16,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import replace as dataclass_replace
+from dataclasses import dataclass, replace as dataclass_replace
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -251,6 +251,14 @@ def _sample_refusals(spec: SampleSpec, path: str = "sample") -> list[ValidationI
     return issues
 
 
+@dataclass(frozen=True)
+class _RemoteSnapshot:
+    """Deferred snapshot reference resolved on the owner feeder during ``prepare()`` (F6)."""
+
+    index_path: str
+    snapshot_id: str | None = None
+
+
 class DiskGraphEngine:
     """Ensure a local base index during ``prepare()``, then sample it.
 
@@ -321,19 +329,26 @@ class DiskGraphEngine:
 
     def _initialize(
         self,
-        paths: _ManagedIndexPaths,
+        paths: _ManagedIndexPaths | None,
         *,
         num_threads: int | None = None,
         random_seed: int | None = 0,
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
         binding: IndexBinding | None = None,
+        remote_snapshot: _RemoteSnapshot | None = None,
     ) -> None:
         if isinstance(encoder_cutoffs, str):
             raise TypeError("encoder_cutoffs is a list of cutoffs; wrap a single one in a list")
         self._paths = paths
-        self.index = paths.index_dir if binding is None else Path(binding.artifact.path)
-        self.index_build_id = paths.index_build_id
+        self._remote_snapshot = remote_snapshot
+        if remote_snapshot is not None:
+            self.index = Path(remote_snapshot.index_path)
+            self.index_build_id = self.index.name
+        else:
+            assert paths is not None
+            self.index = paths.index_dir if binding is None else Path(binding.artifact.path)
+            self.index_build_id = paths.index_build_id
         self._binding = binding
         self.num_threads = num_threads
         if random_seed is not None and (
@@ -346,18 +361,46 @@ class DiskGraphEngine:
             dict.fromkeys(cutoff_nanos(value) for value in encoder_cutoffs)
         )
 
+    @property
+    def has_existing_index(self) -> bool:
+        """Whether this engine binds an existing snapshot (locally or on remote feeders)."""
+        return self._binding is not None or self._remote_snapshot is not None
+
     @classmethod
     def from_snapshot(
-        cls, snapshot: Any, *, num_threads: int | None = None, random_seed: int | None = 0
+        cls,
+        snapshot: Any,
+        *,
+        num_threads: int | None = None,
+        random_seed: int | None = 0,
+        remote: bool | None = None,
     ) -> DiskGraphEngine:
         """Attach to an existing same-root Kumo snapshot by physical build identity.
 
         The original base stays in place. Tasks and caches use sibling managed paths
         under kumo.settings.scratch_dir(); no public work/output directories are needed.
         Cross-root imports and snapshots without a build ID are refused.
+        Under a disaggregated ``Runtime`` (or ``remote=True``), snapshot metadata is
+        resolved on the owner feeder at ``prepare()`` so trainer ranks need no local
+        DiskGraph index files.
         ``random_seed`` controls native uniform-neighbor sampling and candidate draws, as on the
         dataset constructor: zero by default, or ``None`` for fresh randomness.
         """
+        from kumo.pytorch.runtime.runtime import current_runtime
+
+        use_remote = (not current_runtime().is_local) if remote is None else remote
+        if use_remote:
+            result = cls.__new__(cls)
+            result._initialize(
+                None,
+                num_threads=num_threads,
+                random_seed=random_seed,
+                remote_snapshot=_RemoteSnapshot(
+                    str(Path(snapshot.index_path)),
+                    getattr(snapshot, "id", None),
+                ),
+            )
+            return result
         base = Path(snapshot.index_path).resolve()
         root = managed_root()
         if not base.is_relative_to(root):
@@ -388,7 +431,7 @@ class DiskGraphEngine:
         return self._binding.resolve(schema)[0]
 
     def _check_binding(self, dataset: Dataset | None, schema: DataSchema):
-        if self._binding is not None and dataset is not None:
+        if self.has_existing_index and dataset is not None:
             return (
                 ValidationIssue(
                     "dataset",
@@ -397,6 +440,13 @@ class DiskGraphEngine:
                 ),
             )
         if dataset is None:
+            if self._remote_snapshot is not None and self._binding is None:
+                return (
+                    ValidationIssue(
+                        "schema",
+                        "remote snapshot metadata is resolved by prepare() on the owner feeder",
+                    ),
+                )
             try:
                 self._resolve_index_schema(schema)
             except ValueError as error:
@@ -579,6 +629,11 @@ class DiskGraphEngine:
         *,
         column_stats: Sequence[StatRequest] = (),
     ) -> SampleSource:
+        if self._remote_snapshot is not None and self._binding is None:
+            raise ValueError(
+                "a remote snapshot engine has no local index; prepare it under a feeder Runtime"
+            )
+        assert self._paths is not None
         verify_managed_roots(self._paths, self.index)
         if self._binding is not None:
             if dataset is not None:

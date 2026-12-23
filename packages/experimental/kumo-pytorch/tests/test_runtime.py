@@ -16,6 +16,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,7 @@ from e2e.flows.common import TABLES  # noqa: E402
 from kumo.pytorch.api import (  # noqa: E402
     AnchorTable,
     Dataset,
+    DiskGraphEngine,
     Encode,
     Fields,
     InMemoryRows,
@@ -375,3 +377,326 @@ def test_fault_policy_parses_lease_grace() -> None:
 
     assert parse_duration(FaultPolicy().lease_grace) == 300
     assert parse_duration("1.5s") == 1.5
+
+
+# -- SSD-less GPU trainer ranks (F6) ------------------------------------------------------
+
+
+def _unresolved_gnn_contract() -> object:
+    spec = hm_gnn.contract()
+    tables = tuple(
+        replace(
+            table,
+            columns=None if table.columns is None else {name: None for name in table.columns},
+        )
+        for table in spec.schema.tables
+    )
+    return replace(spec, schema=replace(spec.schema, tables=tables))
+
+
+def _ssd_less_ddp_worker(
+    rank: int,
+    world_size: int,
+    master_port: int,
+    control_url: str,
+    missing_index_path: str,
+    anchors: AnchorTable,
+    expected_contract_fp: str,
+    out_dir: str,
+) -> None:
+    import torch.distributed as dist
+
+    rank_scratch = Path(out_dir) / f"rank-{rank}-empty-scratch"
+    kumo.settings.configure(scratch_dir=rank_scratch)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{master_port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        assert not Path(missing_index_path).exists()
+        with Runtime(cluster=Cluster.endpoints([control_url]), producers_per_feeder=2, channels=["tcp"]):
+            engine = DiskGraphEngine.from_snapshot(
+                SimpleNamespace(index_path=missing_index_path, id=None),
+                num_threads=4,
+            )
+            with prepare(_unresolved_gnn_contract(), None, engine) as plan:  # type: ignore[arg-type]
+                assert plan.contract.fingerprint == expected_contract_fp
+                assert plan.remote_snapshot is not None
+                assert not Path(missing_index_path).exists()
+                assert not (rank_scratch / "indexes").exists()
+                task = plan.materialize(anchors, fit_split="train")
+                batches = list(
+                    task.batches(
+                        split="train",
+                        rank=rank,
+                        world_size=world_size,
+                        **PASSES["gnn"],
+                        output_format="model",
+                    )
+                )  # type: ignore[arg-type]
+                torch.save(
+                    {
+                        "contract_fingerprint": plan.contract.fingerprint,
+                        "dataset_fingerprint": plan._dataset_fingerprint,
+                        "task_fingerprints": dict(task.fingerprints),
+                        "batches": batches,
+                    },
+                    Path(out_dir) / f"ddp-rank-{rank}.pt",
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ssd_less_trainer_resolves_remote_snapshot_and_matches_local(
+    workload: Workload, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6: trainer ranks with zero local DiskGraph index files resolve schema on slot 0
+    and stream byte-identical batches to Runtime.local() across 1 and 2 DDP ranks."""
+    import socket
+
+    import torch.multiprocessing as mp
+
+    authored_contract = hm_gnn.contract()
+    unresolved = _unresolved_gnn_contract()
+    with prepare(authored_contract, None, workload.engine()) as local_plan:
+        full_contract = local_plan.contract
+        expected_dataset_fp = local_plan._dataset_fingerprint
+        local_task = local_plan.materialize(workload.anchors(), fit_split="train")
+        expected_task_fps = dict(local_task.fingerprints)
+        expected_single = list(
+            local_task.batches(split="train", **PASSES["gnn"], output_format="model")
+        )  # type: ignore[arg-type]
+        expected_ddp = [
+            list(
+                local_task.batches(
+                    split="train",
+                    rank=r,
+                    world_size=2,
+                    **PASSES["gnn"],
+                    output_format="model",
+                )
+            )  # type: ignore[arg-type]
+            for r in range(2)
+        ]
+
+    # Publish the index to an artifact store, then start a remote feeder whose own scratch
+    # starts empty (so slot 0 fetches by build ID from the store while trainers have neither
+    # the store nor any local index files).
+    store_dir = tmp_path / "remote-store"
+    FileArtifactStore(store_dir).publish(str(workload.index), f"index-{workload.index.name}")
+    feeder_scratch = tmp_path / "feeder-ssd"
+    feeder_scratch.mkdir()
+    report = tmp_path / "feeder-ready.json"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "kumo.pytorch.feeder",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-root",
+            str(feeder_scratch),
+            "--producers",
+            "2",
+            "--channels",
+            "tcp",
+            "--store",
+            f"file://{store_dir}",
+            "--report",
+            str(report),
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not report.exists():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.1)
+        control_url = json.loads(report.read_text())["control"]
+
+        # Point the trainer's scratch_dir to an empty directory and its snapshot to a
+        # completely non-existent local path carrying only the physical build ID.
+        trainer_empty_scratch = tmp_path / "trainer-no-ssd"
+        monkeypatch.setattr(kumo.settings, "_configured", trainer_empty_scratch)
+        missing_local_index = tmp_path / "nonexistent-local-nvme" / "indexes" / workload.index.name
+        assert not missing_local_index.exists()
+        assert not trainer_empty_scratch.exists()
+
+        with Runtime(cluster=Cluster.endpoints([control_url]), producers_per_feeder=2, channels=["tcp"]):
+            engine = DiskGraphEngine.from_snapshot(
+                SimpleNamespace(index_path=str(missing_local_index), id=None),
+                num_threads=4,
+            )
+            assert not missing_local_index.exists()
+            assert not trainer_empty_scratch.exists()
+
+            # Schema mismatch against the remote snapshot still raises ValidationError cleanly.
+            bad_table = replace(
+                full_contract.schema.tables[0],
+                columns={**full_contract.schema.tables[0].columns, "no_such_column": None},  # type: ignore[dict-item]
+            )
+            bad_contract = replace(
+                full_contract,
+                schema=replace(
+                    full_contract.schema,
+                    tables=(bad_table, *full_contract.schema.tables[1:]),
+                ),
+            )
+            with pytest.raises(ValidationError, match="no_such_column"):
+                prepare(bad_contract, None, engine)
+
+            with prepare(unresolved, None, engine) as plan:  # type: ignore[arg-type]
+                assert plan.contract == full_contract
+                assert plan._dataset_fingerprint == expected_dataset_fp
+                assert plan.remote_snapshot is not None
+                assert plan.remote_snapshot.key == f"index-{workload.index.name}"
+                assert not missing_local_index.exists()
+                assert not trainer_empty_scratch.exists()
+
+                task = plan.materialize(workload.anchors(), fit_split="train")
+                assert dict(task.fingerprints) == expected_task_fps
+                actual_single = list(
+                    task.batches(split="train", **PASSES["gnn"], output_format="model")
+                )  # type: ignore[arg-type]
+                assert_identical(actual_single, expected_single)
+                assert not missing_local_index.exists()
+                assert not trainer_empty_scratch.exists()
+
+        # Verify 2-rank DDP: rank 0 resolves on slot 0 and hands the resolved contract +
+        # remote snapshot reference to rank 1 via Rendezvous; neither rank has local SSD files.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        ddp_out = tmp_path / "ddp-out"
+        ddp_out.mkdir()
+        mp.spawn(
+            _ssd_less_ddp_worker,
+            args=(
+                2,
+                port,
+                control_url,
+                str(missing_local_index),
+                workload.anchors(),
+                full_contract.fingerprint,
+                str(ddp_out),
+            ),
+            nprocs=2,
+            join=True,
+        )
+        for rank in range(2):
+            saved = torch.load(ddp_out / f"ddp-rank-{rank}.pt", weights_only=False)
+            assert saved["contract_fingerprint"] == full_contract.fingerprint
+            assert saved["dataset_fingerprint"] == expected_dataset_fp
+            assert saved["task_fingerprints"] == expected_task_fps
+            assert_identical(saved["batches"], expected_ddp[rank])
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_ssd_less_trainer_streams_omnisage_v5_split_from_feeder_owned_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end PR 3 + PR 4 + F6: a feeder-owned v5 split OmniSage index (walks, candidate
+    draws, node values, shaped array features) serves an SSD-less trainer pointing to a
+    non-existent local index path with zero store and byte-identical batches to local."""
+    from tests.e2e.omnisage_fixture import make_fixture, spec
+    from tests.e2e.omnisage_verify import Oracle
+
+    feeder_root = tmp_path / "feeder-nvme"
+    feeder_root.mkdir()
+    monkeypatch.setenv("DISKGRAPH_INDEX_LAYOUT", "split")
+    monkeypatch.setattr(kumo.settings, "_configured", feeder_root)
+
+    omnisage = make_fixture(tmp_path / "omnisage-src", pins=32, anchors=48, width=16)
+    oracle = Oracle(omnisage)
+    omnisage_contract = spec(omnisage, 7)
+
+    ingest_engine = DiskGraphEngine(num_threads=1, random_seed=42)
+    with prepare(omnisage_contract, omnisage.dataset, ingest_engine):
+        pass
+    real_index = ingest_engine.index
+    assert any(real_index.rglob("feature_offsets.bin")), "expected v5 split DiskGraph shard"
+
+    local_snapshot_engine = DiskGraphEngine.from_snapshot(
+        SimpleNamespace(index_path=str(real_index), id=None),
+        num_threads=1,
+        random_seed=42,
+    )
+    with prepare(omnisage_contract, None, local_snapshot_engine) as local_plan:
+        resolved_omnisage = local_plan.contract
+        local_task = local_plan.materialize(omnisage.anchors)
+        expected_fps = dict(local_task.fingerprints)
+        expected_batches = list(local_task.batches(output_format="model"))
+
+    report = tmp_path / "omnisage-feeder-ready.json"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "kumo.pytorch.feeder",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-root",
+            str(feeder_root),
+            "--producers",
+            "1",
+            "--channels",
+            "tcp",
+            "--report",
+            str(report),
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not report.exists():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.1)
+        control_url = json.loads(report.read_text())["control"]
+
+        trainer_empty = tmp_path / "trainer-empty-scratch"
+        monkeypatch.setattr(kumo.settings, "_configured", trainer_empty)
+        nonexistent_index = tmp_path / "missing-host-disk" / "indexes" / real_index.name
+        assert not nonexistent_index.exists()
+
+        # Omit non-array column types so slot 0 resolves them from the feeder's v5 split index.
+        unresolved_tables = tuple(
+            replace(
+                table,
+                columns={
+                    name: (dtype if dtype is not None and dtype.shape else None)
+                    for name, dtype in table.columns.items()
+                },
+            )
+            for table in omnisage_contract.schema.tables
+        )
+        unresolved_omnisage = replace(
+            omnisage_contract,
+            schema=replace(omnisage_contract.schema, tables=unresolved_tables),
+        )
+
+        with Runtime(cluster=Cluster.endpoints([control_url]), producers_per_feeder=1, channels=["tcp"]):
+            remote_engine = DiskGraphEngine.from_snapshot(
+                SimpleNamespace(index_path=str(nonexistent_index), id=None),
+                num_threads=1,
+                random_seed=42,
+            )
+            with prepare(unresolved_omnisage, None, remote_engine) as plan:
+                assert plan.contract == resolved_omnisage
+                assert not nonexistent_index.exists()
+                assert not trainer_empty.exists()
+                task = plan.materialize(omnisage.anchors)
+                assert dict(task.fingerprints) == expected_fps
+                remote_batches = list(task.batches(output_format="model"))
+                assert_identical(remote_batches, expected_batches)
+                counts = oracle.verify_epoch(remote_batches)
+                assert counts["anchors"] == 48 and counts["batches"] == 7
+                assert counts["scored_edges"] > counts["graph_roots"]
+                assert not nonexistent_index.exists()
+                assert not trainer_empty.exists()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
