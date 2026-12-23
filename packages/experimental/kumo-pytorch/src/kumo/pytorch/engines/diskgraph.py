@@ -13,7 +13,7 @@ import os
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace as dataclass_replace
@@ -103,7 +103,11 @@ from kumo.pytorch.engine import (
 from kumo.pytorch.engines.parquet_anchors import ParquetAnchors, check_parquet_anchors
 from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED, Unsupported
 from kumo.pytorch.index_binding import IndexBinding, open_index
-from kumo.pytorch.materialization import _DiskGraphIndex, ensure_diskgraph_index
+from kumo.pytorch.materialization import (
+    _DiskGraphIndex,
+    ensure_diskgraph_index,
+    structural_edge_tables,
+)
 from kumo.pytorch.spec import DataLoaderSpec, ValidationIssue
 
 __all__ = ["DiskGraphEngine"]
@@ -251,6 +255,183 @@ def _sample_refusals(spec: SampleSpec, path: str = "sample") -> list[ValidationI
     return issues
 
 
+def _walked_edge_tables(contract: DataLoaderSpec) -> frozenset[str]:
+    """Structural link tables traversed across distinct FK columns by a WalkSample."""
+    structural = structural_edge_tables(contract.schema)
+    if not structural:
+        return frozenset()
+    relations = {relation.name: relation for relation in contract.schema.relations}
+    walked: set[str] = set()
+    samples = [
+        contract.sample,
+        *(cand.sample_spec() for cand in contract.sample.candidate_sets.values()),
+    ]
+    for sample in samples:
+        for neighborhood in sample.neighborhoods.values():
+            for layer in neighborhood.layers:
+                for traversal in layer.samples:
+                    if not isinstance(traversal, WalkSample):
+                        continue
+                    try:
+                        paths = walk_paths(traversal, contract.schema)
+                    except (KeyError, ValueError):
+                        continue
+                    for _, path, _ in paths:
+                        if len(path) != 2:
+                            continue
+                        (r0_name, dir0), (r1_name, _) = path
+                        if r0_name == r1_name or r0_name not in relations or r1_name not in relations:
+                            continue
+                        r0 = relations[r0_name]
+                        mid_table = r0.right_table if dir0 == "forward" else r0.left_table
+                        pair = structural.get(mid_table)
+                        if pair is not None and {r0_name, r1_name} == {
+                            pair[0][0].name,
+                            pair[1][0].name,
+                        }:
+                            walked.add(mid_table)
+    return frozenset(walked)
+
+
+def _incompatible_edge_tables(contract: DataLoaderSpec) -> frozenset[str]:
+    """Tables required as physical node/row tables by any part of ``contract``."""
+    tables = {table.name: table for table in contract.schema.tables}
+    relations = {relation.name: relation for relation in contract.schema.relations}
+    structural = structural_edge_tables(contract.schema)
+    incompatible: set[str] = set()
+
+    def mark_path(path_names: Sequence[str], root: str) -> None:
+        current = root
+        incompatible.add(current)
+        for relation_name in path_names:
+            relation = relations.get(relation_name)
+            if relation is None:
+                break
+            if current == relation.left_table:
+                current = relation.right_table
+            elif current == relation.right_table:
+                current = relation.left_table
+            else:
+                break
+            incompatible.add(current)
+
+    def mark_source(source: Rows | GroupBy, root: str) -> None:
+        while isinstance(source, GroupBy):
+            source = source.source
+        mark_path(source.path, root)
+
+    def is_compatible_edge_degree(value: Any, root: str) -> bool:
+        agg = value.left if isinstance(value, Compare) else value
+        if (
+            not isinstance(agg, Aggregate)
+            or agg.operation != "count"
+            or agg.column is not None
+            or not isinstance(agg.source, Rows)
+            or len(agg.source.path) != 1
+            or agg.source.filters
+            or agg.source.active is not None
+        ):
+            return False
+        relation = relations.get(agg.source.path[0])
+        if relation is None:
+            return False
+        if root == relation.left_table:
+            dest = relation.right_table
+        elif root == relation.right_table:
+            dest = relation.left_table
+        else:
+            return False
+        if dest not in structural or dest == root or dest not in tables:
+            return False
+        edge_clock = table_clock(tables[dest])
+        if agg.source.time is not None and agg.source.time.column != edge_clock:
+            return False
+        return True
+
+    def mark_value(value: Any, root: str) -> None:
+        incompatible.add(root)
+        if isinstance(value, Field):
+            if value.path:
+                mark_path(value.path, root)
+        elif isinstance(value, (Aggregate, Compare)):
+            if not is_compatible_edge_degree(value, root):
+                agg = value.left if isinstance(value, Compare) else value
+                mark_source(agg.source, root)
+
+    samples = [
+        contract.sample,
+        *(cand.sample_spec() for cand in contract.sample.candidate_sets.values()),
+    ]
+    for sample in samples:
+        root = sample.entity.table
+        incompatible.add(root)
+        for value in sample.entity_values.values():
+            mark_value(value, root)
+        for dated in sample.dated_entity_values:
+            for value in dated.values.values():
+                mark_value(value, root)
+        for event in (*sample.events.values(), *sample.current_events.values()):
+            mark_path(event.rows.path, root)
+            event_table = root
+            for rel_name in event.rows.path:
+                rel = relations.get(rel_name)
+                if rel is None:
+                    break
+                event_table = rel.right_table if event_table == rel.left_table else rel.left_table
+            for field in event.fields.values():
+                if isinstance(field, Field) and field.path:
+                    mark_path(field.path, event_table)
+        for cand in sample.candidate_sets.values():
+            incompatible.add(cand.entity.table)
+            if isinstance(cand.draw, DrawRows):
+                mark_path(cand.draw.rows.path, root)
+        for target in sample.targets.values():
+            if isinstance(target, ExternalTarget):
+                continue
+            if isinstance(target, (Aggregate, Compare)):
+                mark_value(target, root)
+            elif isinstance(target, RowTarget):
+                mark_path(target.rows.path, root)
+        for neighborhood in sample.neighborhoods.values():
+            for node_table, values in neighborhood.node_values.items():
+                incompatible.add(node_table)
+                for value in values.values():
+                    mark_value(value, node_table)
+            for layer in neighborhood.layers:
+                for traversal in layer.samples:
+                    if isinstance(traversal, WalkSample):
+                        incompatible.update(traversal.keep)
+                        try:
+                            paths = walk_paths(traversal, contract.schema)
+                        except (KeyError, ValueError):
+                            continue
+                        for start_t, path, end_t in paths:
+                            incompatible.add(start_t)
+                            incompatible.add(end_t)
+                            if len(path) == 2:
+                                (r0_name, dir0), (r1_name, _) = path
+                                r0 = relations.get(r0_name)
+                                if r0 is not None and r0_name == r1_name:
+                                    mid = r0.right_table if dir0 == "forward" else r0.left_table
+                                    incompatible.add(mid)
+                            else:
+                                cur = start_t
+                                for rel_name, direction in path:
+                                    rel = relations.get(rel_name)
+                                    if rel is None:
+                                        break
+                                    cur = rel.right_table if direction == "forward" else rel.left_table
+                                    incompatible.add(cur)
+                    else:
+                        rel = relations.get(traversal.relation)
+                        if rel is not None:
+                            incompatible.add(rel.left_table)
+                            incompatible.add(rel.right_table)
+    for inp in contract.batch.inputs.values():
+        incompatible.update(getattr(inp.representation, "node_fields", ()))
+    return frozenset(incompatible)
+
+
 @dataclass(frozen=True)
 class _RemoteSnapshot:
     """Deferred snapshot reference resolved on the owner feeder during ``prepare()`` (F6)."""
@@ -318,6 +499,7 @@ class DiskGraphEngine:
         random_seed: int | None = 0,
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
+        lower_edge_tables: bool = True,
     ):
         self._initialize(
             managed_paths(),
@@ -325,6 +507,7 @@ class DiskGraphEngine:
             random_seed=random_seed,
             num_shards=num_shards,
             encoder_cutoffs=encoder_cutoffs,
+            lower_edge_tables=lower_edge_tables,
         )
 
     def _initialize(
@@ -335,6 +518,7 @@ class DiskGraphEngine:
         random_seed: int | None = 0,
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
+        lower_edge_tables: bool = True,
         binding: IndexBinding | None = None,
         remote_snapshot: _RemoteSnapshot | None = None,
     ) -> None:
@@ -360,6 +544,19 @@ class DiskGraphEngine:
         self.encoder_cutoffs = tuple(
             dict.fromkeys(cutoff_nanos(value) for value in encoder_cutoffs)
         )
+        self.lower_edge_tables = bool(lower_edge_tables)
+
+    def eligible_edge_tables(self, contract: DataLoaderSpec) -> frozenset[str]:
+        """Pure link tables in ``contract`` eligible for 1-step native edge-table lowering."""
+        if not self.lower_edge_tables:
+            return frozenset()
+        return _walked_edge_tables(contract) - _incompatible_edge_tables(contract)
+
+    def edge_table_options(self, contract: DataLoaderSpec) -> dict[str, Any]:
+        return {
+            "edge_tables": self.eligible_edge_tables(contract),
+            "forbidden_edge_tables": _incompatible_edge_tables(contract),
+        }
 
     @property
     def has_existing_index(self) -> bool:
@@ -480,6 +677,16 @@ class DiskGraphEngine:
         for sample, sample_path in samples:
             issues.extend(
                 self._check_sample_paths(sample, sample_path, contract.schema, tables, relations)
+            )
+        if self._binding is not None and (
+            conflict := sorted(self._binding.edge_tables & _incompatible_edge_tables(contract))
+        ):
+            issues.append(
+                ValidationIssue(
+                    "schema",
+                    f"snapshot lowered edge table(s) {conflict} required as node table(s) "
+                    "by this contract",
+                )
             )
         return tuple(issues)
 
@@ -628,6 +835,8 @@ class DiskGraphEngine:
         schema: DataSchema,
         *,
         column_stats: Sequence[StatRequest] = (),
+        edge_tables: Collection[str] = (),
+        forbidden_edge_tables: Collection[str] = (),
     ) -> SampleSource:
         if self._remote_snapshot is not None and self._binding is None:
             raise ValueError(
@@ -639,7 +848,10 @@ class DiskGraphEngine:
             if dataset is not None:
                 raise ValueError("an existing-index engine does not accept Dataset")
             self._binding.validate_files()
-            schema, artifact = self._binding.resolve(schema)
+            schema, artifact = self._binding.resolve(
+                schema,
+                forbidden_edge_tables=forbidden_edge_tables,
+            )
             return DiskGraphSource(
                 artifact,
                 schema,
@@ -659,6 +871,8 @@ class DiskGraphEngine:
             num_threads=self.num_threads,
             column_stats=(column_stats, self.encoder_cutoffs) if ingests else None,
             index_build_id=self.index_build_id,
+            edge_tables=edge_tables,
+            forbidden_edge_tables=forbidden_edge_tables,
         )
         return DiskGraphSource(
             artifact,
@@ -710,6 +924,7 @@ class DiskGraphSource:
         from kumo.pytorch.engines.graph_projection import contiguous_node_counts
 
         self._contiguous_node_counts = contiguous_node_counts(metadata)
+        self._node_tables = frozenset(node["name"] for node in metadata.get("node_types", ()))
         self._clock = metadata.get("timestamp_unit", "seconds")
         self._num_threads = num_threads
         self._random_seed = random_seed
@@ -2841,9 +3056,29 @@ class DiskGraphSource:
                     paths = []
                     clocks = {}
                     for _, path, _ in walk_paths(traversal, self.schema):
-                        paths.append(
-                            [self._relation_mapping[name][direction] for name, direction in path]
-                        )
+                        if len(path) == 2:
+                            (r0, d0), (r1, _) = path
+                            m0, m1 = self._relation_mapping[r0], self._relation_mapping[r1]
+                            if (
+                                r0 != r1
+                                and m0.get("edge_table") is not None
+                                and m0.get("edge_table") == m1.get("edge_table")
+                            ):
+                                paths.append([m0[d0]])
+                            else:
+                                paths.append(
+                                    [
+                                        self._relation_mapping[name][direction]
+                                        for name, direction in path
+                                    ]
+                                )
+                        else:
+                            paths.append(
+                                [
+                                    self._relation_mapping[name][direction]
+                                    for name, direction in path
+                                ]
+                            )
                         for name, _ in path:
                             rel = self._relations[name]
                             for table in (rel.left_table, rel.right_table):
@@ -3528,6 +3763,10 @@ class _TemporalPlanCompiler:
         )
         if clock is not None and clock not in self.source._tables[current].columns:
             raise ValueError(f"table {current!r} has no temporal column {clock!r}")
+        is_edge_table = (
+            len(rows.path) == 1
+            and self.source._relation_mapping[rows.path[0]].get("edge_table") == current
+        )
         frame = {
             "name": f"frame:{len(self.frames)}",
             "root_type": self.root_table,
@@ -3542,7 +3781,7 @@ class _TemporalPlanCompiler:
             else 0
             if clock is not None
             else None,
-            "distinct": rows.distinct,
+            "distinct": False if is_edge_table else rows.distinct,
             "columns": set(),
             # Kept only while compiling; stripped below.
             "destination_type": current,

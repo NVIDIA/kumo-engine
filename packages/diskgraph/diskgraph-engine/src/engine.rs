@@ -470,6 +470,11 @@ pub struct DiskGraphEngine {
     pub legacy_recording: bool,
     /// Smallest layer (in edges) whose per-seed dedup runs on the pool.
     pub parallel_commit_min_edges: usize,
+    /// Lazy per-`(node_type_id, column_idx)` memoized node clocks (`[shard_idx][local_id]`)
+    /// for walks whose edge sort key carries an edge-table clock rather than the destination
+    /// node's clock.
+    pub(crate) walk_clock_cache:
+        parking_lot::RwLock<HashMap<(usize, usize), Arc<Vec<Vec<std::sync::atomic::AtomicI64>>>>>,
 }
 
 const NEW_NODE: u32 = u32::MAX;
@@ -900,6 +905,7 @@ impl DiskGraphEngine {
             walk_sort_keys: Vec::new(),
             legacy_recording: false,
             parallel_commit_min_edges: 1 << 15,
+            walk_clock_cache: parking_lot::RwLock::new(HashMap::new()),
         }
     }
 

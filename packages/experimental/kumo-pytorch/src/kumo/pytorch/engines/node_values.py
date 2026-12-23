@@ -129,7 +129,10 @@ def _node_program(source, table, declarations, requested):
             # A single FK joins each child row to one parent. Neither traversal
             # direction can repeat a destination for the same starting row.
             # The native length kernel can count an indexed window by its bounds.
-            if source._ingested_foreign_keys:
+            if (
+                source._ingested_foreign_keys
+                or source._relation_mapping[rows.path[0]].get("edge_table") is not None
+            ):
                 rows = replace(rows, distinct=False)
             counts[name] = EventSpec(rows, {"__length__": Constant(0, DType("int64"))})
         else:

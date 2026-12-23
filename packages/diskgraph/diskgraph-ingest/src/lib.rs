@@ -6918,6 +6918,7 @@ fn time_spec_to_encoding(spec: &TimeSpec, clock: TimeUnit) -> TimestampEncodingS
         Some(8) => TimestampEncodingKind::Int8,
         Some(16) => TimestampEncodingKind::Int16,
         Some(32) | None => TimestampEncodingKind::Int32, // default to 32-bit
+        Some(64) => TimestampEncodingKind::Int64,
         Some(other) => {
             tracing::warn!("unsupported timestamp bitwidth {other}, using 32-bit");
             TimestampEncodingKind::Int32

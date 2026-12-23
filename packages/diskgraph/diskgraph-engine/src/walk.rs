@@ -8,6 +8,11 @@ use diskgraph_index::reader::ShardReader;
 use diskgraph_rowpack::{RowPackDecodeScratch, ValueRef};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+
+const WALK_CLOCK_UNSET: i64 = i64::MIN;
+const WALK_CLOCK_NULL: i64 = i64::MIN + 1;
+const MAX_CACHED_CLOCK_NODES_PER_SHARD: usize = 16_000_000;
 
 #[derive(Default)]
 struct WalkResult {
@@ -21,7 +26,9 @@ type Node = (usize, u64);
 struct Step {
     local_rel: u16,
     destination: usize,
-    time_range: Option<IndexedTimeRange>,
+    edge_time_range: Option<IndexedTimeRange>,
+    dest_time_range: Option<IndexedTimeRange>,
+    edge_clock_required: bool,
 }
 
 pub(super) struct CompiledWalk {
@@ -30,6 +37,8 @@ pub(super) struct CompiledWalk {
     paths: HashMap<usize, Vec<Vec<Step>>>,
     keep: BTreeMap<usize, usize>,
     clocks: HashMap<usize, usize>,
+    clock_caches: HashMap<usize, Arc<Vec<Vec<AtomicI64>>>>,
+    has_edge_clock: bool,
     restart: f64,
     budget: u32,
 }
@@ -54,21 +63,72 @@ impl CompiledWalk {
                 })
             };
         let mut clocks = HashMap::new();
+        let mut has_edge_clock = false;
         for (table, column) in &spec.clocks {
-            let id = type_id(table)?;
-            let index = engine.node_decoders[id]
-                .as_ref()
-                .and_then(|decoder| {
-                    decoder
-                        .context()
-                        .columns
-                        .iter()
-                        .position(|col| &col.name == column)
-                })
-                .ok_or_else(|| {
-                    EngineError::InvalidRequest(format!("unknown walk clock {table}.{column}"))
-                })?;
-            clocks.insert(id, index);
+            if let Some(&id) = engine.node_type_to_id.get(table) {
+                let index = engine.node_decoders[id]
+                    .as_ref()
+                    .and_then(|decoder| {
+                        decoder
+                            .context()
+                            .columns
+                            .iter()
+                            .position(|col| &col.name == column)
+                    })
+                    .ok_or_else(|| {
+                        EngineError::InvalidRequest(format!("unknown walk clock {table}.{column}"))
+                    })?;
+                clocks.insert(id, index);
+            } else {
+                let known_edge_table = engine
+                    .walk_sort_keys
+                    .iter()
+                    .flatten()
+                    .any(|sk| sk.timestamp.as_ref().is_some_and(|ts| &ts.table == table))
+                    || engine
+                        .rel_name_to_id
+                        .contains_key(&format!("edge_{table}_src_to_dst"));
+                if !known_edge_table {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "unknown walk table {table}"
+                    )));
+                }
+                let matching_clock = engine.walk_sort_keys.iter().flatten().any(|sk| {
+                    sk.timestamp
+                        .as_ref()
+                        .is_some_and(|ts| &ts.table == table && &ts.column == column)
+                });
+                if !matching_clock {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "unknown walk clock {table}.{column}"
+                    )));
+                }
+                has_edge_clock = true;
+            }
+        }
+        let mut clock_caches = HashMap::with_capacity(clocks.len());
+        if !clocks.is_empty() {
+            let mut guard = engine.walk_clock_cache.write();
+            for (&id, &col_idx) in &clocks {
+                let cache = guard
+                    .entry((id, col_idx))
+                    .or_insert_with(|| {
+                        let shards = engine.readers[id]
+                            .iter()
+                            .map(|shard| {
+                                let count = shard.reader.header().nodes as usize;
+                                if count <= MAX_CACHED_CLOCK_NODES_PER_SHARD {
+                                    (0..count).map(|_| AtomicI64::new(WALK_CLOCK_UNSET)).collect()
+                                } else {
+                                    Vec::new()
+                                }
+                            })
+                            .collect();
+                        Arc::new(shards)
+                    })
+                    .clone();
+                clock_caches.insert(id, cache);
+            }
         }
         let mut paths = HashMap::<usize, Vec<Vec<Step>>>::new();
         for path in &spec.paths {
@@ -95,13 +155,25 @@ impl CompiledWalk {
                 }
                 let destination = engine.relation_info[id];
                 let table = &engine.id_to_node_type[destination];
-                let time_range = spec.clocks.get(table).and_then(|clock| {
-                    IndexedTimeRange::matching(
-                        engine.walk_sort_keys.get(id).and_then(Option::as_ref),
-                        table,
-                        clock,
-                    )
-                });
+                let sort_key = engine.walk_sort_keys.get(id).and_then(Option::as_ref);
+                let dest_time_range = spec
+                    .clocks
+                    .get(table)
+                    .and_then(|clock| IndexedTimeRange::matching(sort_key, table, clock));
+                let mut edge_clock_required = false;
+                let edge_time_range = sort_key
+                    .and_then(|sk| sk.timestamp.as_ref())
+                    .filter(|ts| &ts.table != table)
+                    .and_then(|ts| {
+                        if let Some(clock) = spec.clocks.get(&ts.table) {
+                            edge_clock_required = true;
+                            IndexedTimeRange::matching(sort_key, &ts.table, clock)
+                        } else if !engine.node_type_to_id.contains_key(&ts.table) {
+                            IndexedTimeRange::matching(sort_key, &ts.table, &ts.column)
+                        } else {
+                            None
+                        }
+                    });
                 let local_rel = engine.local_to_merged_rel[src]
                     .iter()
                     .position(|&v| usize::from(v) == id)
@@ -111,7 +183,9 @@ impl CompiledWalk {
                 steps.push(Step {
                     local_rel,
                     destination,
-                    time_range,
+                    edge_time_range,
+                    dest_time_range,
+                    edge_clock_required,
                 });
             }
             paths.entry(origin).or_default().push(steps);
@@ -131,6 +205,8 @@ impl CompiledWalk {
             paths,
             keep,
             clocks,
+            clock_caches,
+            has_edge_clock,
             restart: spec.restart,
             budget: spec.budget,
         })
@@ -160,9 +236,25 @@ struct PushWorkspace {
     positions: GxHashMap<Node, usize>,
     nodes: Vec<PushNode>,
     adjacent: Vec<usize>,
+    queue: VecDeque<usize>,
+    scratch_neighbors: Vec<Node>,
+    candidates: Vec<(Node, f64)>,
 }
 
 impl PushWorkspace {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.positions.clear();
+        self.nodes.clear();
+        self.adjacent.clear();
+        self.queue.clear();
+        self.scratch_neighbors.clear();
+        self.candidates.clear();
+    }
+
     fn position(&mut self, node: Node) -> usize {
         *self.positions.entry(node).or_insert_with(|| {
             let i = self.nodes.len();
@@ -181,9 +273,10 @@ impl PushWorkspace {
         &mut self,
         i: usize,
         budget: u32,
-        read: &mut impl FnMut(Node, usize) -> Result<Vec<Node>>,
+        read: &mut impl FnMut(Node, usize, &mut Vec<Node>) -> Result<()>,
     ) -> Result<bool> {
         let state = &self.nodes[i];
+        let node = state.node;
         let mass = state.residual;
         let threshold = |degree: usize| degree as f64 / f64::from(budget);
         match &state.degree {
@@ -195,15 +288,17 @@ impl PushWorkspace {
         }
         // One extra entry resolves floating-point rounding at integral thresholds.
         let limit = (mass * f64::from(budget)).ceil() as usize + 1;
-        let mut neighbors = read(state.node, limit)?;
-        let count = neighbors.len();
+        self.scratch_neighbors.clear();
+        read(node, limit, &mut self.scratch_neighbors)?;
+        let count = self.scratch_neighbors.len();
         if count >= limit {
             self.nodes[i].degree = Degree::AtLeast(count);
             return Ok(false);
         }
-        neighbors.sort_unstable();
+        self.scratch_neighbors.sort_unstable();
         let start = self.adjacent.len();
-        for neighbor in neighbors {
+        for idx in 0..count {
+            let neighbor = self.scratch_neighbors[idx];
             let dest = self.position(neighbor);
             self.adjacent.push(dest);
         }
@@ -212,21 +307,23 @@ impl PushWorkspace {
     }
 }
 
-fn forward_push(
+fn forward_push_into(
+    work: &mut PushWorkspace,
     start: Node,
     restart: f64,
     budget: u32,
-    mut read: impl FnMut(Node, usize) -> Result<Vec<Node>>,
-) -> Result<(Vec<(Node, f64)>, u64)> {
-    let mut work = PushWorkspace::default();
+    mut read: impl FnMut(Node, usize, &mut Vec<Node>) -> Result<()>,
+) -> Result<u64> {
+    work.reset();
     let root = work.position(start);
     work.nodes[root].residual = 1.0;
     if !work.eligible(root, budget, &mut read)? {
-        return Ok((Vec::new(), 0));
+        work.nodes.clear();
+        return Ok(0);
     }
-    let mut queue = VecDeque::from([root]);
+    work.queue.push_back(root);
     let mut pushes = 0;
-    while let Some(i) = queue.pop_front() {
+    while let Some(i) = work.queue.pop_front() {
         pushes += 1;
         let state = &mut work.nodes[i];
         state.queued = false;
@@ -241,10 +338,25 @@ fn forward_push(
             work.nodes[dest].residual += share;
             if !work.nodes[dest].queued && work.eligible(dest, budget, &mut read)? {
                 work.nodes[dest].queued = true;
-                queue.push_back(dest);
+                work.queue.push_back(dest);
             }
         }
     }
+    Ok(pushes)
+}
+
+#[cfg(test)]
+fn forward_push(
+    start: Node,
+    restart: f64,
+    budget: u32,
+    mut read: impl FnMut(Node, usize) -> Result<Vec<Node>>,
+) -> Result<(Vec<(Node, f64)>, u64)> {
+    let mut work = PushWorkspace::new();
+    let pushes = forward_push_into(&mut work, start, restart, budget, |node, limit, out| {
+        *out = read(node, limit)?;
+        Ok(())
+    })?;
     let scores = work
         .nodes
         .into_iter()
@@ -255,10 +367,11 @@ fn forward_push(
 }
 
 impl DiskGraphEngine {
-    fn walk_shard(&self, (table, id): Node) -> Result<(&ShardReader, u64)> {
+    fn walk_shard(&self, (table, id): Node) -> Result<(usize, &ShardReader, u64)> {
         let shards = &self.readers[table];
-        let shard = &shards[self.find_shard(shards, id)?];
-        Ok((&shard.reader, id - shard.min_id))
+        let shard_idx = self.find_shard(shards, id)?;
+        let shard = &shards[shard_idx];
+        Ok((shard_idx, &shard.reader, id - shard.min_id))
     }
 
     fn walk_visible(
@@ -274,7 +387,18 @@ impl DiskGraphEngine {
         let anchor = anchor.ok_or_else(|| {
             EngineError::InvalidRequest("clocked walk needs a seed timestamp".into())
         })?;
-        let (reader, local_id) = self.walk_shard(node)?;
+        let (shard_idx, reader, local_id) = self.walk_shard(node)?;
+        let cache_slot = walk
+            .clock_caches
+            .get(&node.0)
+            .and_then(|shards| shards.get(shard_idx))
+            .and_then(|slots| slots.get(local_id as usize));
+        if let Some(slot) = cache_slot {
+            let cached = slot.load(Relaxed);
+            if cached != WALK_CLOCK_UNSET {
+                return Ok(cached != WALK_CLOCK_NULL && cached <= anchor);
+            }
+        }
         let row = reader
             .features_for_node(local_id)
             .map_err(|e| EngineError::DataCorruption(e.to_string()))?
@@ -290,13 +414,23 @@ impl DiskGraphEngine {
             ValueRef::Int32(v) => {
                 convert_trunc(i64::from(v), TimeUnit::Seconds, self.timestamp_unit)
             }
-            ValueRef::Null => return Ok(false),
+            ValueRef::Null => {
+                if let Some(slot) = cache_slot {
+                    slot.store(WALK_CLOCK_NULL, Relaxed);
+                }
+                return Ok(false);
+            }
             _ => {
                 return Err(EngineError::InvalidRequest(
                     "walk clock is not a date, timestamp or integer".into(),
                 ))
             }
         };
+        if let Some(slot) = cache_slot {
+            if time != WALK_CLOCK_UNSET && time != WALK_CLOCK_NULL {
+                slot.store(time, Relaxed);
+            }
+        }
         Ok(time <= anchor)
     }
 
@@ -315,24 +449,31 @@ impl DiskGraphEngine {
         found: &mut impl FnMut(Node) -> bool,
     ) -> Result<bool> {
         let step = &path[0];
-        let (reader, local_id) = self.walk_shard(node)?;
+        let (_, reader, local_id) = self.walk_shard(node)?;
         let Some(segment) = reader
-            .topology_for_node(local_id)
+            .relation_segment_for_node(local_id, step.local_rel)
             .map_err(|e| EngineError::DataCorruption(e.to_string()))?
-            .into_iter()
-            .find(|seg| seg.layout.relation_id == step.local_rel)
         else {
             return Ok(true);
         };
         let segment_len = segment.count as usize;
+        if step.edge_clock_required && anchor.is_none() && segment_len > 0 {
+            return Err(EngineError::InvalidRequest(
+                "clocked walk needs a seed timestamp".into(),
+            ));
+        }
         let keys = EdgeUnpacker::new(segment.data, &segment.layout);
-        let ranges = match (&step.time_range, anchor) {
+        let active_range = step.edge_time_range.as_ref().or(step.dest_time_range.as_ref());
+        let ranges = match (active_range, anchor) {
             (Some(clock), Some(at)) => {
                 clock.candidate_ranges(segment_len, None, Some(at), |i| keys.key_at(i))
             }
             _ => [0..segment_len, 0..0, 0..0],
         };
-        for range in ranges {
+        for (range_idx, range) in ranges.into_iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
             let mut edges = EdgeUnpacker::new(segment.data, &segment.layout);
             edges.advance(range.start);
             let mut remaining = range.len();
@@ -352,15 +493,37 @@ impl DiskGraphEngine {
                     if cutoff.is_some_and(|c| c.type_id == dest.0 && !c.visible(id)) {
                         continue;
                     }
+                    if let Some((edge_tr, at)) = step.edge_time_range.as_ref().zip(anchor) {
+                        let edge_visible = match unclipped_bucket_end(edge_tr.decoder(), key) {
+                            Some(end) => end <= at,
+                            None => {
+                                // Edge-table ingest drops null clocks. range_idx == 2 holds
+                                // floor-clipped timestamps; range_idx == 0 holds ceiling-clipped.
+                                range_idx == 2
+                                    && edge_tr
+                                        .decoder()
+                                        .decode(u64::MAX)
+                                        .0
+                                        .is_some_and(|ceil| -ceil <= at)
+                            }
+                        };
+                        if !edge_visible {
+                            continue;
+                        }
+                    } else if step.edge_clock_required {
+                        return Err(EngineError::InvalidRequest(
+                            "clocked walk needs a seed timestamp".into(),
+                        ));
+                    }
                     // A non-sentinel upper bucket endpoint at or before the
-                    // anchor proves visibility, including for a coarse index.
-                    let indexed_visible = step
-                        .time_range
+                    // anchor proves destination visibility, including for a coarse index.
+                    let dest_indexed_visible = step
+                        .dest_time_range
                         .as_ref()
                         .and_then(|r| unclipped_bucket_end(r.decoder(), key))
                         .zip(anchor)
                         .is_some_and(|(end, at)| end <= at);
-                    if !indexed_visible && !self.walk_visible(dest, walk, anchor, scratch)? {
+                    if !dest_indexed_visible && !self.walk_visible(dest, walk, anchor, scratch)? {
                         continue;
                     }
                     let more = if path.len() == 1 {
@@ -393,54 +556,67 @@ impl DiskGraphEngine {
         walk: &CompiledWalk,
         anchor: Option<i64>,
         cutoff: Option<&NodeCutoff<'_>>,
+        work: &mut PushWorkspace,
+        scratch: &mut RowPackDecodeScratch,
     ) -> Result<WalkResult> {
-        let mut scratch = RowPackDecodeScratch::default();
-        if !self.walk_visible(start, walk, anchor, &mut scratch)? {
+        if walk.has_edge_clock && anchor.is_none() {
+            return Err(EngineError::InvalidRequest(
+                "clocked walk needs a seed timestamp".into(),
+            ));
+        }
+        if !self.walk_visible(start, walk, anchor, scratch)? {
             return Ok(WalkResult::default());
         }
         let mut decoded = 0;
-        let (scores, pushes) = forward_push(start, walk.restart, walk.budget, |node, limit| {
-            let mut values = Vec::new();
-            for path in walk.paths.get(&node.0).into_iter().flatten() {
-                if !self.walk_path(
-                    node,
-                    path,
-                    walk,
-                    anchor,
-                    cutoff,
-                    &mut scratch,
-                    &mut decoded,
-                    &mut |x| {
-                        values.push(x);
-                        values.len() < limit
-                    },
-                )? {
-                    break;
+        let pushes = forward_push_into(
+            work,
+            start,
+            walk.restart,
+            walk.budget,
+            |node, limit, values| {
+                for path in walk.paths.get(&node.0).into_iter().flatten() {
+                    if !self.walk_path(
+                        node,
+                        path,
+                        walk,
+                        anchor,
+                        cutoff,
+                        scratch,
+                        &mut decoded,
+                        &mut |x| {
+                            values.push(x);
+                            values.len() < limit
+                        },
+                    )? {
+                        break;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let cmp =
+            |a: &(Node, f64), b: &(Node, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        let mut hits = Vec::new();
+        for (&table, &k) in &walk.keep {
+            work.candidates.clear();
+            for state in &work.nodes {
+                if state.node.0 == table && state.score > 0.0 && state.node != start {
+                    work.candidates.push((state.node, state.score));
                 }
             }
-            Ok(values)
-        })?;
-        let mut grouped = BTreeMap::<usize, Vec<(Node, f64)>>::new();
-        for (node, score) in scores {
-            if node != start && walk.keep.contains_key(&node.0) {
-                grouped.entry(node.0).or_default().push((node, score));
+            if work.candidates.is_empty() {
+                continue;
             }
-        }
-        let mut hits = Vec::new();
-        for (table, mut candidates) in grouped {
-            let cmp =
-                |a: &(Node, f64), b: &(Node, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
-            let k = walk.keep[&table];
-            if candidates.len() > k {
-                candidates.select_nth_unstable_by(k, cmp);
-                candidates.truncate(k);
+            if work.candidates.len() > k {
+                work.candidates.select_nth_unstable_by(k, cmp);
+                work.candidates.truncate(k);
             }
-            candidates.sort_unstable_by(cmp);
+            work.candidates.sort_unstable_by(cmp);
             hits.extend(
-                candidates
-                    .into_iter()
+                work.candidates
+                    .iter()
                     .enumerate()
-                    .map(|(rank, (node, score))| (node, score as f32, rank as u32)),
+                    .map(|(rank, &(node, score))| (node, score as f32, rank as u32)),
             );
         }
         Ok(WalkResult {
@@ -474,15 +650,18 @@ impl DiskGraphEngine {
         }
         let batches = self.thread_pool.install(|| {
             jobs.par_iter()
-                .map(|(table, origin, walk)| {
-                    let at = anchors
-                        .get(origin.seed_type_id as usize)
-                        .copied()
-                        .flatten()
-                        .and_then(|a| a.get(origin.seed_index as usize))
-                        .copied();
-                    self.walk_hits((*table, origin.global_id), walk, at, cutoff)
-                })
+                .map_init(
+                    || (PushWorkspace::new(), RowPackDecodeScratch::default()),
+                    |(work, scratch), (table, origin, walk)| {
+                        let at = anchors
+                            .get(origin.seed_type_id as usize)
+                            .copied()
+                            .flatten()
+                            .and_then(|a| a.get(origin.seed_index as usize))
+                            .copied();
+                        self.walk_hits((*table, origin.global_id), walk, at, cutoff, work, scratch)
+                    },
+                )
                 .collect::<Result<Vec<_>>>()
         })?;
         for ((source, origin, walk), result) in jobs.into_iter().zip(batches) {
@@ -567,5 +746,65 @@ mod tests {
             .unwrap()
             .0
             .is_empty());
+    }
+
+    #[test]
+    fn push_workspace_reset_preserves_capacities_and_matches_fresh_runs() {
+        let mut work = PushWorkspace::new();
+        let a = (0, 1);
+        let b = (0, 2);
+        let c = (0, 3);
+        let pushes = forward_push_into(&mut work, a, 0.35, 2_000, |n, _, out| {
+            if n == a {
+                out.extend([b, c]);
+            } else {
+                out.push(a);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(pushes > 0);
+        let first_scores: HashMap<_, _> = work
+            .nodes
+            .iter()
+            .filter(|s| s.score > 0.0)
+            .map(|s| (s.node, s.score))
+            .collect();
+        let pos_cap = work.positions.capacity();
+        let nodes_cap = work.nodes.capacity();
+        let adj_cap = work.adjacent.capacity();
+        let queue_cap = work.queue.capacity();
+        let neigh_cap = work.scratch_neighbors.capacity();
+        assert!(pos_cap >= 3 && nodes_cap >= 3 && adj_cap >= 4 && queue_cap >= 1 && neigh_cap >= 2);
+
+        work.reset();
+        assert!(work.positions.is_empty());
+        assert!(work.nodes.is_empty());
+        assert!(work.adjacent.is_empty());
+        assert!(work.queue.is_empty());
+        assert!(work.scratch_neighbors.is_empty());
+        assert_eq!(work.positions.capacity(), pos_cap);
+        assert_eq!(work.nodes.capacity(), nodes_cap);
+        assert_eq!(work.adjacent.capacity(), adj_cap);
+        assert_eq!(work.queue.capacity(), queue_cap);
+        assert_eq!(work.scratch_neighbors.capacity(), neigh_cap);
+
+        let pushes_reused = forward_push_into(&mut work, a, 0.35, 2_000, |n, _, out| {
+            if n == a {
+                out.extend([b, c]);
+            } else {
+                out.push(a);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let reused_scores: HashMap<_, _> = work
+            .nodes
+            .iter()
+            .filter(|s| s.score > 0.0)
+            .map(|s| (s.node, s.score))
+            .collect();
+        assert_eq!(pushes_reused, pushes);
+        assert_eq!(reused_scores, first_scores);
     }
 }

@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use crate::ttgen_executor::{execute_numeric_group, NumericAggregatePolicy, NumericRows};
-use crate::ttgen_resolve::{resolve_aggregate_input, resolve_named_path, ResolvedEdge};
+use crate::ttgen_resolve::{resolve_aggregate_input, ResolvedEdge};
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array,
     Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, NullArray, StringArray,
@@ -76,28 +76,52 @@ struct PreparedFrame {
     primary_key: Option<String>,
     columns: Vec<String>,
     projection: Vec<usize>,
+    is_edge_table: bool,
 }
 
 impl PreparedFrame {
     fn new(reader: &GraphIndexReader, plan: &FramePlan, root: &str) -> Result<Self, String> {
         validate_frame_plan(plan, root)?;
         let path = frame_path(reader, plan, root)?;
-        let table = reader.table(&path.1).ok_or("unknown frame destination")?;
-        let primary_key = table.primary_key_map().map(|m| m.column.clone());
-        let mut columns = plan.columns.clone();
-        for column in plan.time_column.iter().chain(primary_key.iter()) {
-            if !columns.contains(column) {
-                columns.push(column.clone());
+        if let Some(table) = reader.table(&path.1) {
+            let primary_key = table.primary_key_map().map(|m| m.column.clone());
+            let mut columns = plan.columns.clone();
+            for column in plan.time_column.iter().chain(primary_key.iter()) {
+                if !columns.contains(column) {
+                    columns.push(column.clone());
+                }
             }
+            let projection = projection(&table, &columns)?;
+            Ok(Self {
+                path,
+                table,
+                primary_key,
+                columns,
+                projection,
+                is_edge_table: false,
+            })
+        } else {
+            if !plan.columns.is_empty() || plan.distinct {
+                return Err(format!(
+                    "edge-table frame {:?} supports only non-distinct count without projected columns",
+                    plan.name
+                ));
+            }
+            let table = path
+                .0
+                .last()
+                .ok_or("empty edge-table frame path")?
+                .dst_table
+                .clone();
+            Ok(Self {
+                path,
+                table,
+                primary_key: None,
+                columns: Vec::new(),
+                projection: Vec::new(),
+                is_edge_table: true,
+            })
         }
-        let projection = projection(&table, &columns)?;
-        Ok(Self {
-            path,
-            table,
-            primary_key,
-            columns,
-            projection,
-        })
     }
 }
 
@@ -913,13 +937,8 @@ fn frame_path(
         .iter()
         .map(|step| (step.relation.as_str(), step.destination_type.as_str()))
         .collect::<Vec<_>>();
-    let path = resolve_named_path(reader, root_type, &names).map_err(|e| e.to_string())?;
-    let destination = path
-        .last()
-        .map(|edge| edge.dst_table.node_type())
-        .unwrap_or(root_type)
-        .to_string();
-    Ok((path, destination))
+    crate::ttgen_resolve::resolve_named_frame_path(reader, root_type, &names)
+        .map_err(|e| e.to_string())
 }
 
 fn validate_sequence_plan(plan: &SequencePlan) -> Result<(), String> {
@@ -1583,6 +1602,12 @@ fn count_frame(
 ) -> Result<Vec<usize>, String> {
     validate_frame_plan(plan, root_type)?;
     let (hops, destination) = frame_path(reader, plan, root_type)?;
+    if reader.table(&destination).is_none() && (plan.distinct || !plan.columns.is_empty()) {
+        return Err(format!(
+            "edge-table frame {:?} supports only non-distinct count without projected columns",
+            plan.name
+        ));
+    }
     let final_sort_key = hops.last().and_then(|edge| {
         edge.src_table.relations()[edge.relation_idx]
             .dest_sort_key
@@ -1850,9 +1875,9 @@ fn prepare_numeric_frame(
     }
     validate_frame_plan(frame, root_type)?;
     let (_, destination) = frame_path(reader, frame, root_type)?;
-    let table = reader
-        .table(&destination)
-        .ok_or_else(|| format!("unknown destination table {destination:?}"))?;
+    let Some(table) = reader.table(&destination) else {
+        return Ok(None);
+    };
     let Some(primary_key) = table.primary_key_map() else {
         return Ok(None);
     };
@@ -2126,6 +2151,13 @@ fn shared_window_frames(
     };
     let mut output = HashMap::new();
     for (union, group) in groups {
+        if union
+            .path
+            .last()
+            .is_some_and(|step| reader.table(&step.destination_type).is_none())
+        {
+            continue;
+        }
         let frame = materialize_frame(
             reader,
             union,
@@ -2667,6 +2699,59 @@ fn execute_query(
                 .iter()
                 .map(|(_, aggregate)| *aggregate)
                 .collect::<Vec<_>>();
+            let is_edge_table_frame = plan
+                .prepared_frames
+                .get(&frame_plan.name)
+                .map(|pf| pf.is_edge_table)
+                .unwrap_or_else(|| {
+                    frame_plan
+                        .path
+                        .last()
+                        .is_some_and(|step| reader.table(&step.destination_type).is_none())
+                });
+            if is_edge_table_frame {
+                if aggregates.iter().any(|agg| {
+                    agg.operation != "count"
+                        || agg.column.is_some()
+                        || !agg.groups.is_empty()
+                        || agg.row_filter.is_some()
+                        || agg.limit.is_some()
+                        || agg.target_entity_table.is_some()
+                }) {
+                    return Err(format!(
+                        "edge-table frame {:?} supports only ungrouped, unfiltered count aggregates",
+                        frame_plan.name
+                    ));
+                }
+                let mut len_timings = LengthTimings::default();
+                let mut len_stats = LengthStats::default();
+                let counts = count_frame(
+                    reader,
+                    frame_plan,
+                    root_type,
+                    roots,
+                    cutoffs,
+                    None,
+                    &mut len_timings,
+                    &mut len_stats,
+                )?;
+                timings.traversal = timings.traversal.saturating_add(len_timings.traversal);
+                timings.aggregation = timings.aggregation.saturating_add(len_timings.time_filter);
+                stats.edges_visited = stats.edges_visited.saturating_add(len_stats.edges_visited);
+                let values: Vec<ScalarValue> =
+                    counts.into_iter().map(|c| ScalarValue::I64(c as i64)).collect();
+                for (index, aggregate) in consumers {
+                    shared_results.insert(
+                        index,
+                        AggregateResult {
+                            name: aggregate.name.clone(),
+                            values: values.clone(),
+                            kind: Some(ScalarValue::I64(0)),
+                        },
+                    );
+                }
+                continue;
+            }
             let mut retained_frame = None;
             if let Some(values) = shared_numeric_frame(
                 reader,

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from math import prod
 from pathlib import Path
@@ -56,9 +56,19 @@ class IndexBinding:
     identity: str
     metadata_fingerprint: str
     physical_relations: tuple[tuple[RelationSpec, dict], ...]
+    edge_tables: frozenset[str] = frozenset()
 
-    def resolve(self, schema: DataSchema) -> tuple[DataSchema, _DiskGraphIndex]:
+    def resolve(
+        self,
+        schema: DataSchema,
+        *,
+        forbidden_edge_tables: Collection[str] = (),
+    ) -> tuple[DataSchema, _DiskGraphIndex]:
         """Validate a projection and map consumer relation aliases to physical edges."""
+        if conflict := sorted(self.edge_tables & set(forbidden_edge_tables)):
+            raise ValueError(
+                f"index lowered edge table(s) {conflict} required as node table(s) by this contract"
+            )
         stored = {table.name: table for table in self.schema.tables}
         tables = []
         for table in schema.tables:
@@ -97,14 +107,23 @@ class IndexBinding:
             if len(matches) != 1:
                 raise ValueError(f"index has no unambiguous stored relation for {relation.name!r}")
             native = matches[0]
-            mapping[relation.name] = {
+            entry = {
                 "left_table": relation.left_table,
                 "right_table": relation.right_table,
                 "forward": native["forward" if forward else "reverse"],
                 "reverse": native["reverse" if forward else "forward"],
             }
+            if "edge_table" in native:
+                entry["edge_table"] = native["edge_table"]
+                entry["edge_role"] = native["edge_role"]
+                entry["edge_column"] = native["edge_column"]
+                entry["peer_table"] = native["peer_table"]
+            mapping[relation.name] = entry
+        manifest_data: dict[str, object] = {"relation_mapping": mapping}
+        if self.edge_tables:
+            manifest_data["edge_tables"] = sorted(self.edge_tables)
         return DataSchema(tuple(tables), schema.relations), _DiskGraphIndex(
-            self.artifact.path, {"relation_mapping": mapping}
+            self.artifact.path, manifest_data
         )
 
     def validate_files(self) -> None:
@@ -167,18 +186,31 @@ def open_index(path: str | Path, *, snapshot_id: str | None = None) -> IndexBind
             raise ValueError("manifest column_types must match the stored tables")
     nodes = {node["name"]: node for node in metadata["node_types"]}
     tables = []
+    lowered_names: set[str] = set()
     for table in config["tables"]:
         name = table["name"]
-        if table.get("edge_table") is not None:
-            raise ValueError(f"native edge table {name!r} is not supported by the PyTorch binding")
-        node = nodes.get(name)
-        if node is None:
-            raise ValueError(f"config table {name!r} is absent from native node metadata")
         key, time = table.get("primary_key"), table.get("create_time")
-        if key != (node.get("primary_key_map") or {}).get("column"):
-            raise ValueError(f"inconsistent native primary key for {name!r}")
-        if time != node.get("create_time_col") or table.get("end_time"):
-            raise ValueError(f"inconsistent or unsupported native clock/end_time for {name!r}")
+        edge_cfg = table.get("edge_table")
+        if edge_cfg is not None:
+            if (
+                not isinstance(edge_cfg, Mapping)
+                or not isinstance(edge_cfg.get("src_fk"), Mapping)
+                or not isinstance(edge_cfg.get("dst_fk"), Mapping)
+                or key is not None
+                or table.get("end_time")
+                or table.get("fkeys")
+                or name in nodes
+            ):
+                raise ValueError(f"invalid or inconsistent native edge table {name!r}")
+            lowered_names.add(name)
+        else:
+            node = nodes.get(name)
+            if node is None:
+                raise ValueError(f"config table {name!r} is absent from native node metadata")
+            if key != (node.get("primary_key_map") or {}).get("column"):
+                raise ValueError(f"inconsistent native primary key for {name!r}")
+            if time != node.get("create_time_col") or table.get("end_time"):
+                raise ValueError(f"inconsistent or unsupported native clock/end_time for {name!r}")
         columns = {col["name"]: _dtype(col, clock, name) for col in table["columns"]}
         if manifest is not None:
             try:
@@ -211,12 +243,83 @@ def open_index(path: str | Path, *, snapshot_id: str | None = None) -> IndexBind
                 time_column=time or NON_TEMPORAL,
             )
         )
-    if set(nodes) != {table.name for table in tables}:
+    if set(nodes) != {table.name for table in tables if table.name not in lowered_names}:
         raise ValueError("native node types differ from the resolved config")
+    if manifest is not None and set(manifest.get("edge_tables", ())) != lowered_names:
+        raise ValueError("manifest edge_tables differs from native edge table config")
     by_name = {table.name: table for table in tables}
     edges = {edge["name"]: edge for edge in metadata["edge_relations"]}
     physical = []
     for table in config["tables"]:
+        edge_cfg = table.get("edge_table")
+        if edge_cfg is not None:
+            name = table["name"]
+            src_fk, dst_fk = edge_cfg["src_fk"], edge_cfg["dst_fk"]
+            src_col, src_ref = src_fk.get("edge_column"), src_fk.get("ref_table")
+            dst_col, dst_ref = dst_fk.get("edge_column"), dst_fk.get("ref_table")
+            if (
+                src_ref not in by_name
+                or dst_ref not in by_name
+                or src_ref in lowered_names
+                or dst_ref in lowered_names
+                or by_name[src_ref].primary_key is None
+                or by_name[dst_ref].primary_key is None
+                or src_col not in by_name[name].columns
+                or dst_col not in by_name[name].columns
+                or src_col == dst_col
+            ):
+                raise ValueError(f"invalid native edge table {name!r}")
+            fwd_name = f"edge_{name}_src_to_dst"
+            rev_name = f"edge_{name}_dst_to_src"
+            fwd_edge = edges.get(fwd_name)
+            rev_edge = edges.get(rev_name)
+            if (
+                fwd_edge is None
+                or rev_edge is None
+                or (fwd_edge["src_type"], fwd_edge["dst_type"]) != (src_ref, dst_ref)
+                or (rev_edge["src_type"], rev_edge["dst_type"]) != (dst_ref, src_ref)
+                or fwd_edge.get("reverse_of") != rev_name
+                or rev_edge.get("reverse_of") != fwd_name
+            ):
+                raise ValueError(f"missing or inconsistent native edge pair for edge table {name!r}")
+            edge_clock = by_name[name].time_column
+            for direction, target_name in ((fwd_edge, dst_ref), (rev_edge, src_ref)):
+                target = by_name[target_name]
+                expected = (
+                    (name, edge_clock)
+                    if edge_clock != NON_TEMPORAL
+                    else (
+                        None
+                        if target.time_column == NON_TEMPORAL
+                        else (target.name, target.time_column)
+                    )
+                )
+                timestamp = (direction.get("dest_sort_key") or {}).get("timestamp")
+                actual = None if timestamp is None else (timestamp["table"], timestamp["column"])
+                if actual != expected:
+                    raise ValueError(f"unsupported stored edge clock for {direction['name']!r}")
+            for col, ref_table, role, peer_table, exit_phys, enter_phys in (
+                (src_col, src_ref, "src", dst_ref, rev_name, fwd_name),
+                (dst_col, dst_ref, "dst", src_ref, fwd_name, rev_name),
+            ):
+                pk = by_name[ref_table].primary_key
+                rel_name = f"{name}_{col}_to_{ref_table}_{pk}"
+                physical.append(
+                    (
+                        RelationSpec(rel_name, name, col, ref_table, pk),
+                        {
+                            "left_table": name,
+                            "right_table": ref_table,
+                            "forward": exit_phys,
+                            "reverse": enter_phys,
+                            "edge_table": name,
+                            "edge_role": role,
+                            "edge_column": col,
+                            "peer_table": peer_table,
+                        },
+                    )
+                )
+            continue
         for fk in table.get("fkeys", []):
             child, column, parent = table["name"], fk["src_column"], fk["dst_table"]
             if parent not in by_name or column not in by_name[child].columns:
@@ -258,15 +361,29 @@ def open_index(path: str | Path, *, snapshot_id: str | None = None) -> IndexBind
             )
     relations = []
     for physical_relation, mapping in physical:
-        aliases = [
-            (alias, entry)
-            for alias, entry in (manifest or {}).get("relation_mapping", {}).items()
-            if entry["forward"] in (mapping["forward"], mapping["reverse"])
-        ]
+        if "edge_table" in mapping:
+            aliases = [
+                (alias, entry)
+                for alias, entry in (manifest or {}).get("relation_mapping", {}).items()
+                if (entry.get("edge_table"), entry.get("edge_column"))
+                == (mapping["edge_table"], mapping["edge_column"])
+            ]
+        else:
+            aliases = [
+                (alias, entry)
+                for alias, entry in (manifest or {}).get("relation_mapping", {}).items()
+                if entry.get("edge_table") is None
+                and entry["forward"] in (mapping["forward"], mapping["reverse"])
+            ]
         if not aliases:
             relations.append(physical_relation)
         for alias, entry in aliases:
-            if entry["forward"] == mapping["forward"]:
+            same_orientation = (
+                entry["left_table"] == physical_relation.left_table
+                if "edge_table" in mapping
+                else entry["forward"] == mapping["forward"]
+            )
+            if same_orientation:
                 relations.append(replace(physical_relation, name=alias))
             else:
                 relations.append(
@@ -294,6 +411,7 @@ def open_index(path: str | Path, *, snapshot_id: str | None = None) -> IndexBind
         str(identity),
         _metadata_fingerprint(root),
         tuple(physical),
+        frozenset(lowered_names),
     )
     _, artifact = binding.resolve(schema)
     return replace(binding, artifact=artifact)

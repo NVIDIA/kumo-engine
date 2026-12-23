@@ -1274,7 +1274,10 @@ class NativeAnchors:
             offset += stage["count"]
 
     def _stage_rows(self, stage: Any, offset: int):
-        for runtime in self._iter(stage, projections={name: [] for name in self._source._tables}):
+        for runtime in self._iter(
+            stage,
+            projections={name: [] for name in self._source._node_tables},
+        ):
             key = next(name for name in runtime.raw_features if name.endswith("/" + stage["name"]))
             data = self._pa.Table.from_batches(runtime.raw_features[key].record_batches)
             rows = self._requests(stage, runtime)
@@ -1471,6 +1474,7 @@ class NativeAnchors:
                 if neighborhood_name in graph_inputs and definition.primary_key is not None
                 else []
                 for table, definition in source._tables.items()
+                if table in source._node_tables
             }
             for graph in graph_inputs.get(neighborhood_name, ()):
                 for table, group in graph.node_fields.items():

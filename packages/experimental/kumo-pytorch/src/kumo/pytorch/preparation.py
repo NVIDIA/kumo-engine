@@ -804,6 +804,8 @@ def prepare(
     if getattr(engine, "encoder_cutoffs", ()) and not inference:
         encoders = table_column_encoders(contract).values()
         options["column_stats"] = [item for encoder in encoders for item in encoder.requests]
+    if hasattr(engine, "edge_table_options"):
+        options.update(engine.edge_table_options(contract))
     source = runtime.open(engine, dataset, contract, inference, **options)
     contract = getattr(source, "resolved_contract", contract)
     logger.info("prepare: runtime %r", runtime)

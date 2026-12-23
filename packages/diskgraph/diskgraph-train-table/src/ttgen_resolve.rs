@@ -1702,6 +1702,74 @@ pub fn resolve_named_path(
     Ok(result)
 }
 
+/// Resolve a frame path whose final step may target a lowered `EdgeTableSpec`
+/// (`edge_{destination}_src_to_dst` / `edge_{destination}_dst_to_src`), returning
+/// the physical `ResolvedEdge` hops and the logical destination name (used for
+/// matching edge-table sort-key clocks).
+pub(crate) fn resolve_named_frame_path(
+    reader: &GraphIndexReader,
+    root: &str,
+    path: &[(&str, &str)],
+) -> TTGenResult<(Vec<ResolvedEdge>, String)> {
+    if path.is_empty() {
+        return Ok((Vec::new(), root.to_string()));
+    }
+    let mut source_name = root;
+    let mut result = Vec::with_capacity(path.len());
+    let last_idx = path.len() - 1;
+    for (step_idx, &(name, destination_name)) in path.iter().enumerate() {
+        let source = reader.table(source_name).ok_or_else(|| {
+            TTGenError::SchemaError(format!("unknown source table {source_name:?}"))
+        })?;
+        if let Some(destination) = reader.table(destination_name) {
+            let index = source
+                .relations()
+                .iter()
+                .position(|relation| {
+                    relation.name == name
+                        && relation.src_type == source_name
+                        && relation.dst_type == destination_name
+                })
+                .ok_or_else(|| {
+                    TTGenError::InvalidPlan(format!(
+                        "relation {name:?} does not connect {source_name:?} to {destination_name:?}"
+                    ))
+                })?;
+            result.push(resolved_edge(source, destination, index)?);
+            source_name = destination_name;
+        } else if step_idx == last_idx
+            && (name == format!("edge_{destination_name}_src_to_dst")
+                || name == format!("edge_{destination_name}_dst_to_src"))
+        {
+            let index = source
+                .relations()
+                .iter()
+                .position(|relation| relation.name == name && relation.src_type == source_name)
+                .ok_or_else(|| {
+                    TTGenError::InvalidPlan(format!(
+                        "edge-table relation {name:?} not found on {source_name:?}"
+                    ))
+                })?;
+            let physical_dst = &source.relations()[index].dst_type;
+            let destination = reader.table(physical_dst).ok_or_else(|| {
+                TTGenError::SchemaError(format!("unknown destination table {physical_dst:?}"))
+            })?;
+            result.push(resolved_edge(source, destination, index)?);
+            return Ok((result, destination_name.to_string()));
+        } else {
+            return Err(TTGenError::SchemaError(format!(
+                "unknown destination table {destination_name:?}"
+            )));
+        }
+    }
+    let destination = result
+        .last()
+        .map(|edge| edge.dst_table.node_type())
+        .unwrap_or(root)
+        .to_string();
+    Ok((result, destination))
+}
+
 pub(crate) fn resolve_path(
     path: &[EdgeRef],
     reader: &GraphIndexReader,
