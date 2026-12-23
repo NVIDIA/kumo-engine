@@ -856,33 +856,21 @@ fn selects_32bit_offsets_with_large_node_data_budget() {
 
 #[test]
 fn reader_rejects_invalid_header() {
-    let dir = tempdir().unwrap();
-    let offsets = dir.path().join("offsets.bin");
-    let edges = dir.path().join("edges.bin");
-    let header_size =
-        bincode::serialized_size(&diskgraph_index::layout::OffsetFileHeader::new(0, 0)).unwrap()
-            as usize;
-    let mut buf = vec![0u8; header_size];
-    // total_offsets = 1 (bytes 12..20 for u64 after version + nodes)
-    buf[12..20].copy_from_slice(&1u64.to_le_bytes());
-    fs::write(&offsets, buf).unwrap();
-    fs::write(&edges, vec![]).unwrap();
-    let layouts = vec![relation_meta("Follows", "User", "User", None)];
-    let node_types = vec![node_meta("User", 0)];
-    let layouts = relation_layouts(layouts, node_types);
-    let msg = match ShardReader::open(dir.path(), layouts, false) {
-        Ok(reader) => match reader.edges_for_node(0) {
-            Ok(_) => panic!("expected offset chunk error"),
-            Err(err) => err.to_string(),
-        },
-        Err(err) => err.to_string(),
-    };
+    let (_tmp, output_dir, layouts) = build_simple_shard(&[0], &[]);
+    let offsets = output_dir.join("offsets.bin");
+    let mut bytes = fs::read(&offsets).unwrap();
+    let mut header: diskgraph_index::layout::OffsetFileHeader =
+        bincode::deserialize(&bytes).unwrap();
+    header.delta_bytes = 0;
+    bincode::serialize_into(&mut bytes[..], &header).unwrap();
+    fs::write(&offsets, bytes).unwrap();
+
+    let err = ShardReader::open(&output_dir, layouts, false)
+        .err()
+        .expect("invalid delta width must be rejected at open");
     assert!(
-        msg.contains("offset delta width invalid")
-            || msg.contains("offset chunk missing")
-            || msg.contains("offset chunk range mismatch")
-            || msg.contains("node index out of range"),
-        "expected offset chunk error, got {msg}"
+        err.to_string().contains("offset delta width invalid"),
+        "expected invalid delta width, got {err}"
     );
 }
 

@@ -7,7 +7,8 @@ use crate::builder::{
     EdgeBufferPool, MemoryBudget, ShardBuildParams, ShardBuilder,
 };
 use crate::layout::{
-    OffsetFileHeader, RelationLayout, EDGES_FILENAME, LAYOUT_VERSION, OFFSETS_FILENAME,
+    OffsetFileHeader, RelationLayout, RelationSegment, EDGES_FILENAME, FEATURES_FILENAME,
+    FEATURE_OFFSETS_FILENAME, LAYOUT_VERSION, OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
 };
 use crate::pkmap::{self, Key, PkHashTable};
 use crate::reader::ShardReader;
@@ -53,6 +54,10 @@ struct IndexShardCommit {
     expected_nodes: u64,
     offsets_len: u64,
     edges_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    features_len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feature_offsets_len: Option<u64>,
     build_stats_len: u64,
 }
 
@@ -371,6 +376,11 @@ impl GraphIndexBuilder {
                         Some(expected_nodes),
                     )?
                 {
+                    ensure!(
+                        output_dir.join(FEATURES_FILENAME).try_exists()?
+                            == (node_type.has_node_data && crate::builder::split_requested()?),
+                        "cannot resume {shard_key} with a different DISKGRAPH_INDEX_LAYOUT"
+                    );
                     let reclaimed =
                         remove_consumed_input_paths(&input_cleanup_paths, &input_cleanup_root)?;
                     tracing::info!(
@@ -745,6 +755,14 @@ fn commit_shard_output(
 ) -> Result<()> {
     let offsets_len = sync_file_len(&output_dir.join(OFFSETS_FILENAME))?;
     let edges_len = sync_file_len(&output_dir.join(EDGES_FILENAME))?;
+    let features_path = output_dir.join(FEATURES_FILENAME);
+    let features_len = features_path
+        .try_exists()?
+        .then(|| sync_file_len(&features_path))
+        .transpose()?;
+    let feature_offsets_len = features_len
+        .map(|_| sync_file_len(&output_dir.join(FEATURE_OFFSETS_FILENAME)))
+        .transpose()?;
     let build_stats_path = output_dir.join("build_stats.json");
     let build_stats_len = sync_file_len(&build_stats_path)?;
     let report = fs::File::open(&build_stats_path)?;
@@ -758,23 +776,36 @@ fn commit_shard_output(
         expected_nodes,
         offsets_len,
         edges_len,
+        features_len,
+        feature_offsets_len,
         build_stats_len,
     };
-    write_durable_commit(
-        commit_path,
-        &serde_json::to_vec(&commit)?,
-        commit_sync_root,
-    )?;
-    validate_committed_shard_files(output_dir, &commit)
+    validate_committed_shard_files(output_dir, &commit)?;
+    write_durable_commit(commit_path, &serde_json::to_vec(&commit)?, commit_sync_root)
 }
 
 fn validate_committed_shard_files(output_dir: &Path, commit: &IndexShardCommit) -> Result<()> {
     ensure_plain_directory(output_dir, "committed node shard")?;
+    ensure!(
+        commit.features_len.is_some() == output_dir.join(FEATURES_FILENAME).try_exists()?
+            && commit.features_len.is_some() == commit.feature_offsets_len.is_some()
+            && commit.feature_offsets_len.is_some()
+                == output_dir.join(FEATURE_OFFSETS_FILENAME).try_exists()?,
+        "feature file and committed layout disagree for {}",
+        output_dir.display()
+    );
     for (name, expected_len) in [
         (OFFSETS_FILENAME, commit.offsets_len),
         (EDGES_FILENAME, commit.edges_len),
         ("build_stats.json", commit.build_stats_len),
-    ] {
+    ]
+    .into_iter()
+    .chain(commit.features_len.map(|len| (FEATURES_FILENAME, len)))
+    .chain(
+        commit
+            .feature_offsets_len
+            .map(|len| (FEATURE_OFFSETS_FILENAME, len)),
+    ) {
         let path = output_dir.join(name);
         let metadata = fs::symlink_metadata(&path)
             .with_context(|| format!("stat committed shard file {}", path.display()))?;
@@ -805,11 +836,22 @@ fn validate_committed_shard_files(output_dir: &Path, commit: &IndexShardCommit) 
         .read_exact(&mut header_bytes)
         .with_context(|| format!("read committed offsets header {}", offsets_path.display()))?;
     let header: OffsetFileHeader = bincode::deserialize(&header_bytes)?;
+    let version = if commit.features_len.is_some() {
+        SPLIT_LAYOUT_VERSION
+    } else {
+        LAYOUT_VERSION
+    };
     ensure!(
-        header.version == LAYOUT_VERSION,
+        header.version == version
+            && (header.node_data_len_bytes == 0) == commit.features_len.is_some(),
         "committed offsets layout version mismatch: expected {}, found {}",
-        LAYOUT_VERSION,
+        version,
         header.version
+    );
+    ensure!(
+        matches!(header.delta_bytes, 2..=4),
+        "invalid committed offset delta width {}",
+        header.delta_bytes
     );
     ensure!(
         header.nodes == commit.expected_nodes
@@ -1583,7 +1625,7 @@ impl TableReader {
             .map(|r| (r.min_id, r.max_id))
     }
 
-    pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {
+    fn node_shard(&self, node_id: u64) -> Result<(&ShardReader, u64)> {
         let (shard_idx, local_idx) = self
             .shard_for_node(node_id)
             .ok_or_else(|| anyhow!("node id {node_id} not in shard ranges"))?;
@@ -1591,7 +1633,22 @@ impl TableReader {
             .shards
             .get(shard_idx)
             .ok_or_else(|| anyhow!("missing shard reader {shard_idx}"))?;
+        Ok((reader, local_idx))
+    }
+
+    pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {
+        let (reader, local_idx) = self.node_shard(node_id)?;
         reader.edges_for_node(local_idx)
+    }
+
+    pub fn topology_for_node(&self, node_id: u64) -> Result<Vec<RelationSegment<'_>>> {
+        let (reader, local_idx) = self.node_shard(node_id)?;
+        reader.topology_for_node(local_idx)
+    }
+
+    pub fn features_for_node(&self, node_id: u64) -> Result<Option<&[u8]>> {
+        let (reader, local_idx) = self.node_shard(node_id)?;
+        reader.features_for_node(local_idx)
     }
 
     pub fn decode_node_data(
@@ -1885,8 +1942,7 @@ impl TableReader {
         if create_col_idx.is_none() && end_col_idx.is_none() {
             return Ok(true);
         }
-        let view = self.edges_for_node(node_id)?;
-        let Some(raw) = view.node_data()? else {
+        let Some(raw) = self.features_for_node(node_id)? else {
             // No node data → can't check → conservatively include
             return Ok(true);
         };
@@ -2126,6 +2182,53 @@ mod scratch_cleanup_tests {
         sync_directory(root.path()).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"completed");
         assert!(sync_directory(&root.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn split_commit_checks_feature_length_and_offset_width() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("nodes/users/shard-00000");
+        fs::create_dir_all(&output).unwrap();
+        let mut header = OffsetFileHeader::new(1, 2);
+        header.version = SPLIT_LAYOUT_VERSION;
+        header.node_data_len_bytes = 0;
+        fs::write(
+            output.join(OFFSETS_FILENAME),
+            bincode::serialize(&header).unwrap(),
+        )
+        .unwrap();
+        fs::write(output.join(EDGES_FILENAME), b"").unwrap();
+        fs::write(output.join("build_stats.json"), b"{}").unwrap();
+        fs::write(output.join(FEATURE_OFFSETS_FILENAME), b"").unwrap();
+        let features = output.join(FEATURES_FILENAME);
+        fs::write(&features, b"row").unwrap();
+        let marker = index_shard_commit_path(root.path(), "users", "shard-00000");
+        commit_shard_output(
+            &output,
+            &marker,
+            "Users/shard-00000",
+            1,
+            root.path(),
+            root.path(),
+        )
+        .unwrap();
+        assert!(shard_output_is_committed(&output, &marker, None, Some(1)).unwrap());
+        fs::write(output.join(FEATURE_OFFSETS_FILENAME), b"extra").unwrap();
+        assert!(shard_output_is_committed(&output, &marker, None, Some(1)).is_err());
+        fs::write(output.join(FEATURE_OFFSETS_FILENAME), b"").unwrap();
+        fs::write(&features, b"ro").unwrap();
+        assert!(shard_output_is_committed(&output, &marker, None, Some(1)).is_err());
+        fs::remove_file(&features).unwrap();
+        assert!(shard_output_is_committed(&output, &marker, None, Some(1)).is_err());
+
+        fs::write(&features, b"row").unwrap();
+        header.delta_bytes = 1;
+        fs::write(
+            output.join(OFFSETS_FILENAME),
+            bincode::serialize(&header).unwrap(),
+        )
+        .unwrap();
+        assert!(shard_output_is_committed(&output, &marker, None, Some(1)).is_err());
     }
 
     #[test]

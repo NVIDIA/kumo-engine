@@ -124,6 +124,24 @@ This writes `/mnt/localssd/datasets/hnm100/diskgraph_config.json`.
 
 By default the output goes to `/mnt/localssd/diskgraph-index/hnm100`.
 
+#### Optional split index
+
+Set `DISKGRAPH_INDEX_LAYOUT=split` during ingestion to give each shard two
+independently readable streams. Traversal uses `offsets.bin` to locate links
+in `edges.bin`. Feature lookup uses `feature_offsets.bin` to locate packed
+rows in `features.bin`. Both streams use the same node IDs and the offset
+format described by the header in `offsets.bin`. Shards without node data
+keep the ordinary layout. The default (`fused`) stores both payloads in
+`edges.bin` with a single `offsets.bin`.
+
+Readers use the version in each shard's `offsets.bin` header. They accept
+version 4 (fused) and version 5 (split) and reject unknown versions.
+Existing v4 indexes need no migration. To try split storage, build a new
+index and use a reader that supports v5. Rebuild experimental split indexes
+that paired both offset streams in a single file. Keep the layout setting consistent
+when resuming an interrupted build. Newly built task indexes use the same
+setting and can have a different layout from the base graph.
+
 ### 5) Explore (and optionally benchmark)
 
 ```bash

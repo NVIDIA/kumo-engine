@@ -391,7 +391,7 @@ fn run_explore(source_str: &str) -> Result<()> {
         for idx in 0..table.shard_count() {
             if let Some(shard) = table.shard(idx) {
                 offsets_size += shard.offsets_len();
-                edges_size += shard.edges_len();
+                edges_size += shard.data_len();
                 nodes += shard.header().nodes;
                 edges += shard.edge_count();
             }
@@ -2007,7 +2007,7 @@ fn print_info(reader: &GraphIndexReader, table_name: &str, root: &Path) {
                 let node_data_paths = shard.node_data_paths.as_ref().map(|v| v.len()).unwrap_or(0);
                 total_edges = total_edges.saturating_add(reader_shard.edge_count());
                 total_offsets = total_offsets.saturating_add(reader_shard.offsets_len());
-                total_edge_bytes = total_edge_bytes.saturating_add(reader_shard.edges_len());
+                total_edge_bytes = total_edge_bytes.saturating_add(reader_shard.data_len());
                 let offsets = match header.delta_bytes {
                     2 => "16bit",
                     3 => "24bit",
@@ -2026,7 +2026,7 @@ fn print_info(reader: &GraphIndexReader, table_name: &str, root: &Path) {
                     label("offsets"),
                     ok(&format_bytes(reader_shard.offsets_len())),
                     label("data"),
-                    ok(&format_bytes(reader_shard.edges_len())),
+                    ok(&format_bytes(reader_shard.data_len())),
                     label("offsets"),
                     ok(offsets),
                     label("edge_count"),
@@ -2679,7 +2679,7 @@ fn run_benchmark_tables(
     );
     println!(
         "  {} {}",
-        label("edge bytes:"),
+        label("data bytes:"),
         ok(&format_bytes(edges_bytes))
     );
     if let Some(available) = available_memory_bytes() {
@@ -3153,7 +3153,7 @@ fn total_table_bytes(tables: &[Arc<TableReader>]) -> (u64, u64) {
         for idx in 0..table.shard_count() {
             if let Some(shard) = table.shard(idx) {
                 offsets = offsets.saturating_add(shard.offsets_len());
-                edges = edges.saturating_add(shard.edges_len());
+                edges = edges.saturating_add(shard.data_len());
             }
         }
     }

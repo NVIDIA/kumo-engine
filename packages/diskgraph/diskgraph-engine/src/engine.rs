@@ -2442,9 +2442,9 @@ impl DiskGraphEngine {
             let shard_idx = self.find_shard(shards, global_id)?;
             let shard = &shards[shard_idx];
             let local_id = global_id - shard.min_id;
-            let edges_view = shard
+            let data = shard
                 .reader
-                .edges_for_node(local_id)
+                .features_for_node(local_id)
                 .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
 
             self.accumulate_features_from_data(
@@ -2452,9 +2452,7 @@ impl DiskGraphEngine {
                 type_state,
                 scratch,
                 decoder,
-                edges_view
-                    .node_data()
-                    .map_err(|e| EngineError::DataCorruption(e.to_string()))?,
+                data,
                 output,
             )?;
         }
@@ -2480,7 +2478,17 @@ impl DiskGraphEngine {
         let num_nodes = node_ids.len();
         let num_cores = self.thread_pool.current_num_threads();
         let ideal_chunks = num_cores * 2;
-        let chunk_size = (num_nodes / ideal_chunks).clamp(2048, 64_000);
+        // Traversal doesn't warm separate feature pages. Aim for two jobs per
+        // worker, but avoid the cost of building many tiny Arrow batches.
+        let chunk_size = if num_cores > 1
+            && shards
+                .first()
+                .is_some_and(|s| s.reader.has_separate_features())
+        {
+            num_nodes.div_ceil(ideal_chunks).clamp(128, 64_000)
+        } else {
+            (num_nodes / ideal_chunks).clamp(2048, 64_000)
+        };
         let chunks: Vec<_> = node_ids.chunks(chunk_size).collect();
 
         let results: Vec<Result<arrow_array::RecordBatch>> = self.thread_pool.install(|| chunks
@@ -2537,13 +2545,9 @@ impl DiskGraphEngine {
                     };
 
                     let local_id = global_id - shard.min_id;
-                    let edges_view = shard
+                    let data = shard
                         .reader
-                        .edges_for_node(local_id)
-                        .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
-
-                    let data = edges_view
-                        .node_data()
+                        .features_for_node(local_id)
                         .map_err(|e| EngineError::DataCorruption(e.to_string()))?
                         .ok_or_else(|| {
                             EngineError::DataCorruption(format!(
@@ -3047,9 +3051,8 @@ impl DiskGraphEngine {
                         // HUB DEDUPING
                         if last_id != Some(node.global_id) {
                             let local_id = node.global_id - shard.min_id;
-                            if let Ok(edges_view) = shard.reader.edges_for_node(local_id) {
-                                current_segments = edges_view.relation_segments().unwrap_or_default();
-                            }
+                            current_segments = shard.reader.topology_for_node(local_id)
+                                .unwrap_or_default();
                             last_id = Some(node.global_id);
                         }
 

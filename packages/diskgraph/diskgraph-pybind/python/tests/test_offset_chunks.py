@@ -18,8 +18,13 @@ from conftest import _append_portable_rustflags
 NUM_ITEMS = 1000
 
 
-@pytest.mark.parametrize("pad_len,delta_bytes", [(0, 2), (300_000, 3), (17_000_000, 4)])
-def test_fetch_features_across_offset_chunks(tmp_path, pad_len, delta_bytes):
+@pytest.mark.parametrize(
+    "pad_len,delta_bytes", [(0, 2), (1024, 2), (300_000, 3), (17_000_000, 4)]
+)
+@pytest.mark.parametrize("layout", ["fused", "split"])
+def test_fetch_features_across_offset_chunks(
+    tmp_path, pad_len, delta_bytes, layout, monkeypatch,
+):
     ids = list(range(NUM_ITEMS))
     pad = random.Random(0).randbytes(pad_len // 2).hex()
     pads = [pad if i == 500 else f"p{i}" for i in ids]
@@ -49,16 +54,25 @@ def test_fetch_features_across_offset_chunks(tmp_path, pad_len, delta_bytes):
         ["cargo", "run", "--release", "--bin", "ingest", "--", "--source", str(config),
          "--dest", "local", "--output", str(index)],
         cwd=Path(__file__).resolve().parents[3], check=True,
-        env=_append_portable_rustflags(dict(os.environ)),
+        env=_append_portable_rustflags(dict(os.environ, DISKGRAPH_INDEX_LAYOUT=layout)),
     )
     [offsets] = list(index.rglob("offsets.bin"))
-    assert offsets.read_bytes()[24] == delta_bytes
+    split = layout == "split"
+    assert offsets.with_name("features.bin").is_file() == split
+    assert offsets.with_name("feature_offsets.bin").is_file() == split
+    header = offsets.read_bytes()
+    assert int.from_bytes(header[:4], "little") == (5 if split else 4)
+    assert header[24] == delta_bytes
 
-    dg = diskgraph_py.SamplerEngine(str(index))
+    # Readers discover the layout even when the process would build the other one.
+    monkeypatch.setenv("DISKGRAPH_INDEX_LAYOUT", "fused" if split else "split")
+
+    dg = diskgraph_py.SamplerEngine(str(index), num_threads=4)
     req = [{"node_type": "items", "node_ids": ids, "feature_names": []}]
-    rows = pa.Table.from_batches(
-        [e["batch"] for e in dg.fetch_features(req) if e["type"] == "feature"]
-    ).to_pylist()
+    batches = [e["batch"] for e in dg.fetch_features(req) if e["type"] == "feature"]
+    # Separate features can use all four workers even below 2,048 nodes.
+    assert [len(batch) for batch in batches] == ([128] * 7 + [104] if split else [NUM_ITEMS])
+    rows = pa.Table.from_batches(batches).to_pylist()
     assert len(rows) == NUM_ITEMS
     for row in rows:
         assert row["score"] == row["item_id"] * 3 + 1

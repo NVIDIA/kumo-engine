@@ -449,16 +449,11 @@ fn table_rows(
         .ok_or_else(|| format!("table {:?} has no rowpack data", table.node_type()))?;
     let mut rows = Vec::with_capacity(node_ids.len());
     for &node_id in node_ids {
-        let view = table
-            .edges_for_node(node_id)
-            .map_err(|error| error.to_string())?;
-        rows.push(
-            decoder.row_or_null(
-                view.node_data()
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| format!("node {node_id} has no rowpack data"))?,
-            ),
-        );
+        let row = table
+            .features_for_node(node_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("node {node_id} has no rowpack data"))?;
+        rows.push(decoder.row_or_null(row));
     }
     decoder
         .decode_batch_to_arrow(&rows, projection_indices)
@@ -557,11 +552,8 @@ fn relation_columns(
                 table.node_type()
             )
         })?;
-    let view = table
-        .edges_for_node(node_id)
-        .map_err(|error| error.to_string())?;
-    let segments = view
-        .relation_segments()
+    let segments = table
+        .topology_for_node(node_id)
         .map_err(|error| error.to_string())?;
     let segment = segments
         .iter()
