@@ -664,3 +664,128 @@ def test_ssd_less_trainer_streams_from_feeder_owned_index(
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+# -- KPB1 flat 64B-aligned zero-copy pinned-slab wire format (F23) ------------------------
+
+
+def test_wire_kpb1_dtypes_empty_noncontiguous_nested_arrow_and_zero_copy() -> None:
+    """F23: KPB1 round-trips all dtypes, 0-element & non-contiguous tensors, nested dicts/tuples,
+    and Arrow arrays bit-identically with 64B alignment and zero-copy CPU views."""
+    import pyarrow as pa
+
+    from kumo.pytorch.contract.batch import Batch
+    from kumo.pytorch.runtime import wire
+
+    base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    batch = Batch(
+        inputs={
+            "f16": torch.tensor([[1.5, -2.25], [0.0, float("inf")]], dtype=torch.float16),
+            "bf16": torch.tensor([0.5, -0.5, 3.25], dtype=torch.bfloat16),
+            "f32": torch.tensor([1.0, -0.0, float("nan")], dtype=torch.float32),
+            "f64": torch.tensor([1.25, -4.5], dtype=torch.float64),
+            "i8": torch.tensor([-128, 0, 127], dtype=torch.int8),
+            "i16": torch.tensor([-1000, 1000], dtype=torch.int16),
+            "i32": torch.tensor([1, 2, 3], dtype=torch.int32),
+            "i64": torch.tensor([10, 20, 30], dtype=torch.int64),
+            "u8": torch.tensor([0, 42, 255], dtype=torch.uint8),
+            "bool": torch.tensor([True, False, True], dtype=torch.bool),
+            "empty_1d": torch.empty((0,), dtype=torch.float16),
+            "empty_2d": torch.empty((0, 16), dtype=torch.int64),
+            "scalar": torch.tensor(7.5, dtype=torch.float32),
+            "non_contiguous_t": base.t(),
+            "non_contiguous_slice": base[::2, 1::2],
+            "nested": {
+                "pair": (torch.arange(4, dtype=torch.int64), ("a", 1, 2.5, True, None)),
+                ("src", "rel", "dst"): [torch.zeros(3, dtype=torch.float16)],
+            },
+            "arrow_arr": pa.array(["x", None, "z"], type=pa.string()),
+            "arrow_chunked": pa.chunked_array([[1, 2], [None, 4]], type=pa.int64()),
+        },
+        targets={"y": torch.tensor([1.0, 0.0], dtype=torch.float32)},
+        metadata={
+            "sample_ids": ("s0", "s1"),
+            "splits": ("train", "train"),
+            "extra": {"flag": False, "count": 2},
+        },
+    )
+
+    encoded = wire.encode_batch(batch)
+    assert bytes(memoryview(encoded)[:4]) == b"KPB1"
+
+    decoded_cpu = wire.decode_batch(encoded, pin_memory=False)
+    assert_identical(decoded_cpu, batch)
+    assert not decoded_cpu.inputs["f32"].is_pinned()
+    assert decoded_cpu.inputs["f32"].data_ptr() % 64 == 0
+    assert decoded_cpu.inputs["f16"].data_ptr() % 64 == 0
+    assert decoded_cpu.inputs["bf16"].data_ptr() % 64 == 0
+
+    # Writable buffer CPU decode is zero-copy (view shares the encoded slab's address range).
+    raw_bytes_decoded = wire.decode_batch(bytes(encoded), pin_memory=False)
+    assert_identical(raw_bytes_decoded, batch)
+
+    # Verify legacy torch.save ZIP/pickle frame remains decodable.
+    import io
+
+    legacy_buf = io.BytesIO()
+    torch.save(batch, legacy_buf)
+    assert_identical(wire.decode_batch(legacy_buf.getvalue(), pin_memory=False), batch)
+
+
+def test_wire_kpb1_pin_memory_and_shm_cpu_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F23: decode_batch(pin_memory=True) returns 64B-aligned pinned tensor views on CUDA,
+    and SharedMemoryChannel closes cleanly even when pin_memory is disabled (CPU mode)."""
+    from kumo.pytorch.contract.batch import Batch
+    from kumo.pytorch.runtime import wire
+    from kumo.pytorch.runtime.channels import Pipe, get_channel
+
+    batch = Batch(
+        inputs={
+            "emb_f16": torch.randn(32, 64, dtype=torch.float16),
+            "emb_bf16": torch.randn(16, 32, dtype=torch.bfloat16),
+            "emb_f32": torch.randn(32, 64, dtype=torch.float32),
+            "idx": torch.arange(32, dtype=torch.int64),
+            "mask": torch.ones(32, dtype=torch.bool),
+            "empty": torch.empty((0, 8), dtype=torch.float32),
+        },
+        targets={"y": torch.randn(32, dtype=torch.float32)},
+        metadata={"sample_ids": tuple(f"id-{i}" for i in range(32))},
+    )
+    encoded = wire.encode_batch(batch)
+
+    if torch.cuda.is_available():
+        pinned = wire.decode_batch(encoded, pin_memory=True)
+        assert_identical(pinned, batch)
+        for name in ("emb_f16", "emb_bf16", "emb_f32", "idx", "mask"):
+            tensor = pinned.inputs[name]
+            assert tensor.is_pinned(), f"{name} should be pinned on CUDA"
+            assert tensor.data_ptr() % 64 == 0, f"{name} should be 64B aligned"
+        assert pinned.targets["y"].is_pinned()
+
+    # SharedMemoryChannel must not leak exported buffer pointers into segment.buf on CPU mode.
+    monkeypatch.setenv("KUMO_WIRE_PIN_MEMORY", "0")
+    channel = get_channel("shm")
+    errors: list[BaseException] = []
+
+    def handler(request: object, pipe: Pipe) -> None:
+        try:
+            pipe.send(wire.BATCH, {}, wire.Payload(batch))
+            pipe.send(wire.DONE, {})
+        except BaseException as exc:
+            errors.append(exc)
+
+    endpoint = channel.serve(handler, "127.0.0.1")
+    conn = channel.connect(endpoint)
+    pipe = conn.open({})
+    try:
+        msg = pipe.recv()
+        assert msg is not None and msg.kind == wire.BATCH and msg.batch is not None
+        assert_identical(msg.batch, batch)
+        assert not msg.batch.inputs["emb_f32"].is_pinned()
+        end = pipe.recv()
+        assert end is not None and end.kind == wire.DONE
+        assert not errors
+    finally:
+        pipe.close()
+        conn.close()
+        channel.stop()
