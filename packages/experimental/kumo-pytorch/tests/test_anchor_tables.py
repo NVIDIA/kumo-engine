@@ -1032,14 +1032,22 @@ class TestDistributedTokenBudgets:
             ),
         )
 
-    def test_a_token_budget_is_refused_across_ranks(self) -> None:
+    def test_a_token_budget_is_dealt_across_ranks(self) -> None:
         with prepare(self._budgeted(), DATASET, InMemoryEngine()) as plan:
             task = plan.materialize(_table(), fit_split="train")
-            with pytest.raises(ValueError, match="max_tokens with world_size > 1"):
-                task.batches(split="train", rank=0, world_size=2)
+            single = list(task.batches(split="train"))
+            assert single
+            dealt = [list(task.batches(split="train", rank=r, world_size=2)) for r in (0, 1)]
+            # global dealing: equal steps, rank r takes global batches r, r + 2, ...
+            assert len(dealt[0]) == len(dealt[1]) == -(-len(single) // 2)
+            for rank in (0, 1):
+                real = [b for b in dealt[rank] if not bool(b.metadata["is_padding"].all())]
+                expected = single[rank::2]
+                assert [b.metadata["sample_ids"] for b in real] == [
+                    b.metadata["sample_ids"] for b in expected
+                ]
             with pytest.raises(ValueError, match="max_tokens with world_size > 1"):
                 task.request_batches(_requests_for("train"), rank=1, world_size=2)
-            assert list(task.batches(split="train"))
 
 
 def _scored_contract() -> DataLoaderSpec:

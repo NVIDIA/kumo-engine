@@ -65,6 +65,7 @@ from kumo.pytorch.engine import (
     Engine,
     ExistingIndexEngine,
     SampleSource,
+    TaskHost,
 )
 from kumo.pytorch.spec import (
     DataLoaderSpec,
@@ -232,11 +233,16 @@ class Plan:
         source: SampleSource,
         *,
         inference: bool = False,
+        runtime: Any = None,
     ) -> None:
+        from kumo.pytorch.runtime.runtime import Runtime
+
         self.contract = contract
         self.dataset = dataset
         self.engine = engine
         self.inference = inference
+        #: The runtime `prepare` captured; iteration never looks it up again.
+        self.runtime = runtime if runtime is not None else Runtime.local()
         self._source: SampleSource | None = source
         self._tasks: weakref.WeakSet[Task] = weakref.WeakSet()
         self._dataset_fingerprint = (
@@ -311,6 +317,33 @@ class Plan:
             raise ValueError("fit_split has nothing to fit in inference")
         cutoff = encoder_cutoff if encoder_cutoff is LATEST_ANCHOR else cutoff_nanos(encoder_cutoff)
         source = self._require_open()
+        if isinstance(source, TaskHost):
+            if isinstance(anchors, AnchorTable):
+                issues = (
+                    *self.runtime.check_anchors(anchors),
+                    *check(
+                        self.contract,
+                        self.dataset,
+                        self.engine,
+                        anchors=anchors,
+                        inference=self.inference,
+                    ),
+                )
+                if issues:
+                    raise ValidationError(issues)
+            if values is not None:
+                raise ValueError("values= is not available on a hosted plan")
+            hosted = source.host_materialize(
+                self.contract,
+                anchors,
+                fit_split=fit_split,
+                fitted=fitted,
+                inference=inference,
+                plan_inference=self.inference,
+                encoder_cutoff=encoder_cutoff,
+            )
+            self._tasks.add(hosted)
+            return hosted
         logical_anchors = anchors  # Scalar materialization uses a temporary Parquet path.
         directory = None
         if isinstance(anchors, AnchorTable) and isinstance(anchors.source, Parquet):
@@ -383,6 +416,7 @@ class Plan:
             )
             if issues:
                 raise ValidationError(issues)
+        if isinstance(anchors, AnchorTable):
             declares_splits = anchors.split is not None
             materializer = getattr(source, "materialize_anchors", None)
             if materializer is not None:
@@ -398,6 +432,11 @@ class Plan:
 
                 task_anchors = ParquetAnchors(anchors)
             snapshot = getattr(task_anchors, "snapshot_digest", None)
+            if snapshot is not None and isinstance(logical_anchors.source, Parquet):
+                # The digest names the content; where the file sits is not identity (F27).
+                logical_anchors = replace(
+                    logical_anchors, source=replace(logical_anchors.source, path="<by-digest>")
+                )
             if source_fingerprint := getattr(values, "source_fingerprint", None):
                 snapshot = (source_fingerprint, snapshot)
             anchors_fingerprint = _fingerprint(
@@ -720,16 +759,20 @@ def prepare(
     not the targets can score the contract. Its tasks are inference tasks.
     """
 
+    from kumo.pytorch.runtime.runtime import current_runtime
+
+    runtime = current_runtime()
     contract, issues = _check(contract, dataset, engine, inference=inference)
+    issues = (*runtime.check(contract, dataset), *issues)
     if issues:
         raise ValidationError(issues)
+    options: dict[str, Any] = {}
     if getattr(engine, "encoder_cutoffs", ()) and not inference:
         encoders = table_column_encoders(contract).values()
-        requests = [item for encoder in encoders for item in encoder.requests]
-        source = engine.open(dataset, contract.schema, column_stats=requests)
-    else:
-        source = engine.open(dataset, contract.schema)
-    return Plan(contract, dataset, engine, source, inference=inference)
+        options["column_stats"] = [item for encoder in encoders for item in encoder.requests]
+    source = runtime.open(engine, dataset, contract, inference, **options)
+    logger.info("prepare: runtime %r", runtime)
+    return Plan(contract, dataset, engine, source, inference=inference, runtime=runtime)
 
 
 @overload

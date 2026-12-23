@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass
 from typing import Any
 
@@ -24,20 +24,28 @@ def _probability(name: str, value: float) -> None:
         raise ValueError(f"{name} must be between zero and one")
 
 
-def _move(value: Any, device: torch.device | str, non_blocking: bool) -> Any:
+def _map_tensors(value: Any, function: Callable[[torch.Tensor], torch.Tensor]) -> Any:
     if isinstance(value, torch.Tensor):
-        return value.to(device, non_blocking=non_blocking)
+        return function(value)
     if isinstance(value, Mapping):
-        return {name: _move(item, device, non_blocking) for name, item in value.items()}
+        return {name: _map_tensors(item, function) for name, item in value.items()}
     if isinstance(value, tuple):
-        return tuple(_move(item, device, non_blocking) for item in value)
+        return tuple(_map_tensors(item, function) for item in value)
     if isinstance(value, list):
-        return [_move(item, device, non_blocking) for item in value]
+        return [_map_tensors(item, function) for item in value]
     if is_dataclass(value) and not isinstance(value, type):
         return type(value)(
             **{
-                item.name: _move(getattr(value, item.name), device, non_blocking)
+                item.name: _map_tensors(getattr(value, item.name), function)
                 for item in fields(value)
             }
         )
     return value
+
+
+def _move(value: Any, device: torch.device | str, non_blocking: bool) -> Any:
+    return _map_tensors(value, lambda tensor: tensor.to(device, non_blocking=non_blocking))
+
+
+def _pin(value: Any) -> Any:
+    return _map_tensors(value, lambda tensor: tensor if tensor.is_cuda else tensor.pin_memory())
