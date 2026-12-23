@@ -271,6 +271,7 @@ fn make_sampling_request_with_mode(
     let layers: Vec<LayerSpec> = fanouts
         .into_iter()
         .map(|fanout| LayerSpec {
+            walks: Vec::new(),
             fanouts: [(
                 "Connects".to_string(),
                 FanoutSpec {
@@ -349,6 +350,7 @@ fn test_basic_sampling() {
 
     let plan = SamplingPlan {
         layers: vec![LayerSpec {
+            walks: Vec::new(),
             fanouts: [(
                 "Connects".to_string(),
                 FanoutSpec {
@@ -399,6 +401,7 @@ fn test_fused_sampling() {
 
     let plan = SamplingPlan {
         layers: vec![LayerSpec {
+            walks: Vec::new(),
             fanouts: [(
                 "Connects".to_string(),
                 FanoutSpec {
@@ -484,6 +487,7 @@ fn test_sampling_empty_seeds() {
 
     let plan = SamplingPlan {
         layers: vec![LayerSpec {
+            walks: Vec::new(),
             fanouts: [(
                 "Connects".to_string(),
                 FanoutSpec {
@@ -527,6 +531,7 @@ fn test_sampling_determinism() {
 
     let plan = SamplingPlan {
         layers: vec![LayerSpec {
+            walks: Vec::new(),
             fanouts: [(
                 "Connects".to_string(),
                 FanoutSpec {
@@ -1555,6 +1560,7 @@ fn run_two_type_temporal(lhs_anchor: i64, rhs_anchor: i64, fused: bool) -> usize
 
     let plan = SamplingPlan {
         layers: vec![LayerSpec {
+            walks: Vec::new(),
             fanouts: [(
                 "Connects".to_string(),
                 FanoutSpec {
@@ -1684,6 +1690,7 @@ fn most_recent_neighbors(
         seed_timestamp_unit: diskgraph_core::time::TimeUnit::Seconds,
         plan: SamplingPlan {
             layers: vec![LayerSpec {
+                walks: Vec::new(),
                 fanouts: [(
                     "E".to_string(),
                     FanoutSpec {
@@ -1883,6 +1890,7 @@ fn run_disjoint_dedup_check(fused: bool) {
     // single edge from each seed is always kept).
     let plan = SamplingPlan {
         layers: vec![LayerSpec {
+            walks: Vec::new(),
             fanouts: [
                 (
                     "LhsToRhs".to_string(),
@@ -2866,6 +2874,7 @@ fn test_fetch_features_empty_node_data_is_null() {
     let sampler = empty_node_data_graph(dir.path());
     for (ids, expected) in [
         (vec![1], vec![None]),
+        (vec![0, 1, 2], vec![Some(7), None, Some(7)]),
         (vec![0, 1, 2, 1], vec![Some(7), None, Some(7), None]),
     ] {
         let mut output = InMemoryOutput::new();
@@ -2894,4 +2903,284 @@ fn test_fused_sampling_empty_node_data_is_null() {
     let values: Vec<Option<i64>> = ids.iter().map(|&id| (id != 1).then_some(7)).collect();
     assert_eq!(ids.len(), 3);
     assert_eq!(feat_0_values(&output.fused_batches[0].1), values);
+}
+
+fn write_split_adjacency_shard(
+    dir: &std::path::Path,
+    adjacency: &[Vec<(u8, u64)>],
+    key_bits: u8,
+    node_data: &[&[u8]],
+) -> (ShardReader, RelationLayout) {
+    use diskgraph_index::layout::{
+        DELTA_CHUNK, FEATURES_FILENAME, FEATURE_OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
+    };
+
+    let entry_bytes = 1 + key_bits as usize / 8;
+    let layout = RelationLayout {
+        relation_id: 0,
+        dst_bits: 8,
+        dest_sort_key_bits: Some(key_bits),
+        entry_bytes,
+        dst_mask: 0xFF,
+        dest_sort_key_mask: Some(u64::MAX >> (64 - key_bits)),
+    };
+
+    assert_eq!(adjacency.len(), node_data.len());
+    let mut edges_file = File::create(dir.join(EDGES_FILENAME)).unwrap();
+    let mut features_file = File::create(dir.join(FEATURES_FILENAME)).unwrap();
+    let mut edge_offsets = vec![0u64];
+    let mut feature_offsets = vec![0u64];
+    for (entries, row_bytes) in adjacency.iter().zip(node_data) {
+        let edge_bytes: Vec<u8> = entries
+            .iter()
+            .flat_map(|&(dst, sort_key)| {
+                let entry = (dst as u128) | ((sort_key as u128) << 8);
+                entry.to_le_bytes()[..entry_bytes].to_vec()
+            })
+            .collect();
+        edges_file.write_all(&[entries.len() as u8]).unwrap();
+        edges_file.write_all(&edge_bytes).unwrap();
+        features_file.write_all(row_bytes).unwrap();
+        edge_offsets.push(edge_offsets.last().unwrap() + (1 + edge_bytes.len()) as u64);
+        feature_offsets.push(feature_offsets.last().unwrap() + row_bytes.len() as u64);
+    }
+    edges_file.flush().unwrap();
+    features_file.flush().unwrap();
+
+    let num_nodes = adjacency.len() as u64;
+    let mut header = OffsetFileHeader::new(num_nodes, num_nodes + 1);
+    header.version = SPLIT_LAYOUT_VERSION;
+    header.node_data_len_bytes = 0;
+    let mut topo_bytes = bincode::serialize(&header).unwrap();
+    let mut feat_bytes = Vec::new();
+    let encode_chunks = |positions: &[u64], out: &mut Vec<u8>| {
+        for chunk in positions.chunks(DELTA_CHUNK) {
+            out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            out.extend_from_slice(&chunk[0].to_le_bytes());
+            for w in chunk.windows(2) {
+                out.extend_from_slice(&((w[1] - w[0]) as u16).to_le_bytes());
+            }
+        }
+    };
+    encode_chunks(&edge_offsets, &mut topo_bytes);
+    encode_chunks(&feature_offsets, &mut feat_bytes);
+    std::fs::write(dir.join(OFFSETS_FILENAME), topo_bytes).unwrap();
+    std::fs::write(dir.join(FEATURE_OFFSETS_FILENAME), feat_bytes).unwrap();
+
+    let reader = ShardReader::open(dir, Arc::new(vec![layout.clone()]), true).unwrap();
+    assert!(reader.has_separate_features());
+    (reader, layout)
+}
+
+#[test]
+fn walk_refines_partial_clock_buckets_and_revisits_a_previous_frontier() {
+    use diskgraph_core::time::TimeUnit::Nanoseconds;
+
+    let mut key_meta = temporal_sortkey_meta();
+    let ts = key_meta.timestamp.as_mut().unwrap();
+    ts.table = "User".into();
+    ts.encoding.step = 10;
+    let sort_keys = SortKeyEncoder::new(&key_meta);
+    let ticks = [9, 11, 12];
+    let cols = vec![RowPackColumn {
+        name: "ts".into(),
+        logical_type: IngestedType::Timestamp,
+        fixed_len: None,
+        precision: None,
+        scale: None,
+    }];
+    let mut builder = RowPackContextBuilder::new(cols, RowPackConfig::default());
+    for &at in &ticks {
+        builder.observe_row(&[ValueRef::Timestamp(at)]).unwrap();
+    }
+    let ctx = builder.finish().unwrap();
+    let encoder = RowPackEncoder::new(ctx.clone()).unwrap();
+    let mut scratch = RowPackScratch::new(&ctx);
+    let rows = ticks.map(|time| {
+        let mut row = Vec::new();
+        encoder
+            .encode_row_into(&[ValueRef::Timestamp(time)], &mut row, &mut scratch)
+            .unwrap();
+        row
+    });
+    let edges = |dest: usize| (dest as u8, sort_keys.encode_upper(ticks[dest]));
+    let adjacency = [vec![edges(2), edges(1)], vec![edges(0)], vec![edges(0)]];
+
+    for split in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let (reader, _) = if split {
+            write_split_adjacency_shard(
+                dir.path(),
+                &adjacency,
+                16,
+                &rows.each_ref().map(Vec::as_slice),
+            )
+        } else {
+            write_adjacency_shard(
+                dir.path(),
+                &adjacency,
+                16,
+                &rows.each_ref().map(Vec::as_slice),
+            )
+        };
+        assert_eq!(reader.has_separate_features(), split);
+        let mut engine = DiskGraphEngine::new(
+            [(
+                "User".into(),
+                vec![ShardHandle {
+                    reader: Arc::new(reader),
+                    min_id: 0,
+                    max_id: 2,
+                }],
+            )]
+            .into(),
+            [(0, ("Connects".into(), "User".into(), "User".into()))].into(),
+            [(0, SortKeyDecoder::new(&key_meta))].into(),
+            [(
+                "User".into(),
+                RowPackDecoder::new(ctx.clone())
+                    .unwrap()
+                    .with_clock(Nanoseconds),
+            )]
+            .into(),
+            None,
+            Nanoseconds,
+            Some(11),
+            Some(2),
+        );
+        engine.walk_sort_keys = vec![Some(key_meta.clone())];
+        let walk = LayerSpec {
+            walks: vec![WalkSpec {
+                name: "close".into(),
+                paths: vec![vec!["Connects".into()]],
+                keep: [("User".into(), 2)].into(),
+                restart: 0.5,
+                budget: 200,
+                clocks: [("User".into(), "ts".into())].into(),
+            }],
+            default_fanout: None,
+            fanouts: HashMap::new(),
+        };
+        for fused in [false, true] {
+            let mut req = make_sampling_request(vec![0, 0], vec![]);
+            req.flags.fused_feature_fetching = fused;
+            req.seed_timestamps = Some([("User".into(), vec![11, 12])].into());
+            req.plan.layers = vec![walk.clone()];
+            let sample = |req: &BatchSamplingRequest| {
+                let mut state = SamplingState::new();
+                let mut output = InMemoryOutput::new();
+                engine.sample(req, &mut state, &mut output).unwrap();
+                (state, output)
+            };
+            let (state, output) = sample(&req);
+            let nodes = &state.type_states[&0].nodes;
+            let mut hits: Vec<_> = output.walk_edges.0[0]
+                .1
+                .destination
+                .iter()
+                .map(|&dst| {
+                    let row = nodes[dst as usize];
+                    (row.seed_index, row.global_id)
+                })
+                .collect();
+            hits.sort();
+            assert_eq!(hits, [(0, 1), (1, 1), (1, 2)]);
+
+            // Both roots are revisited by a walk from their first-hop neighbors.
+            // The last hop must expand each root once and reuse its batch-local ID.
+            let hop = make_sampling_request(vec![], vec![3]).plan.layers.remove(0);
+            req.plan.layers = vec![hop.clone(), walk.clone(), hop];
+            let (state, output) = sample(&req);
+            for root in [0, 1] {
+                assert_eq!(
+                    output
+                        .edges
+                        .iter()
+                        .filter(|(layer, _, src, _)| *layer == 2 && *src == root)
+                        .count(),
+                    2
+                );
+            }
+            if fused {
+                let rows: usize = output.fused_batches.iter().map(|(_, b)| b.num_rows()).sum();
+                assert_eq!(rows, state.type_states[&0].nodes.len());
+            }
+        }
+        let mut req = make_sampling_request(vec![0], vec![]);
+        req.plan.layers = vec![walk];
+        req.plan.layers[0].walks[0].restart = 1e-30;
+        assert!(engine
+            .sample(&req, &mut SamplingState::new(), &mut InMemoryOutput::new())
+            .is_err());
+    }
+}
+
+#[test]
+fn walk_path_on_v5_split_shard_never_touches_feature_offsets() {
+    use diskgraph_core::time::TimeUnit::Nanoseconds;
+    use diskgraph_index::layout::FEATURE_OFFSETS_FILENAME;
+
+    // 64 nodes puts nodes 0..63 in chunk 0 and the sentinel end offset at node 64
+    // in chunk 1, so ShardReader::open validates total file length via chunk 1 while
+    // corrupting chunk 0 of feature_offsets.bin traps any feature-offset touch.
+    let dir = TempDir::new().unwrap();
+    let mut adjacency = vec![Vec::new(); 64];
+    adjacency[0] = vec![(1, 0), (2, 0)];
+    adjacency[1] = vec![(2, 0)];
+    adjacency[2] = vec![(0, 0)];
+    let empty_rows = vec![&[][..]; 64];
+    let (_, layout) = write_split_adjacency_shard(dir.path(), &adjacency, 16, &empty_rows);
+    let feat_offsets_path = dir.path().join(FEATURE_OFFSETS_FILENAME);
+    let mut feat_offsets = std::fs::read(&feat_offsets_path).unwrap();
+    feat_offsets[0..2].fill(0); // Invalid count in chunk 0 -> features_for_node(0..63) fails!
+    std::fs::write(&feat_offsets_path, feat_offsets).unwrap();
+
+    let reader = ShardReader::open(dir.path(), Arc::new(vec![layout]), true).unwrap();
+    assert!(reader.features_for_node(0).is_err());
+    assert!(reader.edges_for_node(0).is_err());
+
+    let engine = DiskGraphEngine::new(
+        [(
+            "User".into(),
+            vec![ShardHandle {
+                reader: Arc::new(reader),
+                min_id: 0,
+                max_id: 63,
+            }],
+        )]
+        .into(),
+        [(0, ("Connects".into(), "User".into(), "User".into()))].into(),
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        Nanoseconds,
+        Some(7),
+        Some(1),
+    );
+    let mut req = make_sampling_request(vec![0], vec![]);
+    req.flags.fused_feature_fetching = false;
+    req.plan.layers = vec![LayerSpec {
+        walks: vec![WalkSpec {
+            name: "ppr".into(),
+            paths: vec![vec!["Connects".into()]],
+            keep: [("User".into(), 2)].into(),
+            restart: 0.5,
+            budget: 100,
+            clocks: HashMap::new(),
+        }],
+        default_fanout: None,
+        fanouts: HashMap::new(),
+    }];
+    let mut state = SamplingState::new();
+    let mut output = InMemoryOutput::new();
+    engine.sample(&req, &mut state, &mut output).unwrap();
+    let nodes = &state.type_states[&0].nodes;
+    let hits: Vec<u64> = output.walk_edges.0[0]
+        .1
+        .destination
+        .iter()
+        .map(|&dst| nodes[dst as usize].global_id)
+        .collect();
+    // Node 2 receives direct mass from 0 AND two-hop mass via 1, outranking node 1.
+    assert_eq!(hits, vec![2, 1]);
 }

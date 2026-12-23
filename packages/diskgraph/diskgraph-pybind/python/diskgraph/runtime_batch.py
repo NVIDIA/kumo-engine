@@ -120,6 +120,9 @@ class RuntimeGraph:
     edge_index_dict: list[RuntimeEdge] = field(default_factory=list)
     num_sampled_nodes_dict: dict[str, pa.Array] = field(default_factory=dict)
     num_sampled_edges_dict: list[RuntimeEdgeCounts] = field(default_factory=list)
+    walk_edges: list[dict[str, object]] = field(default_factory=list)
+    walk_pushes: int = 0
+    walk_decoded_entries: int = 0
 
 
 @dataclass(slots=True)
