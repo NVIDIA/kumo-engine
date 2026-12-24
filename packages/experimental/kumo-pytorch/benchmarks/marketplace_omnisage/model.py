@@ -152,11 +152,14 @@ class _AllGatherWithLocalGrad(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
-        # Each rank computes loss against the full gathered pool; sum gradients on the local slice
-        # or take local slice directly (since DDP averages loss gradients across ranks).
+        # Each rank computes contrastive loss against the full gathered pool, so
+        # sum gradients across all ranks before slicing back to the local shard
+        # (otherwise (W-1)/W of repulsive negative gradients are dropped).
+        grad_sum = grad_output.contiguous().clone()
+        dist.all_reduce(grad_sum, op=dist.ReduceOp.SUM)
         start = sum(ctx.size_list[: ctx.rank])
         end = start + ctx.size_list[ctx.rank]
-        return grad_output[start:end].contiguous()
+        return grad_sum[start:end].contiguous()
 
 
 def _gather_negatives_ddp(
