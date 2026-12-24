@@ -125,6 +125,11 @@ def to_pandas_type(dtype: Any) -> Any:
     return None if kumo_dtype.is_list() else dtype_to_pandas(kumo_dtype)
 
 
+def _is_pyarrow_list(dtype: Any) -> bool:
+    return (pa.types.is_list(dtype) or pa.types.is_large_list(dtype)
+            or pa.types.is_fixed_size_list(dtype))
+
+
 def pyarrow_to_dtype(dtype: Any) -> Dtype:
     if isinstance(dtype, pa.lib.DataType) and pa.types.is_temporal(dtype):
         if isinstance(dtype, pa.DurationType):
@@ -134,12 +139,13 @@ def pyarrow_to_dtype(dtype: Any) -> Dtype:
         return Dtype.date
     if isinstance(dtype, pa.DictionaryType):
         return Dtype.string
-    if pa.types.is_list(dtype):
+    if _is_pyarrow_list(dtype):
         if pa.types.is_floating(dtype.value_type):
             return Dtype.floatlist
         if pa.types.is_integer(dtype.value_type):
             return Dtype.intlist
-        if pa.types.is_string(dtype.value_type):
+        if (pa.types.is_string(dtype.value_type)
+                or pa.types.is_large_string(dtype.value_type)):
             return Dtype.stringlist
     kumo_dtype = _PYARROW_TO_DTYPE[dtype]
     return kumo_dtype if not kumo_dtype.is_list() else Dtype.unsupported
@@ -148,7 +154,7 @@ def pyarrow_to_dtype(dtype: Any) -> Dtype:
 def unsupported_pyarrow_composite(dtype: Any) -> bool:
     if pa.types.is_map(dtype) or pa.types.is_struct(dtype):
         return True
-    if pa.types.is_list(dtype):
+    if _is_pyarrow_list(dtype):
         try:
             pyarrow_to_dtype(dtype)
         except KeyError:

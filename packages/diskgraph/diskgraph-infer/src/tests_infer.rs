@@ -1554,8 +1554,13 @@ fn csv_infers_fixed_len() {
 }
 
 #[test]
-fn parquet_lists_infer_float16_arrays() {
+fn parquet_lists_preserve_float_element_widths() {
     let schema = Schema::new(vec![
+        Field::new(
+            "vec16",
+            DataType::List(Arc::new(Field::new("item", DataType::Float16, true))),
+            true,
+        ),
         Field::new(
             "vec32",
             DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
@@ -1568,10 +1573,63 @@ fn parquet_lists_infer_float16_arrays() {
         ),
     ]);
     let cols = infer_parquet_schema_from_arrow(&schema, None).unwrap();
+    let vec16 = cols.iter().find(|c| c.name == "vec16").unwrap();
     let vec32 = cols.iter().find(|c| c.name == "vec32").unwrap();
     let vec64 = cols.iter().find(|c| c.name == "vec64").unwrap();
-    assert!(matches!(vec32.ingested_dtype, IngestedType::Float16Array));
-    assert!(matches!(vec64.ingested_dtype, IngestedType::Float16Array));
+    assert!(matches!(vec16.ingested_dtype, IngestedType::Float16Array));
+    assert_eq!(vec16.fixed_len, None);
+    assert!(matches!(vec32.ingested_dtype, IngestedType::Float32Array));
+    assert_eq!(vec32.fixed_len, None);
+    assert!(matches!(vec64.ingested_dtype, IngestedType::Float64Array));
+    assert_eq!(vec64.fixed_len, None);
+}
+
+#[test]
+fn parquet_fixed_size_lists_preserve_element_widths_and_fixed_len() {
+    let schema = Schema::new(vec![
+        Field::new(
+            "emb16",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float16, true)), 128),
+            true,
+        ),
+        Field::new(
+            "emb32",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 64),
+            true,
+        ),
+        Field::new(
+            "emb64",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, true)), 4),
+            true,
+        ),
+        Field::new(
+            "ids32",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int32, true)), 3),
+            true,
+        ),
+        Field::new(
+            "tags",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Utf8, true)), 2),
+            true,
+        ),
+    ]);
+    let cols = infer_parquet_schema_from_arrow(&schema, None).unwrap();
+    let emb16 = cols.iter().find(|c| c.name == "emb16").unwrap();
+    let emb32 = cols.iter().find(|c| c.name == "emb32").unwrap();
+    let emb64 = cols.iter().find(|c| c.name == "emb64").unwrap();
+    let ids32 = cols.iter().find(|c| c.name == "ids32").unwrap();
+    let tags = cols.iter().find(|c| c.name == "tags").unwrap();
+
+    assert!(matches!(emb16.ingested_dtype, IngestedType::Float16Array));
+    assert_eq!(emb16.fixed_len, Some(128));
+    assert!(matches!(emb32.ingested_dtype, IngestedType::Float32Array));
+    assert_eq!(emb32.fixed_len, Some(64));
+    assert!(matches!(emb64.ingested_dtype, IngestedType::Float64Array));
+    assert_eq!(emb64.fixed_len, Some(4));
+    assert!(matches!(ids32.ingested_dtype, IngestedType::Int32Array));
+    assert_eq!(ids32.fixed_len, Some(3));
+    assert!(matches!(tags.ingested_dtype, IngestedType::StringArray));
+    assert_eq!(tags.fixed_len, None);
 }
 
 #[test]
@@ -1599,7 +1657,7 @@ fn parquet_infers_float32_from_float32() {
 }
 
 #[test]
-fn parquet_list_float64_unchanged() {
+fn parquet_list_float64_preserves_float64_array() {
     let schema = Schema::new(vec![Field::new(
         "embedding",
         DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
@@ -1607,7 +1665,7 @@ fn parquet_list_float64_unchanged() {
     )]);
     let cols = infer_parquet_schema_from_arrow(&schema, None).unwrap();
     let col = cols.iter().find(|c| c.name == "embedding").unwrap();
-    assert!(matches!(col.ingested_dtype, IngestedType::Float16Array));
+    assert!(matches!(col.ingested_dtype, IngestedType::Float64Array));
 }
 
 #[test]

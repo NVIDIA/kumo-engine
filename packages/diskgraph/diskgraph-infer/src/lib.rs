@@ -1014,10 +1014,12 @@ pub(crate) fn infer_parquet_schema_from_arrow(
         let (fixed_len, precision, scale) = arrow_type_metadata(field.data_type())?;
         let mut ingested_dtype = match field.data_type() {
             DataType::Float64 => IngestedType::Float64,
-            DataType::List(field) | DataType::LargeList(field) => match field.data_type() {
-                DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-                    IngestedType::Float16Array
-                }
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _) => match field.data_type() {
+                DataType::Float16 => IngestedType::Float16Array,
+                DataType::Float32 => IngestedType::Float32Array,
+                DataType::Float64 => IngestedType::Float64Array,
                 // Pick the smallest signed width that losslessly fits each Arrow
                 // type, matching the scalar inference policy below. UInt32/UInt64
                 // stay on Int64Array (today's behavior — tightening that is
@@ -1374,6 +1376,41 @@ fn arrow_type_metadata(
                 ))
             }
         },
+        DataType::FixedSizeList(field, len) => {
+            if *len < 0 {
+                return Err(anyhow!(
+                    "invalid fixed-size list length {} for field {}",
+                    len,
+                    field.name()
+                ));
+            }
+            match field.data_type() {
+                DataType::Float16
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64 => {
+                    fixed_len = Some(*len as usize);
+                }
+                DataType::Utf8 | DataType::LargeUtf8 => {
+                    // GraphConfig validation and RowPack only support fixed_len
+                    // on string/bytes scalars and numeric arrays, not StringArray.
+                }
+                _ => {
+                    return Err(anyhow!(
+                        "unsupported list element type {} for field {}",
+                        field.data_type(),
+                        field.name()
+                    ))
+                }
+            }
+        }
         _ => return Err(anyhow!("unsupported arrow type {}", source_dtype)),
     };
     Ok((fixed_len, precision, scale))
