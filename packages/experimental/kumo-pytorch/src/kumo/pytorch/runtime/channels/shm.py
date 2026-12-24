@@ -21,7 +21,7 @@ from kumo.pytorch.runtime.channels.tcp import SocketConnection, SocketPipe, serv
 
 
 class SharedMemoryPipe(SocketPipe):
-    def _encode(self, header: dict, payload: wire.Payload) -> tuple[dict, bytes | None]:
+    def _encode(self, header: dict, payload: wire.Payload) -> tuple[dict, wire.WireBuffer | None]:
         data = payload.data()
         segment = shared_memory.SharedMemory(create=True, size=max(1, len(data)), track=False)
         try:
@@ -34,7 +34,7 @@ class SharedMemoryPipe(SocketPipe):
         name, size = header["shm"]
         segment = shared_memory.SharedMemory(name=name, track=False)
         try:
-            batch = wire.decode_batch(segment.buf[:size])
+            batch = wire.decode_batch(segment.buf[:size], copy=True)
         finally:
             segment.close()
             segment.unlink()

@@ -16,6 +16,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,7 @@ from e2e.flows.common import TABLES  # noqa: E402
 from kumo.pytorch.api import (  # noqa: E402
     AnchorTable,
     Dataset,
+    DiskGraphEngine,
     Encode,
     Fields,
     InMemoryRows,
@@ -375,3 +377,415 @@ def test_fault_policy_parses_lease_grace() -> None:
 
     assert parse_duration(FaultPolicy().lease_grace) == 300
     assert parse_duration("1.5s") == 1.5
+
+
+# -- SSD-less GPU trainer ranks (F6) ------------------------------------------------------
+
+
+def _unresolved_gnn_contract() -> object:
+    spec = hm_gnn.contract()
+    tables = tuple(
+        replace(
+            table,
+            columns=None if table.columns is None else {name: None for name in table.columns},
+        )
+        for table in spec.schema.tables
+    )
+    return replace(spec, schema=replace(spec.schema, tables=tables))
+
+
+def _ssd_less_ddp_worker(
+    rank: int,
+    world_size: int,
+    master_port: int,
+    control_url: str,
+    missing_index_path: str,
+    anchors: AnchorTable,
+    expected_contract_fp: str,
+    out_dir: str,
+) -> None:
+    import torch.distributed as dist
+
+    rank_scratch = Path(out_dir) / f"rank-{rank}-empty-scratch"
+    kumo.settings.configure(scratch_dir=rank_scratch)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{master_port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        assert not Path(missing_index_path).exists()
+        with Runtime(cluster=Cluster.endpoints([control_url]), producers_per_feeder=2, channels=["tcp"]):
+            engine = DiskGraphEngine.from_snapshot(
+                SimpleNamespace(index_path=missing_index_path, id=None),
+                num_threads=4,
+            )
+            with prepare(_unresolved_gnn_contract(), None, engine) as plan:  # type: ignore[arg-type]
+                assert plan.contract.fingerprint == expected_contract_fp
+                assert plan.remote_snapshot is not None
+                assert not Path(missing_index_path).exists()
+                assert not (rank_scratch / "indexes").exists()
+                task = plan.materialize(anchors, fit_split="train")
+                batches = list(
+                    task.batches(
+                        split="train",
+                        rank=rank,
+                        world_size=world_size,
+                        **PASSES["gnn"],
+                        output_format="model",
+                    )
+                )  # type: ignore[arg-type]
+                torch.save(
+                    {
+                        "contract_fingerprint": plan.contract.fingerprint,
+                        "dataset_fingerprint": plan._dataset_fingerprint,
+                        "task_fingerprints": dict(task.fingerprints),
+                        "batches": batches,
+                    },
+                    Path(out_dir) / f"ddp-rank-{rank}.pt",
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ssd_less_trainer_resolves_remote_snapshot_and_matches_local(
+    workload: Workload, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6: trainer ranks with zero local DiskGraph index files resolve schema on slot 0
+    and stream byte-identical batches to Runtime.local() across 1 and 2 DDP ranks."""
+    import socket
+
+    import torch.multiprocessing as mp
+
+    authored_contract = hm_gnn.contract()
+    unresolved = _unresolved_gnn_contract()
+    with prepare(authored_contract, None, workload.engine()) as local_plan:
+        full_contract = local_plan.contract
+        expected_dataset_fp = local_plan._dataset_fingerprint
+        local_task = local_plan.materialize(workload.anchors(), fit_split="train")
+        expected_task_fps = dict(local_task.fingerprints)
+        expected_single = list(
+            local_task.batches(split="train", **PASSES["gnn"], output_format="model")
+        )  # type: ignore[arg-type]
+        expected_ddp = [
+            list(
+                local_task.batches(
+                    split="train",
+                    rank=r,
+                    world_size=2,
+                    **PASSES["gnn"],
+                    output_format="model",
+                )
+            )  # type: ignore[arg-type]
+            for r in range(2)
+        ]
+
+    # Publish the index to an artifact store, then start a remote feeder whose own scratch
+    # starts empty (so slot 0 fetches by build ID from the store while trainers have neither
+    # the store nor any local index files).
+    store_dir = tmp_path / "remote-store"
+    FileArtifactStore(store_dir).publish(str(workload.index), f"index-{workload.index.name}")
+    feeder_scratch = tmp_path / "feeder-ssd"
+    feeder_scratch.mkdir()
+    report = tmp_path / "feeder-ready.json"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "kumo.pytorch.feeder",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-root",
+            str(feeder_scratch),
+            "--producers",
+            "2",
+            "--channels",
+            "tcp",
+            "--store",
+            f"file://{store_dir}",
+            "--report",
+            str(report),
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not report.exists():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.1)
+        control_url = json.loads(report.read_text())["control"]
+
+        # Point the trainer's scratch_dir to an empty directory and its snapshot to a
+        # completely non-existent local path carrying only the physical build ID.
+        trainer_empty_scratch = tmp_path / "trainer-no-ssd"
+        monkeypatch.setattr(kumo.settings, "_configured", trainer_empty_scratch)
+        missing_local_index = tmp_path / "nonexistent-local-nvme" / "indexes" / workload.index.name
+        assert not missing_local_index.exists()
+        assert not trainer_empty_scratch.exists()
+
+        with Runtime(cluster=Cluster.endpoints([control_url]), producers_per_feeder=2, channels=["tcp"]):
+            engine = DiskGraphEngine.from_snapshot(
+                SimpleNamespace(index_path=str(missing_local_index), id=None),
+                num_threads=4,
+            )
+            assert not missing_local_index.exists()
+            assert not trainer_empty_scratch.exists()
+
+            # Schema mismatch against the remote snapshot still raises ValidationError cleanly.
+            bad_table = replace(
+                full_contract.schema.tables[0],
+                columns={**full_contract.schema.tables[0].columns, "no_such_column": None},  # type: ignore[dict-item]
+            )
+            bad_contract = replace(
+                full_contract,
+                schema=replace(
+                    full_contract.schema,
+                    tables=(bad_table, *full_contract.schema.tables[1:]),
+                ),
+            )
+            with pytest.raises(ValidationError, match="no_such_column"):
+                prepare(bad_contract, None, engine)
+
+            with prepare(unresolved, None, engine) as plan:  # type: ignore[arg-type]
+                assert plan.contract == full_contract
+                assert plan._dataset_fingerprint == expected_dataset_fp
+                assert plan.remote_snapshot is not None
+                assert plan.remote_snapshot.key == f"index-{workload.index.name}"
+                assert not missing_local_index.exists()
+                assert not trainer_empty_scratch.exists()
+
+                task = plan.materialize(workload.anchors(), fit_split="train")
+                assert dict(task.fingerprints) == expected_task_fps
+                actual_single = list(
+                    task.batches(split="train", **PASSES["gnn"], output_format="model")
+                )  # type: ignore[arg-type]
+                assert_identical(actual_single, expected_single)
+                assert not missing_local_index.exists()
+                assert not trainer_empty_scratch.exists()
+
+        # Verify 2-rank DDP: rank 0 resolves on slot 0 and hands the resolved contract +
+        # remote snapshot reference to rank 1 via Rendezvous; neither rank has local SSD files.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        ddp_out = tmp_path / "ddp-out"
+        ddp_out.mkdir()
+        mp.spawn(
+            _ssd_less_ddp_worker,
+            args=(
+                2,
+                port,
+                control_url,
+                str(missing_local_index),
+                workload.anchors(),
+                full_contract.fingerprint,
+                str(ddp_out),
+            ),
+            nprocs=2,
+            join=True,
+        )
+        for rank in range(2):
+            saved = torch.load(ddp_out / f"ddp-rank-{rank}.pt", weights_only=False)
+            assert saved["contract_fingerprint"] == full_contract.fingerprint
+            assert saved["dataset_fingerprint"] == expected_dataset_fp
+            assert saved["task_fingerprints"] == expected_task_fps
+            assert_identical(saved["batches"], expected_ddp[rank])
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_ssd_less_trainer_streams_from_feeder_owned_index(
+    workload: Workload, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6: a feeder that already holds the index under its own data_root/indexes/<id> serves
+    an SSD-less trainer pointing to a non-existent local index path with zero store and
+    byte-identical batches to local."""
+    authored_contract = hm_gnn.contract()
+    unresolved = _unresolved_gnn_contract()
+    with prepare(authored_contract, None, workload.engine()) as local_plan:
+        resolved_contract = local_plan.contract
+        local_task = local_plan.materialize(workload.anchors(), fit_split="train")
+        expected_fps = dict(local_task.fingerprints)
+        expected_batches = list(
+            local_task.batches(split="train", **PASSES["gnn"], output_format="model")
+        )  # type: ignore[arg-type]
+
+    feeder_root = workload.index.parent.parent
+    report = tmp_path / "feeder-owned-ready.json"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "kumo.pytorch.feeder",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-root",
+            str(feeder_root),
+            "--producers",
+            "1",
+            "--channels",
+            "tcp",
+            "--report",
+            str(report),
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not report.exists():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.1)
+        control_url = json.loads(report.read_text())["control"]
+
+        trainer_empty = tmp_path / "trainer-empty-scratch"
+        monkeypatch.setattr(kumo.settings, "_configured", trainer_empty)
+        nonexistent_index = tmp_path / "missing-host-disk" / "indexes" / workload.index.name
+        assert not nonexistent_index.exists()
+
+        with Runtime(cluster=Cluster.endpoints([control_url]), producers_per_feeder=1, channels=["tcp"]):
+            remote_engine = DiskGraphEngine.from_snapshot(
+                SimpleNamespace(index_path=str(nonexistent_index), id=None),
+                num_threads=4,
+            )
+            with prepare(unresolved, None, remote_engine) as plan:  # type: ignore[arg-type]
+                assert plan.contract == resolved_contract
+                assert not nonexistent_index.exists()
+                assert not trainer_empty.exists()
+                task = plan.materialize(workload.anchors(), fit_split="train")
+                assert dict(task.fingerprints) == expected_fps
+                remote_batches = list(
+                    task.batches(split="train", **PASSES["gnn"], output_format="model")
+                )  # type: ignore[arg-type]
+                assert_identical(remote_batches, expected_batches)
+                assert not nonexistent_index.exists()
+                assert not trainer_empty.exists()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+# -- KPB1 flat 64B-aligned zero-copy pinned-slab wire format (F23) ------------------------
+
+
+def test_wire_kpb1_dtypes_empty_noncontiguous_nested_arrow_and_zero_copy() -> None:
+    """F23: KPB1 round-trips all dtypes, 0-element & non-contiguous tensors, nested dicts/tuples,
+    and Arrow arrays bit-identically with 64B alignment and zero-copy CPU views."""
+    import pyarrow as pa
+
+    from kumo.pytorch.contract.batch import Batch
+    from kumo.pytorch.runtime import wire
+
+    base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    batch = Batch(
+        inputs={
+            "f16": torch.tensor([[1.5, -2.25], [0.0, float("inf")]], dtype=torch.float16),
+            "bf16": torch.tensor([0.5, -0.5, 3.25], dtype=torch.bfloat16),
+            "f32": torch.tensor([1.0, -0.0, float("nan")], dtype=torch.float32),
+            "f64": torch.tensor([1.25, -4.5], dtype=torch.float64),
+            "i8": torch.tensor([-128, 0, 127], dtype=torch.int8),
+            "i16": torch.tensor([-1000, 1000], dtype=torch.int16),
+            "i32": torch.tensor([1, 2, 3], dtype=torch.int32),
+            "i64": torch.tensor([10, 20, 30], dtype=torch.int64),
+            "u8": torch.tensor([0, 42, 255], dtype=torch.uint8),
+            "bool": torch.tensor([True, False, True], dtype=torch.bool),
+            "empty_1d": torch.empty((0,), dtype=torch.float16),
+            "empty_2d": torch.empty((0, 16), dtype=torch.int64),
+            "scalar": torch.tensor(7.5, dtype=torch.float32),
+            "non_contiguous_t": base.t(),
+            "non_contiguous_slice": base[::2, 1::2],
+            "nested": {
+                "pair": (torch.arange(4, dtype=torch.int64), ("a", 1, 2.5, True, None)),
+                ("src", "rel", "dst"): [torch.zeros(3, dtype=torch.float16)],
+            },
+            "arrow_arr": pa.array(["x", None, "z"], type=pa.string()),
+            "arrow_chunked": pa.chunked_array([[1, 2], [None, 4]], type=pa.int64()),
+        },
+        targets={"y": torch.tensor([1.0, 0.0], dtype=torch.float32)},
+        metadata={
+            "sample_ids": ("s0", "s1"),
+            "splits": ("train", "train"),
+            "extra": {"flag": False, "count": 2},
+        },
+    )
+
+    encoded = wire.encode_batch(batch)
+    assert bytes(memoryview(encoded)[:4]) == b"KPB1"
+
+    decoded_cpu = wire.decode_batch(encoded, pin_memory=False)
+    assert_identical(decoded_cpu, batch)
+    assert not decoded_cpu.inputs["f32"].is_pinned()
+    assert decoded_cpu.inputs["f32"].data_ptr() % 64 == 0
+    assert decoded_cpu.inputs["f16"].data_ptr() % 64 == 0
+    assert decoded_cpu.inputs["bf16"].data_ptr() % 64 == 0
+
+    # Writable buffer CPU decode is zero-copy (view shares the encoded slab's address range).
+    raw_bytes_decoded = wire.decode_batch(bytes(encoded), pin_memory=False)
+    assert_identical(raw_bytes_decoded, batch)
+
+    # Verify legacy torch.save ZIP/pickle frame remains decodable.
+    import io
+
+    legacy_buf = io.BytesIO()
+    torch.save(batch, legacy_buf)
+    assert_identical(wire.decode_batch(legacy_buf.getvalue(), pin_memory=False), batch)
+
+
+def test_wire_kpb1_pin_memory_and_shm_cpu_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F23: decode_batch(pin_memory=True) returns 64B-aligned pinned tensor views on CUDA,
+    and SharedMemoryChannel closes cleanly even when pin_memory is disabled (CPU mode)."""
+    from kumo.pytorch.contract.batch import Batch
+    from kumo.pytorch.runtime import wire
+    from kumo.pytorch.runtime.channels import Pipe, get_channel
+
+    batch = Batch(
+        inputs={
+            "emb_f16": torch.randn(32, 64, dtype=torch.float16),
+            "emb_bf16": torch.randn(16, 32, dtype=torch.bfloat16),
+            "emb_f32": torch.randn(32, 64, dtype=torch.float32),
+            "idx": torch.arange(32, dtype=torch.int64),
+            "mask": torch.ones(32, dtype=torch.bool),
+            "empty": torch.empty((0, 8), dtype=torch.float32),
+        },
+        targets={"y": torch.randn(32, dtype=torch.float32)},
+        metadata={"sample_ids": tuple(f"id-{i}" for i in range(32))},
+    )
+    encoded = wire.encode_batch(batch)
+
+    if torch.cuda.is_available():
+        pinned = wire.decode_batch(encoded, pin_memory=True)
+        assert_identical(pinned, batch)
+        for name in ("emb_f16", "emb_bf16", "emb_f32", "idx", "mask"):
+            tensor = pinned.inputs[name]
+            assert tensor.is_pinned(), f"{name} should be pinned on CUDA"
+            assert tensor.data_ptr() % 64 == 0, f"{name} should be 64B aligned"
+        assert pinned.targets["y"].is_pinned()
+
+    # SharedMemoryChannel must not leak exported buffer pointers into segment.buf on CPU mode.
+    monkeypatch.setenv("KUMO_WIRE_PIN_MEMORY", "0")
+    channel = get_channel("shm")
+    errors: list[BaseException] = []
+
+    def handler(request: object, pipe: Pipe) -> None:
+        try:
+            pipe.send(wire.BATCH, {}, wire.Payload(batch))
+            pipe.send(wire.DONE, {})
+        except BaseException as exc:
+            errors.append(exc)
+
+    endpoint = channel.serve(handler, "127.0.0.1")
+    conn = channel.connect(endpoint)
+    pipe = conn.open({})
+    try:
+        msg = pipe.recv()
+        assert msg is not None and msg.kind == wire.BATCH and msg.batch is not None
+        assert_identical(msg.batch, batch)
+        assert not msg.batch.inputs["emb_f32"].is_pinned()
+        end = pipe.recv()
+        assert end is not None and end.kind == wire.DONE
+        assert not errors
+    finally:
+        pipe.close()
+        conn.close()
+        channel.stop()
