@@ -428,29 +428,61 @@ fn promote_legacy_cloud_parquet_table(
     let graph_config::DataSource::Parquet { paths } = &table.source else {
         return Ok(());
     };
-    let mut objects = Vec::with_capacity(paths.len());
+    let slots = Arc::new(std::sync::Mutex::new(vec![None; paths.len()]));
+    let tasks = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let path = path.clone();
+            let transfer = transfer.clone();
+            let slots = Arc::clone(&slots);
+            WorkItem {
+                bucket: None,
+                run: Box::new(move |_| {
+                    let metadata = transfer
+                        .head_blocking(object_path_from_cloud_url(&path)?)
+                        .with_context(|| format!("pin legacy cloud Parquet object {path}"))?;
+                    ensure!(
+                        metadata.size > 0,
+                        "cloud Parquet object {path} has zero size"
+                    );
+                    ensure!(
+                        metadata.e_tag.is_some() || metadata.version.is_some(),
+                        "cloud Parquet object {path} has no immutable identity"
+                    );
+                    slots
+                        .lock()
+                        .map_err(|_| anyhow!("legacy cloud Parquet promotion lock poisoned"))?
+                        [index] = Some(ObjectStoreObject {
+                        path,
+                        size: metadata.size,
+                        e_tag: metadata.e_tag,
+                        version: metadata.version,
+                    });
+                    Ok(())
+                }),
+            }
+        })
+        .collect::<Vec<_>>();
+    if !tasks.is_empty() {
+        let pool = TaskPool::<()>::new(source_schema_threads(tasks.len()));
+        pool.run_tasks(tasks)?;
+    }
+    let objects = Arc::try_unwrap(slots)
+        .map_err(|_| anyhow!("legacy cloud Parquet promotion results remained shared"))?
+        .into_inner()
+        .map_err(|_| anyhow!("legacy cloud Parquet promotion lock poisoned"))?
+        .into_iter()
+        .enumerate()
+        .map(|(index, object)| {
+            object.ok_or_else(|| anyhow!("missing promoted cloud Parquet object at index {index}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut source_size = 0u64;
-    for path in paths {
-        let metadata = transfer
-            .head_blocking(object_path_from_cloud_url(path)?)
-            .with_context(|| format!("pin legacy cloud Parquet object {path}"))?;
-        ensure!(
-            metadata.size > 0,
-            "cloud Parquet object {path} has zero size"
-        );
-        ensure!(
-            metadata.e_tag.is_some() || metadata.version.is_some(),
-            "cloud Parquet object {path} has no immutable identity"
-        );
+    for object in &objects {
         source_size = source_size
-            .checked_add(metadata.size)
+            .checked_add(object.size)
             .ok_or_else(|| anyhow!("table {} source size overflows u64", table.name))?;
-        objects.push(ObjectStoreObject {
-            path: path.clone(),
-            size: metadata.size,
-            e_tag: metadata.e_tag,
-            version: metadata.version,
-        });
     }
     table.source = graph_config::DataSource::ObjectStoreParquet {
         objects,
@@ -461,11 +493,69 @@ fn promote_legacy_cloud_parquet_table(
     Ok(())
 }
 
+const SOURCE_SCHEMA_THREADS_ENV: &str = "DISKGRAPH_SOURCE_SCHEMA_THREADS";
+const DEFAULT_SOURCE_SCHEMA_THREADS_MAX: usize = 128;
+
+#[cfg(unix)]
+fn soft_open_file_limit() -> Option<usize> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return None;
+    }
+    if lim.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    usize::try_from(lim.rlim_cur).ok()
+}
+
+#[cfg(not(unix))]
+fn soft_open_file_limit() -> Option<usize> {
+    None
+}
+
+fn source_schema_threads_for(
+    file_count: usize,
+    parallelism: usize,
+    env_override: Option<&str>,
+    soft_nofile: Option<usize>,
+) -> usize {
+    let fd_cap = soft_nofile.map_or(usize::MAX, |limit| (limit / 4).max(1));
+    let parsed_override = env_override.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match trimmed.parse::<usize>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                tracing::warn!(
+                    env = SOURCE_SCHEMA_THREADS_ENV,
+                    value = raw,
+                    "ignoring invalid DISKGRAPH_SOURCE_SCHEMA_THREADS override"
+                );
+                None
+            }
+        }
+    });
+    let desired = parsed_override.unwrap_or_else(|| {
+        parallelism
+            .saturating_mul(2)
+            .clamp(2, DEFAULT_SOURCE_SCHEMA_THREADS_MAX)
+    });
+    desired.min(fd_cap).max(1).min(file_count.max(1))
+}
+
 fn source_schema_threads(file_count: usize) -> usize {
-    effective_parallelism()
-        .saturating_mul(2)
-        .clamp(2, 32)
-        .min(file_count.max(1))
+    let env_override = std::env::var(SOURCE_SCHEMA_THREADS_ENV).ok();
+    source_schema_threads_for(
+        file_count,
+        effective_parallelism(),
+        env_override.as_deref(),
+        soft_open_file_limit(),
+    )
 }
 
 fn load_parquet_source_schemas(
@@ -740,6 +830,84 @@ fn table_sized_bytes(declared: Option<u64>, compute_local_bytes: impl FnOnce() -
     }
 }
 
+/// Resolve total byte size for a table for ingest-cgroup shard-floor sizing.
+///
+/// Precedence:
+/// 1. Explicit positive `table.source_size`.
+/// 2. Object-store manifest sizes (`ObjectStoreParquet.objects[*].size`,
+///    captured from S3/GCS/ADLS `list_objects` / `HEAD` `ContentLength`).
+/// 3. Local file/directory sizes (`fs::metadata().len()`) plus best-effort
+///    cloud metadata lookup (`list_objects` / `HEAD`) for any cloud URIs.
+fn resolve_table_sized_bytes(
+    table: &TableSpec,
+    build_cloud_transfer: impl FnOnce(&TableSpec) -> Result<Option<CloudTransfer>>,
+) -> u64 {
+    table_sized_bytes(table.source_size, || {
+        if let graph_config::DataSource::ObjectStoreParquet { objects, .. } = &table.source {
+            let manifest_bytes = objects
+                .iter()
+                .map(|object| object.size)
+                .fold(0u64, u64::saturating_add);
+            if manifest_bytes > 0 {
+                return manifest_bytes;
+            }
+        }
+        let mut total = 0u64;
+        let mut cloud_paths = Vec::new();
+        for path in table.source_paths() {
+            if is_cloud_path(path) {
+                cloud_paths.push(path);
+            } else if !path.contains("://") {
+                total = total
+                    .saturating_add(crate::config_converter::inference::compute_local_dir_bytes(
+                        path,
+                    ));
+            }
+        }
+        if !cloud_paths.is_empty() {
+            match build_cloud_transfer(table) {
+                Ok(Some(transfer)) => {
+                    for path in cloud_paths {
+                        match crate::config_converter::inference::compute_cloud_path_bytes(
+                            &transfer, path,
+                        ) {
+                            Ok(bytes) => total = total.saturating_add(bytes),
+                            Err(error) => {
+                                tracing::warn!(
+                                    table = %table.name,
+                                    path,
+                                    error = %error,
+                                    "failed to resolve cloud object size for shard-floor sizing"
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        table = %table.name,
+                        error = %error,
+                        "failed to build cloud transfer for shard-floor sizing"
+                    );
+                }
+            }
+        }
+        total
+    })
+}
+
+fn resolve_config_sized_bytes(
+    source: &GraphConfig,
+    build_cloud_transfer: impl Fn(&TableSpec) -> Result<Option<CloudTransfer>>,
+) -> u64 {
+    source
+        .tables
+        .iter()
+        .map(|table| resolve_table_sized_bytes(table, &build_cloud_transfer))
+        .fold(0u64, u64::saturating_add)
+}
+
 /// Run ingest end-to-end.
 ///
 /// `output_dataplane_dir` (optional) is the fully-resolved dataplane
@@ -931,25 +1099,13 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
     // memory. An upstream conversion may have pinned a host-sized value in a
     // different cgroup, so the ingest process takes the maximum of that pin
     // and its own memory-derived floor.
-    let sized_bytes: u64 = source
-        .tables
-        .iter()
-        .map(|table| {
-            table_sized_bytes(table.source_size, || {
-                table
-                    .source_paths()
-                    .filter(|path| !path.contains("://"))
-                    .map(crate::config_converter::inference::compute_local_dir_bytes)
-                    .sum()
-            })
-        })
-        .sum();
+    let sized_bytes: u64 = resolve_config_sized_bytes(&source, build_input_transfer_for_table);
     let memory_floor = if sized_bytes > 0 {
         crate::config_converter::inference::estimate_num_shards(sized_bytes)
     } else {
         tracing::warn!(
             pinned = source.num_shards.unwrap_or(0),
-            "cannot derive ingest-cgroup shard floor: no source_size or resolved local bytes"
+            "cannot derive ingest-cgroup shard floor: no source_size or resolved source bytes"
         );
         1
     };
@@ -18310,7 +18466,40 @@ fn format_decimal_from_bigint(value: &num_bigint::BigInt, scale: i32) -> String 
 
 #[cfg(test)]
 mod tests_cgroup {
-    use super::{choose_ingest_num_shards, table_sized_bytes};
+    use super::{
+        choose_ingest_num_shards, graph_config, promote_legacy_cloud_parquet_table,
+        resolve_config_sized_bytes, resolve_table_sized_bytes, source_schema_threads_for,
+        table_sized_bytes,
+    };
+    use bytes::Bytes;
+    use diskgraph_fs::{CloudTransfer, CloudTransferConfig};
+    use object_store::memory::InMemory;
+    use object_store::{ObjectStoreExt, PutPayload};
+    use std::sync::Arc;
+
+    fn in_memory_transfer(store: Arc<InMemory>) -> CloudTransfer {
+        CloudTransfer::new(store, CloudTransferConfig::from_env())
+    }
+
+    fn empty_table(name: &str, source: graph_config::DataSource) -> graph_config::TableSpec {
+        graph_config::TableSpec {
+            name: name.to_string(),
+            columns: Vec::new(),
+            primary_key: None,
+            create_time: None,
+            end_time: None,
+            weight: None,
+            edge_table: None,
+            rowpack: None,
+            source,
+            source_size: None,
+            fkeys: Vec::new(),
+            data_version: None,
+            kumo_connector_id: None,
+            kumo_source_table_name: None,
+            group_by_timestamp: false,
+        }
+    }
 
     #[test]
     fn pinned_shard_count_cannot_weaken_ingest_memory_floor() {
@@ -18326,5 +18515,218 @@ mod tests_cgroup {
         let local = table_sized_bytes(None, || 20);
         let zero_declared = table_sized_bytes(Some(0), || 30);
         assert_eq!(declared + local + zero_declared, 60);
+    }
+
+    #[test]
+    fn s3_manifest_sizes_derive_shard_floor_without_source_size() {
+        let table = empty_table(
+            "events",
+            graph_config::DataSource::ObjectStoreParquet {
+                objects: vec![
+                    graph_config::ObjectStoreObject {
+                        path: "s3://bucket/events/part-00000.parquet".to_string(),
+                        size: 5 * 1024 * 1024 * 1024,
+                        e_tag: Some("\"e0\"".to_string()),
+                        version: None,
+                    },
+                    graph_config::ObjectStoreObject {
+                        path: "s3://bucket/events/part-00001.parquet".to_string(),
+                        size: 7 * 1024 * 1024 * 1024,
+                        e_tag: Some("\"e1\"".to_string()),
+                        version: None,
+                    },
+                ],
+                auth_profile: "ambient".to_string(),
+                authority: None,
+            },
+        );
+        let bytes = resolve_table_sized_bytes(&table, |_| {
+            panic!("manifest sizes should not construct a CloudTransfer")
+        });
+        assert_eq!(bytes, 12 * 1024 * 1024 * 1024);
+        let floor = crate::config_converter::inference::estimate_num_shards(bytes);
+        assert!(floor >= 1);
+    }
+
+    #[test]
+    fn s3_list_objects_expansion_captures_content_length_for_shard_floor() {
+        let store = Arc::new(InMemory::new());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let payloads = [
+            ("table/part-00000.parquet", vec![1u8; 4096]),
+            ("table/part-00001.parquet", vec![2u8; 8192]),
+            ("table/part-00002.parquet", vec![3u8; 16384]),
+        ];
+        for (key, data) in &payloads {
+            rt.block_on(store.put(
+                &object_store::path::Path::from(*key),
+                PutPayload::from(Bytes::from(data.clone())),
+            ))
+            .unwrap();
+        }
+        drop(rt);
+        let transfer = in_memory_transfer(Arc::clone(&store));
+        let (source, expanded_bytes) =
+            crate::io::expand_cloud_data_paths_with_transfer("s3://bucket/table/", &transfer)
+                .unwrap();
+        assert_eq!(expanded_bytes, 4096 + 8192 + 16384);
+
+        // Even if a downstream caller drops `source_size`, the manifest retains
+        // the exact ContentLength from `list_objects`.
+        let table = empty_table("table", source);
+        let resolved = resolve_table_sized_bytes(&table, |_| Ok(None));
+        assert_eq!(resolved, expanded_bytes);
+    }
+
+    #[test]
+    fn s3_csv_and_local_tables_both_contribute_to_config_sized_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_file = dir.path().join("local.parquet");
+        std::fs::write(&local_file, vec![0u8; 2048]).unwrap();
+
+        let store = Arc::new(InMemory::new());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(store.put(
+            &object_store::path::Path::from("csv/part-0.csv"),
+            PutPayload::from(Bytes::from(vec![b'a'; 3072])),
+        ))
+        .unwrap();
+        rt.block_on(store.put(
+            &object_store::path::Path::from("csv/part-1.csv"),
+            PutPayload::from(Bytes::from(vec![b'b'; 5120])),
+        ))
+        .unwrap();
+        drop(rt);
+        let transfer = in_memory_transfer(Arc::clone(&store));
+
+        let config = graph_config::GraphConfig {
+            timestamp_unit: Default::default(),
+            dataset_name: "mixed".to_string(),
+            tables: vec![
+                empty_table(
+                    "local_t",
+                    graph_config::DataSource::Parquet {
+                        paths: vec![local_file.to_string_lossy().into_owned()],
+                    },
+                ),
+                empty_table(
+                    "s3_csv_prefix",
+                    graph_config::DataSource::Csv {
+                        paths: vec!["s3://bucket/csv/".to_string()],
+                    },
+                ),
+            ],
+            rowpack: None,
+            num_shards: None,
+            edge_format: None,
+            coercion_mode: Default::default(),
+        };
+
+        let sized = resolve_config_sized_bytes(&config, |_| Ok(Some(transfer.clone())));
+        assert_eq!(sized, 2048 + 3072 + 5120);
+
+        let via_inference =
+            crate::config_converter::inference::compute_total_bytes(&config, &Some(transfer))
+                .unwrap();
+        assert_eq!(via_inference, 2048 + 3072 + 5120);
+    }
+
+    #[test]
+    fn parallel_legacy_cloud_promotion_preserves_order_and_source_size() {
+        let store = Arc::new(InMemory::new());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let keys = [
+            ("legacy/part-00002.parquet", 300usize),
+            ("legacy/part-00000.parquet", 100usize),
+            ("legacy/part-00001.parquet", 200usize),
+        ];
+        for (key, len) in keys {
+            rt.block_on(store.put(
+                &object_store::path::Path::from(key),
+                PutPayload::from(Bytes::from(vec![7u8; len])),
+            ))
+            .unwrap();
+        }
+        drop(rt);
+        let transfer = in_memory_transfer(store);
+        let mut table = empty_table(
+            "legacy",
+            graph_config::DataSource::Parquet {
+                paths: keys
+                    .iter()
+                    .map(|(key, _)| format!("s3://bucket/{key}"))
+                    .collect(),
+            },
+        );
+        promote_legacy_cloud_parquet_table(&mut table, &transfer).unwrap();
+        assert_eq!(table.source_size, Some(600));
+        let graph_config::DataSource::ObjectStoreParquet { objects, .. } = &table.source else {
+            panic!("expected ObjectStoreParquet after promotion");
+        };
+        assert_eq!(
+            objects.iter().map(|o| o.path.as_str()).collect::<Vec<_>>(),
+            vec![
+                "s3://bucket/legacy/part-00002.parquet",
+                "s3://bucket/legacy/part-00000.parquet",
+                "s3://bucket/legacy/part-00001.parquet",
+            ]
+        );
+        assert_eq!(
+            objects.iter().map(|o| o.size).collect::<Vec<_>>(),
+            vec![300, 100, 200]
+        );
+    }
+
+    #[test]
+    fn source_schema_threads_default_cap_override_and_fd_limit() {
+        // Default raises cap from 32 to 128 on high-core hosts.
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, None, Some(10_240)),
+            128
+        );
+        assert_eq!(
+            source_schema_threads_for(100_000, 128, None, Some(10_240)),
+            128
+        );
+        // Small hosts keep 2x parallelism with minimum 2.
+        assert_eq!(source_schema_threads_for(100, 4, None, Some(10_240)), 8);
+        assert_eq!(source_schema_threads_for(100, 1, None, Some(10_240)), 2);
+        // Clamped by file_count (at least 1).
+        assert_eq!(source_schema_threads_for(5, 64, None, Some(10_240)), 5);
+        assert_eq!(source_schema_threads_for(0, 64, None, Some(10_240)), 1);
+
+        // Explicit DISKGRAPH_SOURCE_SCHEMA_THREADS override.
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("200"), Some(10_240)),
+            200
+        );
+        assert_eq!(
+            source_schema_threads_for(10, 64, Some("200"), Some(10_240)),
+            10
+        );
+        // Invalid or zero overrides fall back to default.
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("0"), Some(10_240)),
+            128
+        );
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("not-a-number"), Some(10_240)),
+            128
+        );
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("  "), Some(10_240)),
+            128
+        );
+
+        // Respects soft RLIMIT_NOFILE cap (soft_nofile / 4, minimum 1).
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, None, Some(256)),
+            64
+        );
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("200"), Some(128)),
+            32
+        );
+        assert_eq!(source_schema_threads_for(100_000, 64, None, Some(2)), 1);
     }
 }

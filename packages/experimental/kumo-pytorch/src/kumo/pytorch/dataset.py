@@ -19,8 +19,10 @@ A `Dataset` names no engine and, apart from in-memory rows, is serializable.
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from glob import glob, has_magic
 from pathlib import Path
@@ -29,6 +31,126 @@ from typing import Any
 from kumo.pytorch.contract._columns import _column_name_suggestion
 from kumo.pytorch.contract.dtypes import DType
 from kumo.pytorch.contract.schema import DataSchema
+
+_SCHEMA_SAMPLE_LIMIT_ENV = "KUMO_PARQUET_SCHEMA_SAMPLE_LIMIT"
+_DEFAULT_SCHEMA_SAMPLE_LIMIT = 32
+_SCHEMA_THREADS_ENV = "KUMO_PARQUET_SCHEMA_THREADS"
+_DEFAULT_SCHEMA_THREADS_MAX = 32
+
+
+class _ParquetSchemaReadError(Exception):
+    """Wraps a failure reading a specific Parquet file's schema."""
+
+    def __init__(self, path: str, cause: Exception) -> None:
+        self.path = path
+        self.cause = cause
+        super().__init__(str(cause))
+
+
+def _schema_sample_limit() -> int:
+    raw = os.environ.get(_SCHEMA_SAMPLE_LIMIT_ENV)
+    if raw is None or not raw.strip():
+        return _DEFAULT_SCHEMA_SAMPLE_LIMIT
+    normalized = raw.strip().lower()
+    if normalized in {"0", "all", "none", "full", "off", "false"}:
+        return 0
+    try:
+        value = int(normalized)
+    except ValueError as error:
+        raise ValueError(
+            f"invalid {_SCHEMA_SAMPLE_LIMIT_ENV}={raw!r}: expected a non-negative integer or 'all'"
+        ) from error
+    if value < 0:
+        raise ValueError(
+            f"invalid {_SCHEMA_SAMPLE_LIMIT_ENV}={raw!r}: expected a non-negative integer or 'all'"
+        )
+    return value
+
+
+def _schema_thread_count(file_count: int, max_workers: int | None = None) -> int:
+    if max_workers is None:
+        raw = os.environ.get(_SCHEMA_THREADS_ENV)
+        if raw is not None and raw.strip():
+            try:
+                workers = int(raw.strip())
+            except ValueError as error:
+                raise ValueError(
+                    f"invalid {_SCHEMA_THREADS_ENV}={raw!r}: expected a positive integer"
+                ) from error
+            if workers <= 0:
+                raise ValueError(
+                    f"invalid {_SCHEMA_THREADS_ENV}={raw!r}: expected a positive integer"
+                )
+        else:
+            workers = min(_DEFAULT_SCHEMA_THREADS_MAX, max(4, (os.cpu_count() or 1) * 2))
+    else:
+        if max_workers <= 0:
+            raise ValueError(f"max_workers must be positive, got {max_workers!r}")
+        workers = max_workers
+    return max(1, min(workers, file_count))
+
+
+def _sample_parquet_paths(paths: Sequence[str], *, max_files: int | None = None) -> list[str]:
+    """Select a deterministic representative sample of Parquet paths.
+
+    Tables with at most ``max_files`` files are checked completely. Larger
+    multi-file tables sample the first, middle, and last files plus an even
+    stride across the sorted file list; full validation of every file still runs
+    in native ``diskgraph-ingest`` (or in Python when ``max_files == 0`` or
+    ``KUMO_PARQUET_SCHEMA_SAMPLE_LIMIT=0``).
+    """
+    limit = _schema_sample_limit() if max_files is None else max_files
+    if limit <= 0 or len(paths) <= limit:
+        return list(paths)
+    if limit == 1:
+        return [paths[0]]
+    if limit == 2:
+        return [paths[0], paths[-1]]
+    count = len(paths)
+    indices = {round(i * (count - 1) / (limit - 1)) for i in range(limit)}
+    middle = count // 2
+    if middle not in indices:
+        replaceable = min(
+            indices - {0, count - 1},
+            key=lambda idx: (abs(idx - middle), idx),
+        )
+        indices.remove(replaceable)
+        indices.add(middle)
+    return [paths[idx] for idx in sorted(indices)]
+
+
+def _read_parquet_schemas(
+    paths: Sequence[str],
+    *,
+    sample_limit: int | None = None,
+    max_workers: int | None = None,
+) -> dict[str, Any]:
+    """Read Parquet footers in parallel over a bounded thread pool.
+
+    Results are returned in deterministic sorted path order.
+    """
+    import pyarrow.parquet as pq
+
+    selected = _sample_parquet_paths(paths, max_files=sample_limit)
+    if not selected:
+        return {}
+    if len(selected) == 1:
+        path = selected[0]
+        try:
+            return {path: pq.read_schema(path)}
+        except Exception as error:
+            raise _ParquetSchemaReadError(path, error) from error
+    workers = _schema_thread_count(len(selected), max_workers=max_workers)
+    schemas: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [(path, executor.submit(pq.read_schema, path)) for path in selected]
+        for path, future in futures:
+            try:
+                schemas[path] = future.result()
+            except Exception as error:
+                raise _ParquetSchemaReadError(path, error) from error
+    return schemas
+
 
 __all__ = [
     "Dataset",
@@ -88,12 +210,18 @@ class Parquet:
         With no selection, discover all logical columns. Renames apply simultaneously;
         ambiguity is refused only for selected columns. Physical field names must be unique.
         """
-        import pyarrow.parquet as pq
+        if file_columns is None:
+            try:
+                schemas = _read_parquet_schemas(_local_parquet_files(self.path))
+            except _ParquetSchemaReadError as error:
+                if isinstance(error.cause, (ValueError, OSError)):
+                    raise ValueError(f"in {error.path!r}: {error.cause}") from error.cause
+                raise error.cause from None
+            file_columns = {path: schema.names for path, schema in schemas.items()}
 
         binding = None
-        for path in _local_parquet_files(self.path) if file_columns is None else file_columns:
+        for path, names in file_columns.items():
             try:
-                names = pq.read_schema(path).names if file_columns is None else file_columns[path]
                 duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
                 if duplicates:
                     raise ValueError(f"duplicate physical column names {duplicates}")
@@ -200,8 +328,6 @@ class Dataset:
 
     def resolve_schema(self, schema: DataSchema) -> DataSchema:
         """Fill omitted types from Parquet metadata, without reading rows."""
-        import pyarrow.parquet as pq
-
         tables = []
         errors = []
         for table in schema.tables:
@@ -217,14 +343,22 @@ class Dataset:
                 tables.append(table)
                 continue
             try:
+                try:
+                    schemas = _read_parquet_schemas(_local_parquet_files(source.path))
+                except _ParquetSchemaReadError as error:
+                    if isinstance(error.cause, (ValueError, OSError)):
+                        raise ValueError(f"in {error.path!r}: {error.cause}") from error.cause
+                    raise error.cause from None
                 binding = source._bind_columns(
-                    None if table.columns is None else tuple(table.columns)
+                    None if table.columns is None else tuple(table.columns),
+                    file_columns={path: physical.names for path, physical in schemas.items()},
                 )
                 columns = dict.fromkeys(binding) if table.columns is None else dict(table.columns)
                 declared_columns = table.columns or {}
-                for path in _local_parquet_files(source.path):
+                last_path = ""
+                for path, metadata in schemas.items():
+                    last_path = path
                     try:
-                        metadata = pq.read_schema(path)
                         for name, expected in columns.items():
                             actual = DType.from_arrow(metadata.field(binding[name]).type)
                             if expected is None:
@@ -242,7 +376,7 @@ class Dataset:
                 try:
                     tables.append(replace(table, columns=columns))
                 except ValueError as error:
-                    raise ValueError(f"in {path!r}: {error}") from error
+                    raise ValueError(f"in {last_path!r}: {error}") from error
             except _MissingParquetColumns as error:
                 errors.append(f"bind {table.name} in {error.path!r}: {error}")
                 tables.append(table)

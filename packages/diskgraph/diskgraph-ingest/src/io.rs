@@ -467,6 +467,13 @@ pub fn is_cloud_path(path: &str) -> bool {
 /// unreachable cloud endpoint cannot hang the ingest process indefinitely.
 fn expand_cloud_data_paths(dir_url: &str) -> Result<(DataSource, u64)> {
     let transfer = build_transfer_for_cloud_path(dir_url)?;
+    expand_cloud_data_paths_with_transfer(dir_url, &transfer)
+}
+
+pub(crate) fn expand_cloud_data_paths_with_transfer(
+    dir_url: &str,
+    transfer: &CloudTransfer,
+) -> Result<(DataSource, u64)> {
     let prefix = object_path_from_cloud_url(dir_url)?;
     let list_timeout = Duration::from_secs(600);
     let rt = tokio::runtime::Builder::new_current_thread()
