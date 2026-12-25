@@ -19,15 +19,21 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 MANIFEST = "MANIFEST.json"
 LOCAL_MANIFEST = ".kumo-manifest.json"
+_HASH_BUFFER_BYTES = 1 << 20
+_HASH_WORKERS_ENV = "KUMO_ARTIFACT_HASH_WORKERS"
+_MAX_HASH_WORKERS = 64
+_HASH_TLS = threading.local()
 
 
 @dataclass(frozen=True)
@@ -65,20 +71,55 @@ class ArtifactStore(Protocol):
     def get_text(self, path: str) -> str | None: ...
 
 
+def default_hash_workers() -> int:
+    """Default thread pool size for parallel SHA-256 hashing.
+
+    Python's OpenSSL ``hashlib.sha256`` releases the GIL, so hashing files
+    across a thread pool scales across cores with zero fork overhead.
+    """
+    raw = os.environ.get(_HASH_WORKERS_ENV, "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError as error:
+            raise ValueError(
+                f"{_HASH_WORKERS_ENV} must be a positive integer, got {raw!r}"
+            ) from error
+        if value < 1:
+            raise ValueError(f"{_HASH_WORKERS_ENV} must be >= 1, got {value}")
+        return value
+    return min(os.cpu_count() or 16, _MAX_HASH_WORKERS)
+
+
 def digest_file(path: Path) -> str:
+    buffer = getattr(_HASH_TLS, "buffer", None)
+    if buffer is None:
+        buffer = bytearray(_HASH_BUFFER_BYTES)
+        _HASH_TLS.buffer = buffer
+    view = memoryview(buffer)
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            hasher.update(block)
+        while read := handle.readinto(buffer):
+            hasher.update(view[:read])
     return hasher.hexdigest()
 
 
-def local_files(root: Path) -> dict[str, str]:
-    return {
-        str(path.relative_to(root)): digest_file(path)
+def local_files(root: Path, *, max_workers: int | None = None) -> dict[str, str]:
+    paths = [
+        path
         for path in sorted(root.rglob("*"))
         if path.is_file() and path.name != LOCAL_MANIFEST
-    }
+    ]
+    if not paths:
+        return {}
+    workers = default_hash_workers() if max_workers is None else max(1, max_workers)
+    if len(paths) == 1 or workers <= 1:
+        return {str(path.relative_to(root)): digest_file(path) for path in paths}
+    # Schedule largest files first so a single large shard never stalls the tail.
+    ordered = sorted(paths, key=lambda path: path.stat().st_size, reverse=True)
+    with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
+        digests = dict(zip(ordered, pool.map(digest_file, ordered)))
+    return {str(path.relative_to(root)): digests[path] for path in paths}
 
 
 def manifest_digest(files: Mapping[str, str]) -> str:
