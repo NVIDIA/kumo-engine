@@ -27,6 +27,8 @@ from kumo.pytorch.dataset import (
     _float_integer_hint,
     _local_parquet_files,
     _MissingParquetColumns,
+    _ParquetSchemaReadError,
+    _read_parquet_schemas,
 )
 from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED
 
@@ -231,7 +233,6 @@ def _compile_diskgraph_config(
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     try:
         import pyarrow as pa
-        import pyarrow.parquet as pq
     except ImportError as error:  # pragma: no cover - installed with DiskGraph
         raise ImportError("DiskGraph materialization requires pyarrow") from error
 
@@ -250,14 +251,12 @@ def _compile_diskgraph_config(
                 f"local Parquet paths are required; got {source.path!r}"
             )
         paths = _local_parquet_files(source.path)
-        schemas = {}
-        for path in paths:
-            try:
-                schemas[path] = pq.read_schema(path)
-            except Exception as error:
-                raise ValueError(
-                    f"table {table.name!r}: cannot read Parquet schema from {path}: {error}"
-                ) from error
+        try:
+            schemas = _read_parquet_schemas(paths)
+        except _ParquetSchemaReadError as error:
+            raise ValueError(
+                f"table {table.name!r}: cannot read Parquet schema from {error.path}: {error.cause}"
+            ) from error.cause
         try:
             binding = source._bind_columns(
                 tuple(table.columns),
