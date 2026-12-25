@@ -35,6 +35,9 @@ lz4_flex = { version = "0.12", default-features = false, features = ["frame"] }
 half = "2"
 chrono = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true }
+
 [dev-dependencies]
 tempfile = "3"
 tracing-subscriber = { workspace = true }

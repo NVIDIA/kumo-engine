@@ -1051,7 +1051,21 @@ pub struct GraphIndexReader {
 
 impl GraphIndexReader {
     pub fn open(metadata_path: &Path, root: &Path) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], None)
+        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], None, None)
+    }
+
+    pub fn open_with_io_config(
+        metadata_path: &Path,
+        root: &Path,
+        io_config: crate::io_uring_io::IoConfig,
+    ) -> Result<Self> {
+        Self::open_impl(
+            read_index_metadata(metadata_path)?,
+            root,
+            &[],
+            None,
+            Some(io_config),
+        )
     }
 
     /// Open ONLY the named tables of an index (mmaps, pk maps, and rowpack
@@ -1067,7 +1081,13 @@ impl GraphIndexReader {
         root: &Path,
         only_tables: &std::collections::HashSet<String>,
     ) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables))
+        Self::open_impl(
+            read_index_metadata(metadata_path)?,
+            root,
+            &[],
+            Some(only_tables),
+            None,
+        )
     }
 
     /// Open an index but augment its `node_types` with the supplied
@@ -1082,7 +1102,7 @@ impl GraphIndexReader {
         root: &Path,
         external_node_types: &[NodeTypeMetadata],
     ) -> Result<Self> {
-        Self::open_impl(metadata, root, external_node_types, None)
+        Self::open_impl(metadata, root, external_node_types, None, None)
     }
 
     fn open_impl(
@@ -1090,7 +1110,12 @@ impl GraphIndexReader {
         root: &Path,
         external_node_types: &[NodeTypeMetadata],
         only_tables: Option<&std::collections::HashSet<String>>,
+        io_config_override: Option<crate::io_uring_io::IoConfig>,
     ) -> Result<Self> {
+        let io_config = match io_config_override {
+            Some(cfg) => cfg,
+            None => crate::io_uring_io::IoConfig::from_env()?,
+        };
         let mut tables = HashMap::new();
         tracing::info!(
             node_types = metadata.node_types.len(),
@@ -1149,8 +1174,12 @@ impl GraphIndexReader {
                     .join("nodes")
                     .join(node_type.name.to_lowercase())
                     .join(format!("shard-{:05}", shard_idx));
-                let reader =
-                    ShardReader::open(&dir, Arc::clone(&layouts), node_type.has_node_data)?;
+                let reader = ShardReader::open_with_io_config(
+                    &dir,
+                    Arc::clone(&layouts),
+                    node_type.has_node_data,
+                    io_config,
+                )?;
                 shard_readers.push(Arc::new(reader));
             }
             let pk_map = match &node_type.primary_key_map {
