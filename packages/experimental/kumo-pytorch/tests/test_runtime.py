@@ -39,16 +39,23 @@ pytest.importorskip("pyarrow.flight")
 from e2e.flows import hm_gnn  # noqa: E402
 from e2e.flows.common import TABLES  # noqa: E402
 from kumo.pytorch.api import (  # noqa: E402
+    ALL_ANCHORS,
     AnchorTable,
+    Artifact,
     Dataset,
     DiskGraphEngine,
     Encode,
     Fields,
     InMemoryRows,
     Input,
+    Parquet,
     ValidationError,
     ZScore,
+    check,
+    load_weights,
     prepare,
+    preview,
+    save_weights,
 )
 from proto.gate import assert_identical  # noqa: E402
 from proto.notebooks.lifecycle import DumpConfig, dump_batches, local_batches  # noqa: E402
@@ -661,6 +668,489 @@ def test_ssd_less_trainer_streams_from_feeder_owned_index(
                 assert_identical(remote_batches, expected_batches)
                 assert not nonexistent_index.exists()
                 assert not trainer_empty.exists()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def _ssd_less_adopted_worker(context, args):
+    """Spawned rank worker (SSD-less): verifies adopted task batches, preview, request_batches, artifact."""
+    requests, scratch_base = args
+    rank_scratch = Path(scratch_base) / f"adopted-rank-{context.rank}-no-ssd"
+    kumo.settings.configure(scratch_dir=rank_scratch)
+    gnn_task = context.tasks["gnn"]
+    seq_task = context.tasks["seq"]
+    batches = list(
+        gnn_task.batches(
+            split="train",
+            rank=context.rank,
+            world_size=context.world_size,
+            **PASSES["gnn"],
+            output_format="model",
+        )
+    )
+    preview_res = preview(seq_task, requests, seed=7)
+    req_batches = list(seq_task.request_batches(requests, batch_size=2, seed=7))
+    artifact = gnn_task.to_artifact()
+    assert not rank_scratch.exists()
+    return {
+        "fingerprints": dict(gnn_task.fingerprints),
+        "batches": batches,
+        "preview": preview_res,
+        "req_batches": req_batches,
+        "artifact_fp": artifact.fitted_state.fingerprint,
+    }
+
+
+def test_ssd_less_audit_all_entrypoints(
+    workload: Workload, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exhaustive SSD-less audit: api.check, api.preview, materialize(inference=True),
+    Task.request_batches, Task.to_artifact/Artifact.save/load/save_weights/load_weights,
+    remote AnchorTable & Dataset validation, from_snapshot guards, close(), and share/adopt."""
+    from dataclasses import dataclass
+
+    from kumo.pytorch.engines.parquet_anchors import ParquetAnchors
+
+    authored_contract = hm_gnn.contract()
+    unresolved = _unresolved_gnn_contract()
+    seq_contract = token_capped_contract()
+    sample_requests = tuple(ParquetAnchors(workload.anchors()).fetch(ALL_ANCHORS, [0, 1, 2]))
+
+    # Compute local reference outputs for every entrypoint.
+    local_engine = workload.engine()
+    expected_contract_preview = preview(authored_contract, None, local_engine, sample_requests, seed=7)
+    with prepare(authored_contract, None, local_engine) as local_plan:
+        full_contract = local_plan.contract
+        local_task = local_plan.materialize(workload.anchors(), fit_split="train")
+        expected_gnn_task_preview = local_task.preview(sample_requests, seed=7)
+        expected_gnn_task_req_batches = list(
+            local_task.request_batches(sample_requests, batch_size=2, seed=7)
+        )
+        expected_train_artifact = local_task.to_artifact()
+        expected_ddp_batches = [
+            list(
+                local_task.batches(
+                    split="train",
+                    rank=r,
+                    world_size=2,
+                    **PASSES["gnn"],
+                    output_format="model",
+                )
+            )  # type: ignore[arg-type]
+            for r in range(2)
+        ]
+        local_req_task = local_plan.materialize(
+            sample_requests, fitted=expected_train_artifact.fitted_state, inference=True
+        )
+        expected_gnn_req_batches = list(
+            local_req_task.request_batches(sample_requests, batch_size=2, seed=7)
+        )
+        expected_gnn_req_preview = local_req_task.preview(sample_requests, seed=7)
+    with prepare(authored_contract, None, local_engine, inference=True) as local_inf_plan:
+        local_inf_task = local_inf_plan.materialize(
+            workload.anchors(), fitted=expected_train_artifact.fitted_state
+        )
+        expected_inf_batches = list(
+            local_inf_task.batches(split="train", **PASSES["gnn"], output_format="model")
+        )  # type: ignore[arg-type]
+        local_inf_inputs_only = local_inf_plan.materialize(
+            workload.anchors(), fitted=expected_train_artifact.fitted_state.inputs
+        )
+        expected_inf_inputs_only_batches = list(
+            local_inf_inputs_only.batches(split="train", **PASSES["gnn"], output_format="model")
+        )  # type: ignore[arg-type]
+    with prepare(seq_contract, None, local_engine) as local_seq_plan:
+        local_seq_task = local_seq_plan.materialize(workload.anchors(), fit_split="train")
+        expected_seq_preview = local_seq_task.preview(sample_requests, seed=7)
+        expected_seq_req_batches = list(
+            local_seq_task.request_batches(sample_requests, batch_size=2, seed=7)
+        )
+        local_seq_artifact = local_seq_task.to_artifact()
+    with prepare(seq_contract, None, local_engine, inference=True) as local_seq_inf_plan:
+        local_seq_inf_task = local_seq_inf_plan.materialize(
+            workload.anchors(), fitted=local_seq_artifact.fitted_state
+        )
+        expected_seq_inf_req_batches = list(
+            local_seq_inf_task.request_batches(sample_requests, batch_size=2, seed=7)
+        )
+
+    # Start a remote feeder backed by an artifact store; its own scratch starts empty.
+    store_dir = tmp_path / "audit-store"
+    FileArtifactStore(store_dir).publish(str(workload.index), f"index-{workload.index.name}")
+    feeder_scratch = tmp_path / "audit-feeder-ssd"
+    feeder_scratch.mkdir()
+    report = tmp_path / "audit-feeder-ready.json"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "kumo.pytorch.feeder",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-root",
+            str(feeder_scratch),
+            "--producers",
+            "2",
+            "--channels",
+            "tcp",
+            "--store",
+            f"file://{store_dir}",
+            "--report",
+            str(report),
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not report.exists():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.1)
+        control_url = json.loads(report.read_text())["control"]
+
+        trainer_empty = tmp_path / "audit-trainer-no-ssd"
+        monkeypatch.setattr(kumo.settings, "_configured", trainer_empty)
+        missing_index = tmp_path / "nonexistent-nvme" / "indexes" / workload.index.name
+        assert not missing_index.exists()
+        assert not trainer_empty.exists()
+
+        # Guard checks on DiskGraphEngine.from_snapshot before and during remote Runtime.
+        for bad_path in (None, "", "   ", "/", ".", ".."):
+            with pytest.raises(ValueError, match="snapshot.index_path"):
+                DiskGraphEngine.from_snapshot(
+                    SimpleNamespace(index_path=bad_path, id=None), remote=True
+                )
+
+        remote_outside = DiskGraphEngine.from_snapshot(
+            SimpleNamespace(index_path=str(missing_index), id=None), remote=True
+        )
+        with pytest.raises(AttributeError, match="not available locally"):
+            _ = remote_outside.schema
+        local_issues = check(unresolved, None, remote_outside)  # type: ignore[arg-type]
+        assert local_issues and "owner feeder" in local_issues[0].message
+
+        @dataclass(frozen=True)
+        class CustomZScore(ZScore):
+            limit: float = 2.0
+
+        bad_table = replace(
+            full_contract.schema.tables[0],
+            columns={**full_contract.schema.tables[0].columns, "no_such_column": None},  # type: ignore[dict-item]
+        )
+        bad_contract = replace(
+            full_contract,
+            schema=replace(
+                full_contract.schema,
+                tables=(bad_table, *full_contract.schema.tables[1:]),
+            ),
+        )
+        customer_in = full_contract.batch.inputs["customer"]
+        assert isinstance(customer_in.representation, Fields)
+        custom_contract = replace(
+            full_contract,
+            batch=replace(
+                full_contract.batch,
+                inputs={
+                    **full_contract.batch.inputs,
+                    "customer": Input(
+                        customer_in.source,
+                        replace(
+                            customer_in.representation,
+                            fields=(
+                                Encode("age", CustomZScore()),
+                                *customer_in.representation.fields[1:],
+                            ),
+                        ),
+                        customer_in.layout,
+                    ),
+                },
+            ),
+        )
+        s3_anchors = replace(workload.anchors(), source=Parquet("s3://bucket/anchors.parquet"))
+        in_memory_anchors = replace(
+            workload.anchors(),
+            source=InMemoryRows([{"customer_id": 1, "cutoff": 0, "sample_id": 0, "split": "train"}]),
+        )
+        missing_anchors = replace(
+            workload.anchors(), source=Parquet(str(tmp_path / "does-not-exist-anchors.parquet"))
+        )
+
+        with Runtime(
+            cluster=Cluster.endpoints([control_url]), producers_per_feeder=2, channels=["tcp"]
+        ) as runtime:
+            engine = DiskGraphEngine.from_snapshot(
+                SimpleNamespace(index_path=str(missing_index), id=None),
+                num_threads=4,
+            )
+
+            # 1. api.check() on SSD-less trainer delegates schema & contract checks to owner feeder.
+            assert check(unresolved, None, engine) == ()  # type: ignore[arg-type]
+            assert check(unresolved, None, engine, anchors=workload.anchors()) == ()  # type: ignore[arg-type]
+            assert check(unresolved, None, engine, inference=True) == ()  # type: ignore[arg-type]
+            bad_issues = check(bad_contract, None, engine)
+            assert any("no_such_column" in issue.message for issue in bad_issues)
+            s3_issues = check(unresolved, None, engine, anchors=s3_anchors)  # type: ignore[arg-type]
+            assert "DG-REMOTE-PARQUET" in {issue.code for issue in s3_issues}
+            mem_issues = check(unresolved, None, engine, anchors=in_memory_anchors)  # type: ignore[arg-type]
+            assert {"RUNTIME-IN-MEMORY", "DG-SOURCE-KIND"} <= {issue.code for issue in mem_issues}
+            missing_anchor_issues = check(unresolved, None, engine, anchors=missing_anchors)  # type: ignore[arg-type]
+            assert any(issue.path == "anchors.source.path" for issue in missing_anchor_issues)
+            custom_issues = check(custom_contract, None, engine)
+            assert "RUNTIME-CUSTOM-CODE" in {issue.code for issue in custom_issues}
+            ds_issues = check(
+                unresolved,  # type: ignore[arg-type]
+                Dataset({name: Parquet(f"s3://bucket/{name}.parquet") for name in TABLES}),
+                engine,
+            )
+            assert any(issue.path == "dataset" for issue in ds_issues)
+            s3_ds_issues = check(
+                full_contract,
+                Dataset({name: Parquet(f"s3://bucket/{name}.parquet") for name in TABLES}),
+                DiskGraphEngine(num_threads=4),
+            )
+            assert "DG-REMOTE-PARQUET" in {issue.code for issue in s3_ds_issues}
+            assert not missing_index.exists() and not trainer_empty.exists()
+
+            # 2. api.preview() contract form (positional None & kwarg form) without local index.
+            remote_contract_preview = preview(unresolved, None, engine, sample_requests, seed=7)  # type: ignore[arg-type]
+            assert remote_contract_preview.samples == expected_contract_preview.samples
+            assert remote_contract_preview.encoding_summary == expected_contract_preview.encoding_summary
+            assert_identical(remote_contract_preview.batch, expected_contract_preview.batch)
+            kwarg_preview = preview(unresolved, engine=engine, requests=sample_requests, seed=7)  # type: ignore[arg-type]
+            assert_identical(kwarg_preview.batch, expected_contract_preview.batch)
+            with pytest.raises(ValueError, match="limited to 8"):
+                preview(unresolved, None, engine, sample_requests * 3, seed=7)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="at least one"):
+                preview(unresolved, None, engine, (), seed=7)  # type: ignore[arg-type]
+            assert runtime.feeder_health()[0]["open_plans"] == 0
+
+            # 3-6. Open plan -> materialize -> task preview -> request_batches -> artifact ->
+            #      inference=True -> remote AnchorTable error guards -> share/adopt -> close().
+            with prepare(unresolved, None, engine) as plan:  # type: ignore[arg-type]
+                # Remote AnchorTable refusals raise ValidationError, never raw FileNotFoundError.
+                with pytest.raises(ValidationError) as s3_err:
+                    plan.materialize(s3_anchors, fit_split="train")
+                assert "DG-REMOTE-PARQUET" in {i.code for i in s3_err.value.issues}
+                with pytest.raises(ValidationError) as mem_err:
+                    plan.materialize(in_memory_anchors, fit_split="train")
+                assert "RUNTIME-IN-MEMORY" in {i.code for i in mem_err.value.issues}
+                with pytest.raises(ValidationError) as missing_err:
+                    plan.materialize(missing_anchors, fit_split="train")
+                assert any(i.path == "anchors.source.path" for i in missing_err.value.issues)
+
+                # Simulate cross-host _stage_anchors with a missing local anchor path: must not
+                # raise raw FileNotFoundError, must surface ValidationError from owner feeder.
+                with monkeypatch.context() as mp_ctx:
+                    mp_ctx.setattr("kumo.pytorch.runtime.runtime.here", lambda: "different-trainer-host")
+                    with pytest.raises(ValidationError) as cross_missing_err:
+                        plan.materialize(missing_anchors, fit_split="train")
+                    assert any(
+                        i.path == "anchors.source.path" for i in cross_missing_err.value.issues
+                    )
+
+                task = plan.materialize(workload.anchors(), fit_split="train")
+                assert_identical(
+                    task.preview(sample_requests, seed=7).batch,
+                    expected_gnn_task_preview.batch,
+                )
+                assert_identical(
+                    list(task.request_batches(sample_requests, batch_size=2, seed=7)),
+                    expected_gnn_task_req_batches,
+                )
+
+                # Task.to_artifact() / Artifact.save() / Artifact.load() / save_weights / load_weights.
+                artifact = task.to_artifact()
+                artifact_dir = tmp_path / "saved-artifact"
+                artifact.save(artifact_dir)
+                for filename in ("contract.json", "fitted-state.json", "task.json", "manifest.json"):
+                    content = (artifact_dir / filename).read_text()
+                    assert str(feeder_scratch) not in content, f"unportable feeder path in {filename}"
+                col_stats = (
+                    (artifact.fitted_state.fit.get("inputs") or {})
+                    .get("statistics", {})
+                    .get("col_stats", [])
+                )
+                assert all(not str(entry).startswith("/") for entry in col_stats)
+
+                loaded = Artifact.load(artifact_dir)
+                assert loaded == artifact
+                assert loaded.fitted_state == expected_train_artifact.fitted_state
+
+                weights_path = tmp_path / "model.pt"
+                weights = {"proj.weight": torch.randn(4, 4), "proj.bias": torch.zeros(4)}
+                save_weights(weights_path, weights, loaded.fitted_state)
+                restored_weights = load_weights(weights_path, loaded.fitted_state)
+                assert set(restored_weights) == set(weights)
+                for name in weights:
+                    assert torch.equal(restored_weights[name], weights[name])
+
+                # Plan.materialize(..., inference=True) on non-inference plan with full & inputs-only state.
+                inf_on_train_plan = plan.materialize(
+                    workload.anchors(), fitted=loaded.fitted_state, inference=True
+                )
+                assert inf_on_train_plan.inference
+                assert_identical(
+                    list(
+                        inf_on_train_plan.batches(
+                            split="train", **PASSES["gnn"], output_format="model"
+                        )  # type: ignore[arg-type]
+                    ),
+                    expected_inf_batches,
+                )
+                inf_inputs_only = plan.materialize(
+                    workload.anchors(), fitted=loaded.fitted_state.inputs, inference=True
+                )
+                assert_identical(
+                    list(
+                        inf_inputs_only.batches(
+                            split="train", **PASSES["gnn"], output_format="model"
+                        )  # type: ignore[arg-type]
+                    ),
+                    expected_inf_inputs_only_batches,
+                )
+                with pytest.raises(ValueError, match="input half"):
+                    inf_inputs_only.to_artifact()
+
+                # Plan.materialize(requests, ...) + task.preview() + request_batches() on hosted plan.
+                req_only_task = plan.materialize(
+                    sample_requests, fitted=loaded.fitted_state, inference=True
+                )
+                assert_identical(
+                    req_only_task.preview(sample_requests, seed=7).batch,
+                    expected_gnn_req_preview.batch,
+                )
+                assert_identical(
+                    list(req_only_task.request_batches(sample_requests, batch_size=2, seed=7)),
+                    expected_gnn_req_batches,
+                )
+                with pytest.raises(ValueError, match="AnchorTable"):
+                    req_only_task.batches(split="train", batch_size=2)
+
+                # AnchorTable-materialized task.preview() + task.request_batches() + share/adopt.
+                with prepare(seq_contract, None, engine) as seq_plan:
+                    seq_task = seq_plan.materialize(workload.anchors(), fit_split="train")
+                    remote_seq_preview = preview(seq_task, sample_requests, seed=7)
+                    assert remote_seq_preview.samples == expected_seq_preview.samples
+                    assert remote_seq_preview.encoding_summary == expected_seq_preview.encoding_summary
+                    assert_identical(remote_seq_preview.batch, expected_seq_preview.batch)
+                    assert_identical(
+                        seq_task.preview(sample_requests, seed=7).batch,
+                        expected_seq_preview.batch,
+                    )
+                    assert_identical(
+                        list(seq_task.request_batches(sample_requests, batch_size=2, seed=7)),
+                        expected_seq_req_batches,
+                    )
+
+                    # Runtime.share() / Runtime.adopt() via spawn_ranks on SSD-less ranks.
+                    adopted_results = spawn_ranks(
+                        _ssd_less_adopted_worker,
+                        (sample_requests, str(tmp_path)),
+                        world_size=2,
+                        tasks={"gnn": task, "seq": seq_task},
+                        backend="gloo",
+                        runtime=runtime,
+                    )
+                    for rank, res in enumerate(adopted_results):
+                        assert res["fingerprints"] == dict(task.fingerprints)
+                        assert_identical(res["batches"], expected_ddp_batches[rank])
+                        assert_identical(res["preview"].batch, expected_seq_preview.batch)
+                        assert_identical(res["req_batches"], expected_seq_req_batches)
+                        assert res["artifact_fp"] == artifact.fitted_state.fingerprint
+
+                    # Direct Runtime.attach + Runtime.adopt + close lifecycle.
+                    attached_rt = Runtime.attach(runtime.handle())
+                    try:
+                        adopted_direct = attached_rt.adopt(runtime.share(seq_task))
+                        assert dict(adopted_direct.fingerprints) == dict(seq_task.fingerprints)
+                        assert_identical(
+                            list(
+                                adopted_direct.request_batches(sample_requests, batch_size=2, seed=7)
+                            ),
+                            expected_seq_req_batches,
+                        )
+                        adopted_direct.close()
+                        adopted_direct.close()  # idempotent
+                    finally:
+                        attached_rt.shutdown()
+
+                    seq_inf_task = seq_plan.materialize(
+                        workload.anchors(),
+                        fitted=seq_task.to_artifact().fitted_state,
+                        inference=True,
+                    )
+                    assert_identical(
+                        list(seq_inf_task.request_batches(sample_requests, batch_size=2, seed=7)),
+                        expected_seq_inf_req_batches,
+                    )
+
+                task.close()
+                task.close()  # idempotent
+            plan.close()  # idempotent
+            assert runtime.feeder_health()[0]["open_plans"] == 0
+
+            # prepare(..., inference=True) from loaded Artifact.contract on SSD-less trainer.
+            with prepare(loaded.contract, None, engine, inference=True) as inf_plan:
+                assert inf_plan.inference
+                inf_task = inf_plan.materialize(workload.anchors(), fitted=loaded.fitted_state)
+                actual_inf = list(
+                    inf_task.batches(split="train", **PASSES["gnn"], output_format="model")
+                )  # type: ignore[arg-type]
+                assert all(batch.targets == {} for batch in actual_inf)
+                assert_identical(actual_inf, expected_inf_batches)
+            assert runtime.feeder_health()[0]["open_plans"] == 0
+            assert not missing_index.exists()
+            assert not trainer_empty.exists()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_ssd_less_missing_build_without_store_reports_clear_error(
+    workload: Workload, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6 guard: requesting a build ID absent from a store-less feeder reports a clear
+    missing-build error rather than a misleading cross-root error."""
+    feeder_scratch = tmp_path / "empty-feeder-no-store"
+    feeder_scratch.mkdir()
+    report = tmp_path / "empty-feeder-ready.json"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "kumo.pytorch.feeder",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-root",
+            str(feeder_scratch),
+            "--producers",
+            "1",
+            "--channels",
+            "tcp",
+            "--report",
+            str(report),
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not report.exists():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.1)
+        control_url = json.loads(report.read_text())["control"]
+
+        trainer_empty = tmp_path / "trainer-empty"
+        monkeypatch.setattr(kumo.settings, "_configured", trainer_empty)
+        missing = tmp_path / "absent-nvme" / "indexes" / "nonexistent-build-id-123"
+        with Runtime(cluster=Cluster.endpoints([control_url]), producers_per_feeder=1, channels=["tcp"]):
+            engine = DiskGraphEngine.from_snapshot(
+                SimpleNamespace(index_path=str(missing), id=None), num_threads=2
+            )
+            issues = check(_unresolved_gnn_contract(), None, engine)  # type: ignore[arg-type]
+            assert any("no artifact store configured" in issue.message for issue in issues)
+            with pytest.raises(ValueError, match="no artifact store configured"):
+                prepare(_unresolved_gnn_contract(), None, engine)  # type: ignore[arg-type]
+            assert not trainer_empty.exists()
     finally:
         process.terminate()
         process.wait(timeout=10)
