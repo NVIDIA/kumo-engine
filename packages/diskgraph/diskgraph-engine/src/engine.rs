@@ -14,6 +14,7 @@ use diskgraph_core::time::{convert_trunc, TimeUnit};
 use diskgraph_core::tt_builder::{
     is_seed_task_column, Value, FREQUENCY_COL, SPLIT_COL, WEIGHT_COL,
 };
+use diskgraph_index::io_uring_io::{with_thread_uring_reader, IoMode, ReadReq};
 use diskgraph_index::layout::RelationSegment;
 use diskgraph_index::reader::ShardReader;
 use gxhash::HashMap as GxHashMap;
@@ -603,7 +604,17 @@ impl DiskGraphEngine {
     }
 
     pub fn load(path: &Path, random_seed: Option<u64>, num_threads: Option<usize>) -> Result<Self> {
+        let io_config = diskgraph_index::io_uring_io::IoConfig::from_env()
+            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
+        Self::load_with_io_config(path, random_seed, num_threads, io_config)
+    }
 
+    pub fn load_with_io_config(
+        path: &Path,
+        random_seed: Option<u64>,
+        num_threads: Option<usize>,
+        io_config: diskgraph_index::io_uring_io::IoConfig,
+    ) -> Result<Self> {
         let metadata_path = path.join("index_metadata.json");
         let metadata_bytes = std::fs::read(&metadata_path)
             .map_err(|e| EngineError::Internal(format!("failed to read metadata: {}", e)))?;
@@ -667,10 +678,11 @@ impl DiskGraphEngine {
                 }
                 let shard_dir = node_dir.join(format!("shard-{:05}", i));
                 if shard_dir.exists() {
-                    let reader = ShardReader::open(
+                    let reader = ShardReader::open_with_io_config(
                         &shard_dir,
                         type_layouts.clone(),
                         node_type.has_node_data,
+                        io_config,
                     )
                     .map_err(|e| EngineError::Internal(format!("failed to open shard: {}", e)))?;
 
@@ -2454,6 +2466,40 @@ impl DiskGraphEngine {
         Ok(())
     }
 
+    #[inline]
+    fn shards_feature_uring_config(shards: &[ShardHandle]) -> Option<(usize, bool)> {
+        if shards.is_empty()
+            || !shards.iter().all(|s| {
+                s.reader.has_separate_features()
+                    && s.reader.feature_io_mode() != IoMode::Mmap
+                    && s.reader.features_raw_fd().is_some()
+            })
+        {
+            return None;
+        }
+        let qd = shards[0].reader.io_uring_qd();
+        let direct = shards.iter().any(|s| s.reader.is_features_direct_io());
+        Some((qd, direct))
+    }
+
+    #[inline]
+    fn find_shard_cached(
+        &self,
+        shards: &[ShardHandle],
+        global_id: u64,
+        last_shard_idx: &mut usize,
+    ) -> Result<usize> {
+        if global_id >= shards[*last_shard_idx].min_id
+            && global_id <= shards[*last_shard_idx].max_id
+        {
+            Ok(*last_shard_idx)
+        } else {
+            let idx = self.find_shard(shards, global_id)?;
+            *last_shard_idx = idx;
+            Ok(idx)
+        }
+    }
+
     /// Feature fetching for leaf nodes (current frontier after last hop) in
     /// fused mode. Sampling no longer access edge list for leaf nodes. An
     /// additional access is needed specifically for feature fetching.
@@ -2465,6 +2511,9 @@ impl DiskGraphEngine {
         scratch: &mut RowPackDecodeScratch,
         output: &mut impl OutputHandler,
     ) -> Result<()> {
+        if node_ids.is_empty() {
+            return Ok(());
+        }
         let shards = self
             .readers
             .get(type_id)
@@ -2475,6 +2524,78 @@ impl DiskGraphEngine {
             .get(type_id)
             .and_then(|d| d.as_ref())
             .ok_or_else(|| EngineError::Internal(format!("no decoder for type {}", type_id)))?;
+
+        if let Some((qd, direct)) = Self::shards_feature_uring_config(shards) {
+            let batch_cap = (qd * 16).clamp(512, 4096);
+            let mut last_shard_idx = 0usize;
+            return with_thread_uring_reader(qd, |uring| {
+                let cap = node_ids.len().min(batch_cap);
+                let mut resolved: Vec<(usize, ReadReq)> = Vec::with_capacity(cap);
+                let mut reqs: Vec<ReadReq> = Vec::with_capacity(cap);
+
+                for window in node_ids.chunks(batch_cap) {
+                    resolved.clear();
+                    for (orig_idx, &global_id) in window.iter().enumerate() {
+                        let shard_idx =
+                            self.find_shard_cached(shards, global_id, &mut last_shard_idx)?;
+                        let shard = &shards[shard_idx];
+                        let local_id = global_id - shard.min_id;
+                        let (offset, len) = shard
+                            .reader
+                            .feature_span(local_id)
+                            .map_err(|e| EngineError::DataCorruption(e.to_string()))?
+                            .ok_or_else(|| {
+                                EngineError::DataCorruption(format!(
+                                    "node {} has no split feature span",
+                                    global_id
+                                ))
+                            })?;
+                        let fd = shard.reader.features_raw_fd().ok_or_else(|| {
+                            EngineError::Internal("missing features_fd for io_uring shard".into())
+                        })?;
+                        resolved.push((
+                            shard_idx,
+                            ReadReq {
+                                fd,
+                                offset,
+                                len,
+                                user_idx: orig_idx,
+                            },
+                        ));
+                    }
+
+                    // Sort by (shard_idx, offset) for NVMe locality while preserving user_idx.
+                    if !resolved
+                        .windows(2)
+                        .all(|w| (w[0].0, w[0].1.offset) <= (w[1].0, w[1].1.offset))
+                    {
+                        resolved.sort_unstable_by_key(|&(s, r)| (s, r.offset));
+                    }
+
+                    reqs.clear();
+                    reqs.extend(resolved.iter().map(|&(_, r)| r));
+                    let slices = uring.read_batch(&reqs, direct).map_err(EngineError::Io)?;
+
+                    // Feed decoded slices into RowPack builders in exact original requested order.
+                    for orig_idx in 0..window.len() {
+                        let data = slices.get(orig_idx);
+                        self.accumulate_features_from_data(
+                            type_id,
+                            type_state,
+                            scratch,
+                            decoder,
+                            Some(data),
+                            output,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| match e.downcast::<EngineError>() {
+                Ok(engine_err) => engine_err,
+                Err(other) => EngineError::Internal(other.to_string()),
+            });
+        }
 
         // No shard tracking/sorting for fused fetching to strictly preserve order
         for &global_id in node_ids {
@@ -2505,6 +2626,17 @@ impl DiskGraphEngine {
         col_indices: &[usize],
         decoder: &RowPackDecoder,
     ) -> Result<arrow_array::RecordBatch> {
+        if let Some((qd, direct)) = Self::shards_feature_uring_config(shards) {
+            return self.decode_feature_rows_uring(
+                shards,
+                node_ids,
+                col_indices,
+                decoder,
+                qd,
+                direct,
+            );
+        }
+
         let mut raw_rows = Vec::with_capacity(node_ids.len());
         let mut last_shard_idx = 0;
 
@@ -2534,6 +2666,149 @@ impl DiskGraphEngine {
 
         decoder
             .decode_batch_to_arrow::<&[u8]>(&raw_rows, col_indices)
+            .map_err(|e| EngineError::Internal(format!("decoding failed: {}", e)))
+    }
+
+    fn decode_feature_rows_uring(
+        &self,
+        shards: &[ShardHandle],
+        node_ids: &[u64],
+        col_indices: &[usize],
+        decoder: &RowPackDecoder,
+        qd: usize,
+        direct: bool,
+    ) -> Result<arrow_array::RecordBatch> {
+        let context = decoder.context();
+        for &col_idx in col_indices {
+            if col_idx >= context.columns.len() {
+                return Err(EngineError::Internal(
+                    "decoding failed: column index out of bounds".to_string(),
+                ));
+            }
+        }
+
+        let mut requested_mask = vec![false; context.columns.len()];
+        for &idx in col_indices {
+            requested_mask[idx] = true;
+        }
+
+        let mut decoded_indices = Vec::with_capacity(col_indices.len());
+        let mut builders = Vec::with_capacity(col_indices.len());
+        let mut fields = Vec::with_capacity(col_indices.len());
+        for (idx, col) in context.columns.iter().enumerate() {
+            if !requested_mask[idx] {
+                continue;
+            }
+            let (field, builder) = diskgraph_rowpack::make_arrow_builder(
+                &col.name,
+                col.logical_type,
+                node_ids.len(),
+                decoder.clock(),
+            )
+            .map_err(|e| EngineError::Internal(format!("decoding failed: {}", e)))?;
+            decoded_indices.push(idx);
+            fields.push(field);
+            builders.push(builder);
+        }
+
+        if !node_ids.is_empty() {
+            let batch_cap = (qd * 16).clamp(512, 4096);
+            let mut last_shard_idx = 0usize;
+            let mut scratch = RowPackDecodeScratch::default();
+
+            with_thread_uring_reader(qd, |uring| {
+                let cap = node_ids.len().min(batch_cap);
+                let mut resolved: Vec<(usize, ReadReq)> = Vec::with_capacity(cap);
+                let mut reqs: Vec<ReadReq> = Vec::with_capacity(cap);
+
+                for window in node_ids.chunks(batch_cap) {
+                    resolved.clear();
+                    for (orig_idx, &global_id) in window.iter().enumerate() {
+                        let shard_idx =
+                            self.find_shard_cached(shards, global_id, &mut last_shard_idx)?;
+                        let shard = &shards[shard_idx];
+                        let local_id = global_id - shard.min_id;
+                        let (offset, len) = shard
+                            .reader
+                            .feature_span(local_id)
+                            .map_err(|e| EngineError::DataCorruption(e.to_string()))?
+                            .ok_or_else(|| {
+                                EngineError::DataCorruption(format!(
+                                    "node {} has no feature data",
+                                    global_id
+                                ))
+                            })?;
+                        let fd = shard.reader.features_raw_fd().ok_or_else(|| {
+                            EngineError::Internal("missing features_fd for io_uring shard".into())
+                        })?;
+                        resolved.push((
+                            shard_idx,
+                            ReadReq {
+                                fd,
+                                offset,
+                                len,
+                                user_idx: orig_idx,
+                            },
+                        ));
+                    }
+
+                    if !resolved
+                        .windows(2)
+                        .all(|w| (w[0].0, w[0].1.offset) <= (w[1].0, w[1].1.offset))
+                    {
+                        resolved.sort_unstable_by_key(|&(s, r)| (s, r.offset));
+                    }
+
+                    reqs.clear();
+                    reqs.extend(resolved.iter().map(|&(_, r)| r));
+                    let slices = uring.read_batch(&reqs, direct).map_err(EngineError::Io)?;
+
+                    for orig_idx in 0..window.len() {
+                        let raw = decoder.row_or_null(slices.get(orig_idx));
+                        decoder
+                            .decode_row_to_builders(
+                                raw,
+                                &mut builders,
+                                &requested_mask,
+                                &mut scratch,
+                            )
+                            .map_err(|e| {
+                                EngineError::Internal(format!("decoding failed: {}", e))
+                            })?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| match e.downcast::<EngineError>() {
+                Ok(engine_err) => engine_err,
+                Err(other) => EngineError::Internal(other.to_string()),
+            })?;
+        }
+
+        let arrays: Vec<Arc<dyn arrow_array::Array>> =
+            builders.into_iter().map(|mut b| b.finish()).collect();
+        let schema = arrow_schema::Schema::new(fields);
+        let decoded = arrow_array::RecordBatch::try_new(Arc::new(schema), arrays)
+            .map_err(|e| EngineError::Internal(format!("decoding failed: {}", e)))?;
+
+        if decoded_indices == col_indices {
+            return Ok(decoded);
+        }
+
+        let mut by_context_index = HashMap::with_capacity(decoded_indices.len());
+        for (decoded_pos, context_idx) in decoded_indices.into_iter().enumerate() {
+            by_context_index.insert(context_idx, decoded_pos);
+        }
+        let projection: Vec<usize> = col_indices
+            .iter()
+            .map(|idx| {
+                by_context_index.get(idx).copied().ok_or_else(|| {
+                    EngineError::Internal(format!("decoded projection missing column {}", idx))
+                })
+            })
+            .collect::<Result<_>>()?;
+        decoded
+            .project(&projection)
             .map_err(|e| EngineError::Internal(format!("decoding failed: {}", e)))
     }
 
@@ -2572,6 +2847,12 @@ impl DiskGraphEngine {
         let results: Vec<Result<arrow_array::RecordBatch>> = self.thread_pool.install(|| chunks
             .into_par_iter()
             .map(|chunk_ids| {
+                // Batched io_uring on split shards already sorts ReadReqs by (shard_idx, offset),
+                // coalesces duplicate/same-page reads in the aligned arena, and decodes directly
+                // into Arrow builders in exact chunk_ids order without an extra take() copy.
+                if Self::shards_feature_uring_config(shards).is_some() {
+                    return self.decode_feature_rows(shards, chunk_ids, col_indices, decoder);
+                }
                 // Cache misses and sequential scans already arrive in storage order.
                 // Returning the decoded batch also avoids copying wide list columns via take.
                 if chunk_ids.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -3018,6 +3299,52 @@ impl DiskGraphEngine {
                     .ok_or_else(|| {
                         EngineError::Internal(format!("no decoder for type {}", src_type_id))
                     })?;
+
+                if Self::shards_feature_uring_config(shards).is_some() {
+                    let mut source_feature_ids = Vec::with_capacity(frontier.len());
+                    {
+                        let type_state = state.type_states.get_mut(&src_type_id).unwrap();
+                        let mut cursor = type_state.fused_nodes_read;
+                        for node in &frontier {
+                            if node.local_id >= cursor {
+                                source_feature_ids.push(node.global_id);
+                                cursor = node.local_id + 1;
+                            }
+                        }
+                        type_state.fused_nodes_read = cursor;
+                        let scratch = &mut state.decode_scratch;
+                        self.accumulate_features_from_ids_builder(
+                            src_type_id,
+                            &source_feature_ids,
+                            type_state,
+                            scratch,
+                            output,
+                        )?;
+                    }
+
+                    for node in &frontier {
+                        let shard_idx = self.find_shard(shards, node.global_id)?;
+                        let shard = &shards[shard_idx];
+                        let local_id = node.global_id - shard.min_id;
+                        let segments = shard
+                            .reader
+                            .topology_for_node(local_id)
+                            .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+                        self.process_node_relations(
+                            layer_idx,
+                            src_type_id,
+                            &segments,
+                            node,
+                            layer_spec,
+                            request,
+                            anchors,
+                            state,
+                            output,
+                            cutoff,
+                        )?;
+                    }
+                    continue;
+                }
 
                 for node in &frontier {
                     let shard_idx = self.find_shard(shards, node.global_id)?;

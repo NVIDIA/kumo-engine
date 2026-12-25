@@ -3651,3 +3651,1143 @@ fn walk_two_step_link_table_and_one_step_edge_table_are_bit_exact() {
         }
     }
 }
+
+fn assert_array_ieee754_bit_exact(a: &dyn arrow_array::Array, b: &dyn arrow_array::Array) {
+    use arrow_array::Array;
+    assert_eq!(a.data_type(), b.data_type());
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.null_count(), b.null_count());
+    for r in 0..a.len() {
+        assert_eq!(a.is_null(r), b.is_null(r), "null mismatch at row {r}");
+    }
+    if let Some(fa) = a.as_any().downcast_ref::<arrow_array::Float32Array>() {
+        let fb = b
+            .as_any()
+            .downcast_ref::<arrow_array::Float32Array>()
+            .unwrap();
+        for r in 0..fa.len() {
+            if !fa.is_null(r) {
+                assert_eq!(
+                    fa.value(r).to_bits(),
+                    fb.value(r).to_bits(),
+                    "f32 IEEE-754 bit mismatch at row {r}: {} vs {}",
+                    fa.value(r),
+                    fb.value(r)
+                );
+            }
+        }
+    } else if let Some(fa) = a.as_any().downcast_ref::<arrow_array::Float64Array>() {
+        let fb = b
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        for r in 0..fa.len() {
+            if !fa.is_null(r) {
+                assert_eq!(
+                    fa.value(r).to_bits(),
+                    fb.value(r).to_bits(),
+                    "f64 IEEE-754 bit mismatch at row {r}: {} vs {}",
+                    fa.value(r),
+                    fb.value(r)
+                );
+            }
+        }
+    } else {
+        assert_eq!(a.to_data(), b.to_data());
+    }
+}
+
+fn assert_record_batch_ieee754_bit_exact(
+    a: &arrow_array::RecordBatch,
+    b: &arrow_array::RecordBatch,
+) {
+    assert_eq!(a.schema(), b.schema());
+    assert_eq!(a.num_rows(), b.num_rows());
+    assert_eq!(a.num_columns(), b.num_columns());
+    for c in 0..a.num_columns() {
+        assert_array_ieee754_bit_exact(a.column(c).as_ref(), b.column(c).as_ref());
+    }
+}
+
+fn push_count_varint_test(out: &mut Vec<u8>, val: usize) {
+    if val <= 0x3F {
+        out.push(val as u8);
+    } else if val <= 0x3FFF {
+        out.push(0x40 | (((val >> 8) & 0x3F) as u8));
+        out.push((val & 0xFF) as u8);
+    } else if val <= 0x3F_FFFF {
+        out.push(0x80 | (((val >> 16) & 0x3F) as u8));
+        out.push(((val >> 8) & 0xFF) as u8);
+        out.push((val & 0xFF) as u8);
+    } else {
+        out.push(0xC0 | (((val >> 24) & 0x3F) as u8));
+        out.push(((val >> 16) & 0xFF) as u8);
+        out.push(((val >> 8) & 0xFF) as u8);
+        out.push((val & 0xFF) as u8);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_shard_with_u32_deltas(
+    dir: &std::path::Path,
+    relations_per_node: &[Vec<Vec<(u64, u64)>>],
+    dst_bits: u8,
+    key_bits_per_rel: &[Option<u8>],
+    node_data: &[&[u8]],
+    split: bool,
+    io_cfg: diskgraph_index::io_uring_io::IoConfig,
+) -> ShardReader {
+    use diskgraph_index::layout::{
+        DELTA_CHUNK, FEATURES_FILENAME, FEATURE_OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
+    };
+    use std::io::Write;
+
+    let dst_mask = if dst_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << dst_bits) - 1
+    };
+    let layouts: Vec<RelationLayout> = key_bits_per_rel
+        .iter()
+        .enumerate()
+        .map(|(rel_id, &kb)| {
+            let total_bits = dst_bits as usize + kb.unwrap_or(0) as usize;
+            let entry_bytes = total_bits.div_ceil(8);
+            RelationLayout {
+                relation_id: rel_id as u16,
+                dst_bits,
+                dest_sort_key_bits: kb,
+                entry_bytes,
+                dst_mask,
+                dest_sort_key_mask: kb.map(|b| {
+                    if b == 64 {
+                        u64::MAX
+                    } else {
+                        u64::MAX >> (64 - b)
+                    }
+                }),
+            }
+        })
+        .collect();
+
+    assert_eq!(relations_per_node.len(), node_data.len());
+    let mut edges_file = File::create(dir.join(EDGES_FILENAME)).unwrap();
+    let mut features_file = split.then(|| File::create(dir.join(FEATURES_FILENAME)).unwrap());
+    let mut edge_offsets = vec![0u64];
+    let mut feature_offsets = vec![0u64];
+
+    for (node_rels, row_bytes) in relations_per_node.iter().zip(node_data) {
+        assert_eq!(node_rels.len(), layouts.len());
+        let mut blob = Vec::new();
+        let all_empty = node_rels.iter().all(Vec::is_empty);
+        if !(split && all_empty) {
+            for entries in node_rels {
+                push_count_varint_test(&mut blob, entries.len());
+            }
+            if !split {
+                blob.extend_from_slice(&(row_bytes.len() as u16).to_le_bytes());
+            }
+            for (entries, layout) in node_rels.iter().zip(&layouts) {
+                for &(dst, sort_key) in entries {
+                    let packed = (dst as u128) | ((sort_key as u128) << (dst_bits as u32));
+                    blob.extend_from_slice(&packed.to_le_bytes()[..layout.entry_bytes]);
+                }
+            }
+            if !split {
+                blob.extend_from_slice(row_bytes);
+            }
+        }
+        if let Some(f) = features_file.as_mut() {
+            f.write_all(row_bytes).unwrap();
+            feature_offsets.push(feature_offsets.last().unwrap() + row_bytes.len() as u64);
+        }
+        edges_file.write_all(&blob).unwrap();
+        edge_offsets.push(edge_offsets.last().unwrap() + blob.len() as u64);
+    }
+    edges_file.sync_all().unwrap();
+    if let Some(f) = features_file {
+        f.sync_all().unwrap();
+    }
+
+    let num_nodes = relations_per_node.len() as u64;
+    let mut header = OffsetFileHeader::new(num_nodes, num_nodes + 1);
+    header.delta_bytes = 4;
+    if split {
+        header.version = SPLIT_LAYOUT_VERSION;
+        header.node_data_len_bytes = 0;
+    }
+    let encode_u32_chunks = |positions: &[u64], out: &mut Vec<u8>| {
+        for chunk in positions.chunks(DELTA_CHUNK) {
+            out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            out.extend_from_slice(&chunk[0].to_le_bytes());
+            for w in chunk.windows(2) {
+                out.extend_from_slice(&((w[1] - w[0]) as u32).to_le_bytes());
+            }
+        }
+    };
+    let mut topo_bytes = bincode::serialize(&header).unwrap();
+    encode_u32_chunks(&edge_offsets, &mut topo_bytes);
+    std::fs::write(dir.join(OFFSETS_FILENAME), topo_bytes).unwrap();
+    if split {
+        let mut feat_bytes = Vec::new();
+        encode_u32_chunks(&feature_offsets, &mut feat_bytes);
+        std::fs::write(dir.join(FEATURE_OFFSETS_FILENAME), feat_bytes).unwrap();
+    }
+    ShardReader::open_with_io_config(dir, Arc::new(layouts), true, io_cfg).unwrap()
+}
+
+#[test]
+fn feature_gather_io_uring_and_direct_io_uring_ieee754_bit_exact_parity() {
+    use diskgraph_index::io_uring_io::{evict_file_cache, file_resident_pages, IoConfig, IoMode};
+    use diskgraph_index::layout::FEATURES_FILENAME;
+    use diskgraph_rowpack::{
+        IngestedType, RowPackColumn, RowPackConfig, RowPackContextBuilder, RowPackDecoder,
+        RowPackEncoder, RowPackScratch, ValueRef,
+    };
+
+    let cols = vec![
+        RowPackColumn {
+            name: "id_tag".into(),
+            logical_type: IngestedType::Int64,
+            fixed_len: None,
+            precision: None,
+            scale: None,
+        },
+        RowPackColumn {
+            name: "score_f32".into(),
+            logical_type: IngestedType::Float32,
+            fixed_len: None,
+            precision: None,
+            scale: None,
+        },
+        RowPackColumn {
+            name: "metric_f64".into(),
+            logical_type: IngestedType::Float64,
+            fixed_len: None,
+            precision: None,
+            scale: None,
+        },
+        RowPackColumn {
+            name: "payload_text".into(),
+            logical_type: IngestedType::String,
+            fixed_len: None,
+            precision: None,
+            scale: None,
+        },
+        RowPackColumn {
+            name: "WEIGHT".into(),
+            logical_type: IngestedType::Float64,
+            fixed_len: None,
+            precision: None,
+            scale: None,
+        },
+    ];
+
+    let num_shards = 3usize;
+    let per_shard = 96usize;
+    let total_nodes = num_shards * per_shard;
+
+    type TestRow = (
+        Option<i64>,
+        Option<f32>,
+        Option<f64>,
+        Option<String>,
+        Option<f64>,
+    );
+    // Craft rows including: negative zero (-0.0), subnormal f32/f64, all-null 0-byte rows,
+    // >4 KiB strings forcing records across 4096-byte page boundaries, and unaligned EOF-tail rows.
+    let make_values = |g: usize| -> TestRow {
+        if g % 29 == 7 {
+            return (None, None, None, None, None);
+        }
+        let f32_val = match g % 7 {
+            0 => -0.0f32,
+            1 => 0.0f32,
+            2 => f32::from_bits(1), // smallest positive subnormal
+            3 => f32::from_bits(0x8000_0001), // negative subnormal
+            4 => -std::f32::consts::PI * (g as f32 + 0.125),
+            _ => (g as f32) * 1.000_976_6 + 1e-6,
+        };
+        let f64_val = match g % 5 {
+            0 => -0.0f64,
+            1 => f64::from_bits(1),
+            _ => (g as f64) * -0.333_333_333_333_333_3 + 1e-12,
+        };
+        let text_len = if g % 31 == 11 {
+            // >4.5 KiB record crossing at least one 4 KiB page boundary!
+            4_613
+        } else if (g + 1).is_multiple_of(per_shard) {
+            // Exact shard EOF-tail record with odd byte length!
+            337
+        } else {
+            (g * 19) % 113 + 5
+        };
+        let text: String = (0..text_len)
+            .map(|k| (b'a' + ((g + k * 7) % 26) as u8) as char)
+            .collect();
+        let weight = Some((g as f64) * 0.25 + 0.5);
+        (
+            Some(g as i64 * 1001 - 500),
+            (!g.is_multiple_of(13)).then_some(f32_val),
+            Some(f64_val),
+            (!g.is_multiple_of(17)).then_some(text),
+            weight,
+        )
+    };
+
+    let raw_rows_typed: Vec<_> = (0..total_nodes).map(make_values).collect();
+    let mut ctx_builder = RowPackContextBuilder::new(cols, RowPackConfig::default());
+    for (i64_v, f32_v, f64_v, str_v, w_v) in &raw_rows_typed {
+        let refs = [
+            i64_v.map_or(ValueRef::Null, ValueRef::Int64),
+            f32_v.map_or(ValueRef::Null, ValueRef::Float32),
+            f64_v.map_or(ValueRef::Null, ValueRef::Float64),
+            str_v
+                .as_deref()
+                .map_or(ValueRef::Null, ValueRef::String),
+            w_v.map_or(ValueRef::Null, ValueRef::Float64),
+        ];
+        ctx_builder.observe_row(&refs).unwrap();
+    }
+    let ctx = ctx_builder.finish().unwrap();
+    let encoder = RowPackEncoder::new(ctx.clone()).unwrap();
+    let mut scratch = RowPackScratch::new(&ctx);
+    let encoded_rows: Vec<Vec<u8>> = raw_rows_typed
+        .iter()
+        .map(|(i64_v, f32_v, f64_v, str_v, w_v)| {
+            if i64_v.is_none()
+                && f32_v.is_none()
+                && f64_v.is_none()
+                && str_v.is_none()
+                && w_v.is_none()
+            {
+                return Vec::new();
+            }
+            let refs = [
+                i64_v.map_or(ValueRef::Null, ValueRef::Int64),
+                f32_v.map_or(ValueRef::Null, ValueRef::Float32),
+                f64_v.map_or(ValueRef::Null, ValueRef::Float64),
+                str_v
+                    .as_deref()
+                    .map_or(ValueRef::Null, ValueRef::String),
+                w_v.map_or(ValueRef::Null, ValueRef::Float64),
+            ];
+            let mut buf = Vec::new();
+            encoder.encode_row_into(&refs, &mut buf, &mut scratch).unwrap();
+            buf
+        })
+        .collect();
+
+    // Build 3 shard directories once on disk, then open independent engines under each IoConfig.
+    let shard_dirs: Vec<TempDir> = (0..num_shards).map(|_| TempDir::new().unwrap()).collect();
+    for (s, shard_dir) in shard_dirs.iter().enumerate() {
+        let base = s * per_shard;
+        let mut rels = vec![vec![Vec::new()]; per_shard];
+        for (local, node_rels) in rels.iter_mut().enumerate() {
+            let g = base + local;
+            let deg = (g % 5) + 1;
+            for d in 0..deg {
+                let dst = ((g * 7 + d * 13 + 1) % total_nodes) as u64;
+                node_rels[0].push((dst, 0));
+            }
+        }
+        let slice_refs: Vec<&[u8]> = encoded_rows[base..base + per_shard]
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let _ = write_shard_with_u32_deltas(
+            shard_dir.path(),
+            &rels,
+            16,
+            &[None],
+            &slice_refs,
+            true,
+            IoConfig::mmap_default(),
+        );
+    }
+
+    let open_engine = |io_cfg: IoConfig| -> DiskGraphEngine {
+        let layouts = Arc::new(vec![RelationLayout {
+            relation_id: 0,
+            dst_bits: 16,
+            dest_sort_key_bits: None,
+            entry_bytes: 2,
+            dst_mask: 0xFFFF,
+            dest_sort_key_mask: None,
+        }]);
+        let handles: Vec<ShardHandle> = (0..num_shards)
+            .map(|s| {
+                let reader = ShardReader::open_with_io_config(
+                    shard_dirs[s].path(),
+                    layouts.clone(),
+                    true,
+                    io_cfg,
+                )
+                .unwrap();
+                ShardHandle {
+                    reader: Arc::new(reader),
+                    min_id: (s * per_shard) as u64,
+                    max_id: ((s + 1) * per_shard - 1) as u64,
+                }
+            })
+            .collect();
+        let decoders = HashMap::from([(
+            "Item".to_string(),
+            RowPackDecoder::new(ctx.clone()).unwrap(),
+        )]);
+        DiskGraphEngine::new(
+            [("Item".to_string(), handles)].into(),
+            [(0, ("Links".to_string(), "Item".to_string(), "Item".to_string()))].into(),
+            HashMap::new(),
+            decoders,
+            None,
+            diskgraph_core::time::TimeUnit::Nanoseconds,
+            Some(42),
+            Some(4),
+        )
+    };
+
+    let engine_mmap = open_engine(IoConfig::mmap_default());
+    let item_tid = engine_mmap.node_type_to_id["Item"];
+
+    // Query sets:
+    // 1) Strictly ascending across all 3 shards (fast storage-order path).
+    let ascending_ids: Vec<u64> = (0..total_nodes as u64).step_by(2).collect();
+    // 2) Shuffled multi-shard IDs with duplicates, 0-byte rows, cross-4K rows, and EOF-tail rows.
+    let mut shuffled_dup_ids: Vec<u64> = vec![
+        95, 191, 287, // shard EOF tails
+        11, 42, 73, 104, 135, 166, 197, 228, 259, // cross-4K rows
+        7, 36, 65, 94, 123, // 0-byte null rows
+        95, 11, 287, 7, 197, // exact duplicates
+    ];
+    for i in 0..180u64 {
+        shuffled_dup_ids.push((i * 73 + 19) % (total_nodes as u64));
+    }
+    let projected_cols = vec![
+        "payload_text".to_string(),
+        "score_f32".to_string(),
+        "metric_f64".to_string(),
+    ];
+
+    let capture_all = |engine: &DiskGraphEngine| {
+        let mut out_asc = MockOutput {
+            edges: vec![],
+            feature_batches: vec![],
+            schema: None,
+            fused_batches: vec![],
+        };
+        engine
+            .fetch_features_for_type(item_tid, &ascending_ids, &[], &mut out_asc)
+            .unwrap();
+
+        let mut out_shuf = MockOutput {
+            edges: vec![],
+            feature_batches: vec![],
+            schema: None,
+            fused_batches: vec![],
+        };
+        engine
+            .fetch_features_for_type(item_tid, &shuffled_dup_ids, &[], &mut out_shuf)
+            .unwrap();
+
+        let mut out_proj = MockOutput {
+            edges: vec![],
+            feature_batches: vec![],
+            schema: None,
+            fused_batches: vec![],
+        };
+        engine
+            .fetch_features_for_type(item_tid, &shuffled_dup_ids, &projected_cols, &mut out_proj)
+            .unwrap();
+
+        let mut out_star = MockOutput {
+            edges: vec![],
+            feature_batches: vec![],
+            schema: None,
+            fused_batches: vec![],
+        };
+        engine
+            .fetch_features_for_type(
+                item_tid,
+                &shuffled_dup_ids,
+                &["*".to_string()],
+                &mut out_star,
+            )
+            .unwrap();
+        let seed_full = out_star.feature_batches.remove(0);
+
+        // Fused 2-hop sampling (exercises process_layer source gather + leaf builder gather).
+        let req = BatchSamplingRequest {
+            dataset_id: DatasetId::nil(),
+            seed_nodes: [("Item".to_string(), shuffled_dup_ids[..48].to_vec())].into(),
+            seed_timestamps: None,
+            seed_timestamp_unit: diskgraph_core::time::TimeUnit::Nanoseconds,
+            plan: SamplingPlan {
+                layers: vec![
+                    LayerSpec {
+                        walks: vec![],
+                        fanouts: [(
+                            "Links".to_string(),
+                            FanoutSpec {
+                                fanout: 4,
+                                mode: SamplingMode::Uniform,
+                                absent_key_policy: AbsentKeyPolicy::UniformFallback,
+                            },
+                        )]
+                        .into(),
+                        default_fanout: None,
+                    },
+                    LayerSpec {
+                        walks: vec![],
+                        fanouts: [(
+                            "Links".to_string(),
+                            FanoutSpec {
+                                fanout: 3,
+                                mode: SamplingMode::Uniform,
+                                absent_key_policy: AbsentKeyPolicy::UniformFallback,
+                            },
+                        )]
+                        .into(),
+                        default_fanout: None,
+                    },
+                ],
+            },
+            flags: SamplingFlags {
+                replace: false,
+                directed: true,
+                disjoint: false,
+                return_edge_id: false,
+                adaptive: false,
+                fused_feature_fetching: true,
+                swap_edge_direction: false,
+            },
+        };
+        let mut state = SamplingState::new();
+        let mut out_fused = MockOutput {
+            edges: vec![],
+            feature_batches: vec![],
+            schema: None,
+            fused_batches: vec![],
+        };
+        engine.sample(&req, &mut state, &mut out_fused).unwrap();
+
+        (
+            out_asc.feature_batches.remove(0),
+            out_shuf.feature_batches.remove(0),
+            out_proj.feature_batches.remove(0),
+            seed_full,
+            out_fused.fused_batches,
+            out_fused.edges,
+        )
+    };
+
+    let baseline = capture_all(&engine_mmap);
+    // Drop the mmap baseline engine so its active PTEs do not pin pages across POSIX_FADV_DONTNEED.
+    drop(engine_mmap);
+
+    for (feature_io, qd) in [
+        (IoMode::IoUring, 8),
+        (IoMode::IoUring, 64),
+        (IoMode::DirectIoUring, 8),
+        (IoMode::DirectIoUring, 64),
+    ] {
+        let engine_test = open_engine(IoConfig {
+            feature_io,
+            walk_io: IoMode::Mmap,
+            qd,
+        });
+        if feature_io == IoMode::DirectIoUring {
+            for (s, shard_dir) in shard_dirs.iter().enumerate() {
+                let p = shard_dir.path().join(FEATURES_FILENAME);
+                evict_file_cache(&p).unwrap();
+                #[cfg(target_os = "linux")]
+                if engine_test.readers[item_tid][s].reader.is_features_direct_io() {
+                    let (res_before, _) = file_resident_pages(&p).unwrap();
+                    assert_eq!(res_before, 0, "expected cold features.bin before DirectIoUring");
+                }
+            }
+        }
+
+        let got = capture_all(&engine_test);
+        assert_record_batch_ieee754_bit_exact(&baseline.0, &got.0);
+        assert_record_batch_ieee754_bit_exact(&baseline.1, &got.1);
+        assert_record_batch_ieee754_bit_exact(&baseline.2, &got.2);
+        assert_record_batch_ieee754_bit_exact(&baseline.3, &got.3);
+        assert_eq!(baseline.4.len(), got.4.len());
+        for ((tid_a, ba), (tid_b, bb)) in baseline.4.iter().zip(&got.4) {
+            assert_eq!(tid_a, tid_b);
+            assert_record_batch_ieee754_bit_exact(ba, bb);
+        }
+        assert_eq!(baseline.5, got.5);
+
+        #[cfg(target_os = "linux")]
+        if feature_io == IoMode::DirectIoUring {
+            let all_direct = engine_test.readers[item_tid]
+                .iter()
+                .all(|h| h.reader.is_features_direct_io());
+            if all_direct {
+                for (s, shard_dir) in shard_dirs.iter().enumerate() {
+                    let (res, total) =
+                        file_resident_pages(&shard_dir.path().join(FEATURES_FILENAME)).unwrap();
+                    assert!(total > 0);
+                    assert_eq!(
+                        res, 0,
+                        "shard {s} features.bin had {res}/{total} cached pages after DirectIoUring"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_root_walk_io_uring_and_direct_io_uring_ieee754_bit_exact_parity() {
+    use diskgraph_core::sortkey::{SortKeyDecoder, SortKeyEncoder};
+    use diskgraph_core::time::TimeUnit::Nanoseconds;
+    use diskgraph_index::io_uring_io::{evict_file_cache, file_resident_pages, IoConfig, IoMode};
+    use diskgraph_rowpack::{
+        IngestedType, RowPackColumn, RowPackConfig, RowPackContextBuilder, RowPackDecoder,
+        RowPackEncoder, RowPackScratch, ValueRef,
+    };
+
+    let num_prod_shards = 2usize;
+    let prod_per_shard = 96usize;
+    let total_prods = num_prod_shards * prod_per_shard; // 192 products
+
+    let mut edge_key_meta = temporal_sortkey_meta();
+    {
+        let ts = edge_key_meta.timestamp.as_mut().unwrap();
+        ts.table = "copurchase".into();
+        ts.column = "at".into();
+        ts.encoding.step = 1;
+    }
+    let mut prod_key_meta = temporal_sortkey_meta();
+    {
+        let ts = prod_key_meta.timestamp.as_mut().unwrap();
+        ts.table = "Product".into();
+        ts.column = "created_at".into();
+        ts.encoding.step = 1;
+    }
+    let edge_enc = SortKeyEncoder::new(&edge_key_meta);
+    let prod_enc = SortKeyEncoder::new(&prod_key_meta);
+
+    let make_ts_rows = |col_name: &str, times: &[i64]| {
+        let cols = vec![RowPackColumn {
+            name: col_name.into(),
+            logical_type: IngestedType::Timestamp,
+            fixed_len: None,
+            precision: None,
+            scale: None,
+        }];
+        let mut builder = RowPackContextBuilder::new(cols, RowPackConfig::default());
+        for &t in times {
+            builder.observe_row(&[ValueRef::Timestamp(t)]).unwrap();
+        }
+        let ctx = builder.finish().unwrap();
+        let encoder = RowPackEncoder::new(ctx.clone()).unwrap();
+        let mut scratch = RowPackScratch::new(&ctx);
+        let rows: Vec<Vec<u8>> = times
+            .iter()
+            .map(|&t| {
+                let mut buf = Vec::new();
+                encoder
+                    .encode_row_into(&[ValueRef::Timestamp(t)], &mut buf, &mut scratch)
+                    .unwrap();
+                buf
+            })
+            .collect();
+        (ctx, rows)
+    };
+
+    // Deterministic product creation timestamps (including future nodes that gate visibility).
+    let prod_times: Vec<i64> = (0..total_prods)
+        .map(|p| ((p * 7) % 45 + 1) as i64)
+        .collect();
+    let (prod_ctx, prod_rows) = make_ts_rows("created_at", &prod_times);
+
+    // Construct a graph with:
+    // - High-degree hub nodes (nodes 0 and 97 each have >700 incident edges -> >4.2 KiB packed
+    //   segment crossing 4096-byte page boundaries in edges.bin!)
+    // - Isolated 0-edge sink nodes (every node where p % 19 == 18)
+    // - Non-4K-aligned EOF-tail records on shard ends (nodes 95 and 191)
+    let mut link_rows: Vec<(usize, usize, i64)> = Vec::new();
+    for step in 0..720usize {
+        let dst0 = (step % (total_prods - 1)) + 1;
+        if dst0 % 19 != 18 {
+            link_rows.push((0, dst0, ((step % 50) + 5) as i64));
+        }
+        let dst1 = (step * 3 + 5) % total_prods;
+        if dst1 != 97 && dst1 % 19 != 18 {
+            link_rows.push((97, dst1, ((step % 50) + 5) as i64));
+        }
+    }
+    for src in 1..total_prods {
+        if src == 97 || src % 19 == 18 {
+            continue;
+        }
+        let deg = if src == 95 || src == 191 {
+            7 // odd EOF-tail adjacency record
+        } else {
+            (src % 9) + 2
+        };
+        for k in 0..deg {
+            let mut dst = (src * 13 + k * 29 + 3) % total_prods;
+            if dst % 19 == 18 {
+                dst = (dst + 1) % total_prods;
+            }
+            let at = ((src * 3 + k * 11) % 55 + 2) as i64;
+            link_rows.push((src, dst, at));
+        }
+    }
+
+    let link_times: Vec<i64> = link_rows.iter().map(|r| r.2).collect();
+    let (link_ctx, link_row_bytes) = make_ts_rows("at", &link_times);
+    let empty_prod_rows: Vec<&[u8]> = vec![&[][..]; total_prods];
+    let prod_row_slices: Vec<&[u8]> = prod_rows.iter().map(Vec::as_slice).collect();
+    let link_row_slices: Vec<&[u8]> = link_row_bytes.iter().map(Vec::as_slice).collect();
+
+    // 160 seed roots across multiple waves (W = 32..64), including hubs, sinks, EOF tails, and duplicates.
+    let mut seeds = Vec::with_capacity(160);
+    let mut cutoffs = Vec::with_capacity(160);
+    for idx in 0..160usize {
+        let root = match idx % 8 {
+            0 => 0,             // hub in shard 0 (>4 KiB record)
+            1 => 97,            // hub in shard 1 (>4 KiB record)
+            2 => 18,            // 0-edge sink
+            3 => 95,            // shard 0 EOF tail
+            4 => 191,           // shard 1 EOF tail
+            _ => (idx * 11 + 3) % total_prods,
+        };
+        seeds.push(root as u64);
+        cutoffs.push(((idx * 9) % 60 + 4) as i64);
+    }
+
+    for split in [false, true] {
+        for temporal_products in [false, true] {
+            let clocks: HashMap<String, String> = if temporal_products {
+                [
+                    ("copurchase".into(), "at".into()),
+                    ("Product".into(), "created_at".into()),
+                ]
+                .into()
+            } else {
+                [("copurchase".into(), "at".into())].into()
+            };
+            let prod_slices = if temporal_products {
+                &prod_row_slices
+            } else {
+                &empty_prod_rows
+            };
+
+            // --- Part 1: 1-step EdgeTableSpec lowered walk (2 Product shards, dst_bits=16, key_bits=16) ---
+            let mut prod_one_step = vec![vec![Vec::new(), Vec::new()]; total_prods];
+            for &(src, dst, at) in &link_rows {
+                let ek = edge_enc.encode_upper(at);
+                prod_one_step[src][0].push((dst as u64, ek));
+                prod_one_step[dst][1].push((src as u64, ek));
+            }
+            for node_rels in &mut prod_one_step {
+                for rel in node_rels {
+                    rel.sort_by_key(|&(_, k)| k);
+                }
+            }
+
+            let dirs_1step: Vec<TempDir> =
+                (0..num_prod_shards).map(|_| TempDir::new().unwrap()).collect();
+            for (s, dir_1step) in dirs_1step.iter().enumerate() {
+                let base = s * prod_per_shard;
+                let _ = write_shard_with_u32_deltas(
+                    dir_1step.path(),
+                    &prod_one_step[base..base + prod_per_shard],
+                    16,
+                    &[Some(16), Some(16)],
+                    &prod_slices[base..base + prod_per_shard],
+                    split,
+                    IoConfig::mmap_default(),
+                );
+            }
+
+            let open_1step = |io_cfg: IoConfig, threads: usize| -> DiskGraphEngine {
+                let layouts = Arc::new(vec![
+                    RelationLayout {
+                        relation_id: 0,
+                        dst_bits: 16,
+                        dest_sort_key_bits: Some(16),
+                        entry_bytes: 4,
+                        dst_mask: 0xFFFF,
+                        dest_sort_key_mask: Some(0xFFFF),
+                    },
+                    RelationLayout {
+                        relation_id: 1,
+                        dst_bits: 16,
+                        dest_sort_key_bits: Some(16),
+                        entry_bytes: 4,
+                        dst_mask: 0xFFFF,
+                        dest_sort_key_mask: Some(0xFFFF),
+                    },
+                ]);
+                let handles: Vec<ShardHandle> = (0..num_prod_shards)
+                    .map(|s| {
+                        let reader = ShardReader::open_with_io_config(
+                            dirs_1step[s].path(),
+                            layouts.clone(),
+                            true,
+                            io_cfg,
+                        )
+                        .unwrap();
+                        ShardHandle {
+                            reader: Arc::new(reader),
+                            min_id: (s * prod_per_shard) as u64,
+                            max_id: ((s + 1) * prod_per_shard - 1) as u64,
+                        }
+                    })
+                    .collect();
+                let mut node_decoders = HashMap::new();
+                if temporal_products {
+                    node_decoders.insert(
+                        "Product".into(),
+                        RowPackDecoder::new(prod_ctx.clone())
+                            .unwrap()
+                            .with_clock(Nanoseconds),
+                    );
+                }
+                let mut eng = DiskGraphEngine::new(
+                    [("Product".into(), handles)].into(),
+                    [
+                        (
+                            0,
+                            (
+                                "edge_copurchase_src_to_dst".into(),
+                                "Product".into(),
+                                "Product".into(),
+                            ),
+                        ),
+                        (
+                            1,
+                            (
+                                "edge_copurchase_dst_to_src".into(),
+                                "Product".into(),
+                                "Product".into(),
+                            ),
+                        ),
+                    ]
+                    .into(),
+                    [
+                        (0, SortKeyDecoder::new(&edge_key_meta)),
+                        (1, SortKeyDecoder::new(&edge_key_meta)),
+                    ]
+                    .into(),
+                    node_decoders,
+                    Some([(0, 1), (1, 0)].into()),
+                    Nanoseconds,
+                    Some(19),
+                    Some(threads),
+                );
+                eng.walk_sort_keys = vec![Some(edge_key_meta.clone()), Some(edge_key_meta.clone())];
+                eng
+            };
+
+            // --- Part 2: 2-step link-table walk ---
+            let mut prod_two_step = vec![vec![Vec::new(), Vec::new()]; total_prods];
+            let mut cp_two_step = vec![vec![Vec::new(), Vec::new()]; link_rows.len()];
+            for (link_id, &(src, dst, at)) in link_rows.iter().enumerate() {
+                let ek = edge_enc.encode_upper(at);
+                prod_two_step[src][0].push((link_id as u64, ek));
+                prod_two_step[dst][1].push((link_id as u64, ek));
+                let sk = if temporal_products {
+                    prod_enc.encode_upper(prod_times[src])
+                } else {
+                    0
+                };
+                let dk = if temporal_products {
+                    prod_enc.encode_upper(prod_times[dst])
+                } else {
+                    0
+                };
+                cp_two_step[link_id][0].push((src as u64, sk));
+                cp_two_step[link_id][1].push((dst as u64, dk));
+            }
+            for node_rels in &mut prod_two_step {
+                for rel in node_rels {
+                    rel.sort_by_key(|&(_, k)| k);
+                }
+            }
+
+            let dirs_2step_p: Vec<TempDir> =
+                (0..num_prod_shards).map(|_| TempDir::new().unwrap()).collect();
+            for (s, dir_2step_p) in dirs_2step_p.iter().enumerate() {
+                let base = s * prod_per_shard;
+                let _ = write_shard_with_u32_deltas(
+                    dir_2step_p.path(),
+                    &prod_two_step[base..base + prod_per_shard],
+                    16,
+                    &[Some(16), Some(16)],
+                    &prod_slices[base..base + prod_per_shard],
+                    split,
+                    IoConfig::mmap_default(),
+                );
+            }
+            let dir_2step_c = TempDir::new().unwrap();
+            let _ = write_shard_with_u32_deltas(
+                dir_2step_c.path(),
+                &cp_two_step,
+                16,
+                &[
+                    temporal_products.then_some(16),
+                    temporal_products.then_some(16),
+                ],
+                &link_row_slices,
+                split,
+                IoConfig::mmap_default(),
+            );
+
+            let open_2step = |io_cfg: IoConfig, threads: usize| -> DiskGraphEngine {
+                let p_layouts = Arc::new(vec![
+                    RelationLayout {
+                        relation_id: 0,
+                        dst_bits: 16,
+                        dest_sort_key_bits: Some(16),
+                        entry_bytes: 4,
+                        dst_mask: 0xFFFF,
+                        dest_sort_key_mask: Some(0xFFFF),
+                    },
+                    RelationLayout {
+                        relation_id: 1,
+                        dst_bits: 16,
+                        dest_sort_key_bits: Some(16),
+                        entry_bytes: 4,
+                        dst_mask: 0xFFFF,
+                        dest_sort_key_mask: Some(0xFFFF),
+                    },
+                ]);
+                let cp_entry_bytes = if temporal_products { 4 } else { 2 };
+                let cp_key_mask = temporal_products.then_some(0xFFFF);
+                let cp_layouts = Arc::new(vec![
+                    RelationLayout {
+                        relation_id: 0,
+                        dst_bits: 16,
+                        dest_sort_key_bits: temporal_products.then_some(16),
+                        entry_bytes: cp_entry_bytes,
+                        dst_mask: 0xFFFF,
+                        dest_sort_key_mask: cp_key_mask,
+                    },
+                    RelationLayout {
+                        relation_id: 1,
+                        dst_bits: 16,
+                        dest_sort_key_bits: temporal_products.then_some(16),
+                        entry_bytes: cp_entry_bytes,
+                        dst_mask: 0xFFFF,
+                        dest_sort_key_mask: cp_key_mask,
+                    },
+                ]);
+                let p_handles: Vec<ShardHandle> = (0..num_prod_shards)
+                    .map(|s| {
+                        let reader = ShardReader::open_with_io_config(
+                            dirs_2step_p[s].path(),
+                            p_layouts.clone(),
+                            true,
+                            io_cfg,
+                        )
+                        .unwrap();
+                        ShardHandle {
+                            reader: Arc::new(reader),
+                            min_id: (s * prod_per_shard) as u64,
+                            max_id: ((s + 1) * prod_per_shard - 1) as u64,
+                        }
+                    })
+                    .collect();
+                let cp_reader = ShardReader::open_with_io_config(
+                    dir_2step_c.path(),
+                    cp_layouts,
+                    true,
+                    io_cfg,
+                )
+                .unwrap();
+                let mut decoders = HashMap::from([
+                    (0, SortKeyDecoder::new(&edge_key_meta)),
+                    (1, SortKeyDecoder::new(&edge_key_meta)),
+                ]);
+                let mut node_decoders = HashMap::from([(
+                    "copurchase".into(),
+                    RowPackDecoder::new(link_ctx.clone())
+                        .unwrap()
+                        .with_clock(Nanoseconds),
+                )]);
+                if temporal_products {
+                    decoders.insert(2, SortKeyDecoder::new(&prod_key_meta));
+                    decoders.insert(3, SortKeyDecoder::new(&prod_key_meta));
+                    node_decoders.insert(
+                        "Product".into(),
+                        RowPackDecoder::new(prod_ctx.clone())
+                            .unwrap()
+                            .with_clock(Nanoseconds),
+                    );
+                }
+                let mut eng = DiskGraphEngine::new(
+                    [
+                        ("Product".into(), p_handles),
+                        (
+                            "copurchase".into(),
+                            vec![ShardHandle {
+                                reader: Arc::new(cp_reader),
+                                min_id: 0,
+                                max_id: (link_rows.len() - 1) as u64,
+                            }],
+                        ),
+                    ]
+                    .into(),
+                    [
+                        (
+                            0,
+                            ("cp_src_rev".into(), "Product".into(), "copurchase".into()),
+                        ),
+                        (
+                            1,
+                            ("cp_dst_rev".into(), "Product".into(), "copurchase".into()),
+                        ),
+                        (2, ("cp_src".into(), "copurchase".into(), "Product".into())),
+                        (3, ("cp_dst".into(), "copurchase".into(), "Product".into())),
+                    ]
+                    .into(),
+                    decoders,
+                    node_decoders,
+                    None,
+                    Nanoseconds,
+                    Some(19),
+                    Some(threads),
+                );
+                eng.walk_sort_keys = vec![
+                    Some(edge_key_meta.clone()),
+                    Some(edge_key_meta.clone()),
+                    temporal_products.then(|| prod_key_meta.clone()),
+                    temporal_products.then(|| prod_key_meta.clone()),
+                ];
+                eng
+            };
+
+            let run_walk =
+                |engine: &DiskGraphEngine, paths: Vec<Vec<String>>, fused: bool| {
+                    let mut req = make_sampling_request(vec![], vec![]);
+                    req.seed_nodes = [("Product".into(), seeds.clone())].into();
+                    req.seed_timestamps = Some([("Product".into(), cutoffs.clone())].into());
+                    req.flags.fused_feature_fetching = fused;
+                    req.plan.layers = vec![LayerSpec {
+                        walks: vec![WalkSpec {
+                            name: "cp".into(),
+                            paths,
+                            keep: [("Product".into(), 10)].into(),
+                            restart: 0.30,
+                            budget: 384,
+                            clocks: clocks.clone(),
+                        }],
+                        default_fanout: None,
+                        fanouts: HashMap::new(),
+                    }];
+                    let mut state = SamplingState::new();
+                    let mut output = InMemoryOutput::new();
+                    engine.sample(&req, &mut state, &mut output).unwrap();
+
+                    let prod_tid = engine.node_type_to_id["Product"];
+                    let nodes = &state.type_states[&prod_tid].nodes;
+                    let (_, edges) = output.walk_edges.0.first().expect("expected walk edges");
+                    let raw_tuples: Vec<(u32, u32, i64, u32, u32, u64, u64)> = (0..edges
+                        .destination
+                        .len())
+                        .map(|i| {
+                            let src_node = nodes[edges.source[i] as usize];
+                            let dst_node = nodes[edges.destination[i] as usize];
+                            (
+                                edges.source[i],
+                                edges.destination[i],
+                                edges.rank[i],
+                                edges.score[i].to_bits(),
+                                dst_node.seed_index,
+                                src_node.global_id,
+                                dst_node.global_id,
+                            )
+                        })
+                        .collect();
+                    (
+                        raw_tuples,
+                        state.stats.walk_pushes,
+                        state.stats.walk_decoded_entries,
+                        state.stats.total_edges,
+                        state.stats.total_nodes,
+                        output.fused_batches,
+                    )
+                };
+
+            let paths_1step = vec![
+                vec!["edge_copurchase_src_to_dst".into()],
+                vec!["edge_copurchase_dst_to_src".into()],
+            ];
+            let paths_2step = vec![
+                vec!["cp_src_rev".into(), "cp_dst".into()],
+                vec!["cp_dst_rev".into(), "cp_src".into()],
+            ];
+
+            let fused_modes: &[bool] = if temporal_products {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &fused in fused_modes {
+                let base_1 = run_walk(&open_1step(IoConfig::mmap_default(), 4), paths_1step.clone(), fused);
+                let base_2 = run_walk(&open_2step(IoConfig::mmap_default(), 4), paths_2step.clone(), fused);
+                assert!(!base_1.0.is_empty());
+                assert_eq!(base_1.1, base_2.1, "1-step vs 2-step pushes");
+
+                for (mode, qd, threads) in [
+                    (IoMode::IoUring, 16, 1),
+                    (IoMode::IoUring, 64, 4),
+                    (IoMode::DirectIoUring, 16, 4),
+                    (IoMode::DirectIoUring, 64, 4),
+                ] {
+                    let cfg = IoConfig {
+                        feature_io: mode,
+                        walk_io: mode,
+                        qd,
+                    };
+                    if mode == IoMode::DirectIoUring && split && !fused {
+                        for dir_1step in &dirs_1step {
+                            evict_file_cache(&dir_1step.path().join(EDGES_FILENAME)).unwrap();
+                        }
+                    }
+                    let eng_1 = open_1step(cfg, threads);
+                    let got_1 = run_walk(&eng_1, paths_1step.clone(), fused);
+                    assert_eq!(got_1.0, base_1.0, "1-step walk bit-exact mismatch ({mode:?}, qd={qd}, split={split}, temporal={temporal_products}, fused={fused})");
+                    assert_eq!((got_1.1, got_1.2, got_1.3, got_1.4), (base_1.1, base_1.2, base_1.3, base_1.4));
+                    assert_eq!(got_1.5.len(), base_1.5.len());
+                    for ((ta, ba), (tb, bb)) in base_1.5.iter().zip(&got_1.5) {
+                        assert_eq!(ta, tb);
+                        assert_record_batch_ieee754_bit_exact(ba, bb);
+                    }
+
+                    #[cfg(target_os = "linux")]
+                    if mode == IoMode::DirectIoUring && split && !fused {
+                        let prod_tid = eng_1.node_type_to_id["Product"];
+                        let all_direct = eng_1.readers[prod_tid]
+                            .iter()
+                            .all(|h| h.reader.is_edges_direct_io());
+                        if all_direct {
+                            for dir_1step in &dirs_1step {
+                                let (res, _) =
+                                    file_resident_pages(&dir_1step.path().join(EDGES_FILENAME))
+                                        .unwrap();
+                                assert_eq!(
+                                    res, 0,
+                                    "edges.bin had {res} cached pages after DirectIoUring walk"
+                                );
+                            }
+                        }
+                    }
+
+                    let eng_2 = open_2step(cfg, threads);
+                    let got_2 = run_walk(&eng_2, paths_2step.clone(), fused);
+                    assert_eq!(got_2.0, base_2.0, "2-step walk bit-exact mismatch ({mode:?}, qd={qd}, split={split}, temporal={temporal_products}, fused={fused})");
+                    assert_eq!((got_2.1, got_2.2, got_2.3, got_2.4), (base_2.1, base_2.2, base_2.3, base_2.4));
+                }
+            }
+        }
+    }
+}
