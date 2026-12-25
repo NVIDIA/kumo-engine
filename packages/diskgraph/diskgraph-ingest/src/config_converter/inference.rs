@@ -582,21 +582,36 @@ pub fn resolve_temporal(
 
 /// Compute total bytes across all table paths in a GraphConfig.
 ///
-/// For local paths, walks directories and sums file sizes.
-/// For cloud paths, lists objects under the prefix and sums sizes.
+/// Prefers declared `source_size` and object-store manifest sizes when present.
+/// For remaining local paths, walks directories and sums file sizes.
+/// For remaining cloud paths, lists objects / reads object metadata and sums sizes.
 pub fn compute_total_bytes(
     config: &GraphConfig,
     input_transfer: &Option<CloudTransfer>,
 ) -> Result<u64> {
     let mut total: u64 = 0;
     for table in &config.tables {
+        if let Some(size) = table.source_size.filter(|&bytes| bytes > 0) {
+            total = total.saturating_add(size);
+            continue;
+        }
+        if let crate::graph_config::DataSource::ObjectStoreParquet { objects, .. } = &table.source {
+            let manifest_bytes = objects
+                .iter()
+                .map(|object| object.size)
+                .fold(0u64, u64::saturating_add);
+            if manifest_bytes > 0 {
+                total = total.saturating_add(manifest_bytes);
+                continue;
+            }
+        }
         for path in table.source_paths() {
             if is_cloud_path(path) {
                 if let Some(transfer) = input_transfer {
-                    total += compute_cloud_dir_bytes(transfer, path)?;
+                    total = total.saturating_add(compute_cloud_path_bytes(transfer, path)?);
                 }
             } else {
-                total += compute_local_dir_bytes(path);
+                total = total.saturating_add(compute_local_dir_bytes(path));
             }
         }
     }
@@ -636,14 +651,31 @@ fn sum_dir_bytes_recursive(path: &std::path::Path) -> u64 {
     total
 }
 
-/// Sum object sizes under a cloud prefix.
-fn compute_cloud_dir_bytes(transfer: &CloudTransfer, path: &str) -> Result<u64> {
+/// Sum object sizes (`ContentLength`) for a cloud prefix or concrete object URL.
+pub(crate) fn compute_cloud_path_bytes(transfer: &CloudTransfer, path: &str) -> Result<u64> {
     let prefix = crate::io::object_path_from_cloud_url(path)?;
+    let looks_like_file =
+        !path.ends_with('/') && (path.ends_with(".parquet") || path.ends_with(".csv"));
+    if looks_like_file {
+        if let Ok(meta) = transfer.head_blocking(prefix.clone()) {
+            return Ok(meta.size);
+        }
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let objects = rt.block_on(transfer.list_objects(&prefix))?;
-    Ok(objects.iter().map(|o| o.size).sum())
+    let listed_bytes = objects
+        .iter()
+        .map(|object| object.size)
+        .fold(0u64, u64::saturating_add);
+    if listed_bytes > 0 || path.ends_with('/') || looks_like_file {
+        return Ok(listed_bytes);
+    }
+    match transfer.head_blocking(prefix) {
+        Ok(meta) => Ok(meta.size),
+        Err(_) => Ok(0),
+    }
 }
 
 /// Estimate the optimal number of shards based on total dataset size.
