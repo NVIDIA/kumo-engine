@@ -16,6 +16,7 @@
 
 pub mod builder;
 pub mod graph;
+pub mod io_uring_io;
 pub mod layout;
 pub mod pkmap;
 pub mod reader;

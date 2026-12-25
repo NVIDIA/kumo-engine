@@ -2,6 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::io_uring_io::{IoConfig, IoFile, IoMode, RawIoFd};
 use crate::layout::{
     EdgeListView, OffsetFileHeader, RelationLayout, RelationSegment, DELTA_CHUNK, EDGES_FILENAME,
     FEATURES_FILENAME, FEATURE_OFFSETS_FILENAME, LAYOUT_VERSION, OFFSETS_FILENAME,
@@ -28,11 +29,17 @@ enum SplitStream {
 }
 
 /// Memory-mapped shard reader. Provides zero-copy edge list access by decoding
-/// offsets and slicing into the edge data file.
+/// offsets and slicing into the edge data file, plus optional raw file handles
+/// for batched `io_uring` / `O_DIRECT` reads.
 pub struct ShardReader {
     offsets_mmap: Mmap,
     edges: Mmap,
     features: Option<SplitFeatures>,
+    features_io: Option<IoFile>,
+    edges_io: Option<IoFile>,
+    feature_io_mode: IoMode,
+    walk_io_mode: IoMode,
+    io_uring_qd: usize,
     header: OffsetFileHeader,
     header_len: usize,
     layouts: Arc<Vec<RelationLayout>>,
@@ -45,6 +52,15 @@ impl ShardReader {
         dir: &Path,
         layouts: Arc<Vec<RelationLayout>>,
         has_node_data: bool,
+    ) -> Result<Self> {
+        Self::open_with_io_config(dir, layouts, has_node_data, IoConfig::from_env()?)
+    }
+
+    pub fn open_with_io_config(
+        dir: &Path,
+        layouts: Arc<Vec<RelationLayout>>,
+        has_node_data: bool,
+        io_config: IoConfig,
     ) -> Result<Self> {
         let offsets_path = dir.join(OFFSETS_FILENAME);
         let edges_path = dir.join(EDGES_FILENAME);
@@ -76,7 +92,7 @@ impl ShardReader {
                 DiskgraphError::InvalidMetadata("offset delta width invalid".into()).into(),
             );
         }
-        let features = if split {
+        let (features, features_io) = if split {
             if !has_node_data
                 || header.node_data_len_bytes != 0
                 || header.delta_chunk as usize != DELTA_CHUNK
@@ -99,21 +115,27 @@ impl ShardReader {
                     DiskgraphError::InvalidMetadata("split offset length mismatch".into()).into(),
                 );
             }
-            let file = File::open(dir.join(FEATURES_FILENAME))?;
+            let features_path = dir.join(FEATURES_FILENAME);
+            let file = File::open(&features_path)?;
             let data = unsafe { Mmap::map(&file)? };
             advise_random(&data);
-            Some(SplitFeatures {
-                offsets: row_offsets,
-                data,
-            })
+            let io_file = IoFile::open(&features_path, io_config.feature_io)?;
+            (
+                Some(SplitFeatures {
+                    offsets: row_offsets,
+                    data,
+                }),
+                io_file,
+            )
         } else {
-            None
+            (None, None)
         };
         if features.is_none() && !matches!(header.node_data_len_bytes, 2..=4) {
             return Err(
                 DiskgraphError::InvalidMetadata("node data len width invalid".into()).into(),
             );
         }
+        let edges_io = IoFile::open(&edges_path, io_config.walk_io)?;
         let edge_count = header.edge_count;
         tracing::info!(
             dir = %dir.display(),
@@ -121,11 +143,22 @@ impl ShardReader {
             total_offsets = header.total_offsets,
             delta_bytes = header.delta_bytes,
             node_data_len_bytes = header.node_data_len_bytes,
+            feature_io = ?io_config.feature_io,
+            walk_io = ?io_config.walk_io,
             "Shard reader opened"
         );
         let reader = Self {
             offsets_mmap: offsets,
             features,
+            features_io,
+            edges_io,
+            feature_io_mode: if split {
+                io_config.feature_io
+            } else {
+                IoMode::Mmap
+            },
+            walk_io_mode: io_config.walk_io,
+            io_uring_qd: crate::io_uring_io::clamp_qd(io_config.qd),
             edges,
             header,
             header_len,
@@ -145,8 +178,44 @@ impl ShardReader {
         Ok(reader)
     }
 
+    #[inline]
     pub fn has_separate_features(&self) -> bool {
         self.features.is_some()
+    }
+
+    #[inline]
+    pub fn feature_io_mode(&self) -> IoMode {
+        self.feature_io_mode
+    }
+
+    #[inline]
+    pub fn walk_io_mode(&self) -> IoMode {
+        self.walk_io_mode
+    }
+
+    #[inline]
+    pub fn io_uring_qd(&self) -> usize {
+        self.io_uring_qd
+    }
+
+    #[inline]
+    pub fn features_raw_fd(&self) -> Option<RawIoFd> {
+        self.features_io.as_ref().map(IoFile::raw_fd)
+    }
+
+    #[inline]
+    pub fn edges_raw_fd(&self) -> Option<RawIoFd> {
+        self.edges_io.as_ref().map(IoFile::raw_fd)
+    }
+
+    #[inline]
+    pub fn is_features_direct_io(&self) -> bool {
+        self.features_io.as_ref().is_some_and(IoFile::is_direct)
+    }
+
+    #[inline]
+    pub fn is_edges_direct_io(&self) -> bool {
+        self.edges_io.as_ref().is_some_and(IoFile::is_direct)
     }
 
     pub fn header(&self) -> &OffsetFileHeader {
@@ -179,14 +248,22 @@ impl ShardReader {
         Ok(decode_offset(offsets, self.header.delta_bytes, start, idx)? as usize)
     }
 
+    fn split_offset_pair(&self, idx: u64, stream: SplitStream) -> Result<(usize, usize)> {
+        let (offsets, start) = match stream {
+            SplitStream::Topology => (&self.offsets_mmap, self.header_len),
+            SplitStream::Features => (&self.features.as_ref().expect("split shard").offsets, 0),
+        };
+        let (lo, hi) = decode_offset_pair(offsets, self.header.delta_bytes, start, idx)?;
+        Ok((lo as usize, hi as usize))
+    }
+
     fn split_slice<'a>(
         &self,
         node_idx: u64,
         stream: SplitStream,
         data: &'a [u8],
     ) -> Result<&'a [u8]> {
-        let start = self.split_offset(node_idx, stream)?;
-        let end = self.split_offset(node_idx + 1, stream)?;
+        let (start, end) = self.split_offset_pair(node_idx, stream)?;
         data.get(start..end).ok_or_else(|| {
             DiskgraphError::InvalidMetadata("split offset outside blob".into()).into()
         })
@@ -197,6 +274,64 @@ impl ShardReader {
             return Err(DiskgraphError::InvalidMetadata("node index out of range".into()).into());
         }
         Ok(())
+    }
+
+    /// Resolve `(offset, len)` in `features.bin` using ONLY RAM-resident `feature_offsets.bin`
+    /// without touching `features.bin`. Returns `Ok(None)` on non-split (`v4`) shards.
+    pub fn feature_span(&self, local_id: u64) -> Result<Option<(u64, usize)>> {
+        self.check_node(local_id)?;
+        let Some(features) = &self.features else {
+            return Ok(None);
+        };
+        let (start, end) = self.split_offset_pair(local_id, SplitStream::Features)?;
+        if end > features.data.len() || start > end {
+            return Err(
+                DiskgraphError::InvalidMetadata("split offset outside blob".into()).into(),
+            );
+        }
+        Ok(Some((start as u64, end - start)))
+    }
+
+    /// Resolve `(offset, len)` in `edges.bin` using ONLY RAM-resident `offsets.bin`
+    /// without touching `edges.bin` or `features.bin`.
+    pub fn topology_span(&self, local_id: u64) -> Result<Option<(u64, usize)>> {
+        self.check_node(local_id)?;
+        let (start, end) = decode_offset_pair(
+            &self.offsets_mmap,
+            self.header.delta_bytes,
+            self.header_len,
+            local_id,
+        )?;
+        let start_byte = start as usize;
+        let end_byte = end as usize;
+        if end_byte > self.edges.len() || start_byte > end_byte {
+            return Err(
+                DiskgraphError::InvalidMetadata("offset points outside edge blob".into()).into(),
+            );
+        }
+        Ok(Some((start, end_byte - start_byte)))
+    }
+
+    /// Parse a single relation's packed edges from a pre-read `edges.bin` record slice
+    /// without touching the memory-mapped `edges.bin` region.
+    pub fn relation_segment_from_raw<'a>(
+        &'a self,
+        raw: &'a [u8],
+        relation_id: u16,
+    ) -> Result<Option<RelationSegment<'a>>> {
+        let inline_features = self.features.is_none() && self.has_node_data;
+        let view = EdgeListView {
+            raw,
+            split_data: None,
+            layouts: self.layouts.as_slice(),
+            has_node_data: inline_features,
+            node_data_len_bytes: if inline_features {
+                self.header.node_data_len_bytes
+            } else {
+                0
+            },
+        };
+        Ok(view.relation_segment(relation_id)?)
     }
 
     /// Borrow the packed row without decoding topology offsets on split shards.
@@ -246,17 +381,11 @@ impl ShardReader {
                 node_data_len_bytes: 0,
             });
         }
-        let start = decode_offset(
+        let (start, end) = decode_offset_pair(
             &self.offsets_mmap,
             self.header.delta_bytes,
             self.header_len,
             node_idx,
-        )?;
-        let end = decode_offset(
-            &self.offsets_mmap,
-            self.header.delta_bytes,
-            self.header_len,
-            node_idx + 1,
         )?;
         let start_byte = start as usize;
         let end_byte = end as usize;
@@ -274,7 +403,53 @@ impl ShardReader {
             node_data_len_bytes: self.header.node_data_len_bytes,
         })
     }
+
+    /// Touch every 4 KiB page of `offsets.bin` (and `feature_offsets.bin` when split)
+    /// so offset tables are resident in RAM without touching `edges.bin` or `features.bin`.
+    pub fn warm_offsets_in_ram(&self) -> u8 {
+        let mut acc = 0u8;
+        for byte in self.offsets_mmap.iter().step_by(4096) {
+            acc ^= *byte;
+        }
+        if let Some(last) = self.offsets_mmap.last() {
+            acc ^= *last;
+        }
+        if let Some(features) = &self.features {
+            for byte in features.offsets.iter().step_by(4096) {
+                acc ^= *byte;
+            }
+            if let Some(last) = features.offsets.last() {
+                acc ^= *last;
+            }
+        }
+        acc
+    }
+
+    /// Drop process PTEs on mapped `edges.bin` and `features.bin` via `MADV_DONTNEED`
+    /// so a subsequent `POSIX_FADV_DONTNEED` can evict clean pages from the OS page cache.
+    pub fn evict_payload_mmaps(&self) {
+        advise_dontneed(&self.edges);
+        if let Some(features) = &self.features {
+            advise_dontneed(&features.data);
+        }
+    }
 }
+
+#[cfg(unix)]
+fn advise_dontneed(map: &Mmap) {
+    if !map.is_empty() {
+        let _ = unsafe {
+            madvise(
+                map.as_ptr() as *mut libc::c_void,
+                map.len(),
+                libc::MADV_DONTNEED,
+            )
+        };
+    }
+}
+
+#[cfg(windows)]
+fn advise_dontneed(_map: &Mmap) {}
 
 #[cfg(unix)]
 fn advise_random(map: &Mmap) {
@@ -393,6 +568,99 @@ pub(crate) fn decode_offset(
 
 fn chunk_bytes(count: usize, width: u8) -> usize {
     10 + (count - 1) * width as usize
+}
+
+/// Decode consecutive offsets `(offset[idx], offset[idx + 1])` in a single chunk walk
+/// whenever both indices fall within the same delta chunk (63 out of 64 lookups).
+pub(crate) fn decode_offset_pair(
+    offsets: &[u8],
+    delta_bytes: u8,
+    header_len: usize,
+    idx: u64,
+) -> Result<(u64, u64)> {
+    let (chunk_start, within) = locate_chunk(offsets, delta_bytes, header_len, idx)?;
+    let count = u16::from_le_bytes([offsets[chunk_start], offsets[chunk_start + 1]]) as u64;
+    let base_bytes: [u8; 8] = offsets[chunk_start + 2..chunk_start + 10]
+        .try_into()
+        .map_err(|_| DiskgraphError::InvalidMetadata("offset base slice error".into()))?;
+    let mut acc = u64::from_le_bytes(base_bytes);
+    let mut cursor = chunk_start + 10;
+    let width = delta_bytes as usize;
+    if !matches!(delta_bytes, 2..=4) {
+        return Err(DiskgraphError::InvalidMetadata("offset delta width invalid".into()).into());
+    }
+    let needed = cursor
+        .checked_add((within as usize).saturating_mul(width))
+        .ok_or_else(|| DiskgraphError::InvalidMetadata("offset delta out of bounds".into()))?;
+    if needed > offsets.len() {
+        return Err(DiskgraphError::InvalidMetadata("offset delta out of bounds".into()).into());
+    }
+    match delta_bytes {
+        2 => {
+            for _ in 0..within {
+                let delta = u16::from_le_bytes([offsets[cursor], offsets[cursor + 1]]) as u64;
+                acc = acc.checked_add(delta).ok_or_else(|| {
+                    DiskgraphError::InvalidMetadata("offset delta overflow".into())
+                })?;
+                cursor += 2;
+            }
+        }
+        3 => {
+            for _ in 0..within {
+                let delta = offsets[cursor] as u64
+                    | ((offsets[cursor + 1] as u64) << 8)
+                    | ((offsets[cursor + 2] as u64) << 16);
+                acc = acc.checked_add(delta).ok_or_else(|| {
+                    DiskgraphError::InvalidMetadata("offset delta overflow".into())
+                })?;
+                cursor += 3;
+            }
+        }
+        4 => {
+            for _ in 0..within {
+                let delta = u32::from_le_bytes([
+                    offsets[cursor],
+                    offsets[cursor + 1],
+                    offsets[cursor + 2],
+                    offsets[cursor + 3],
+                ]) as u64;
+                acc = acc.checked_add(delta).ok_or_else(|| {
+                    DiskgraphError::InvalidMetadata("offset delta overflow".into())
+                })?;
+                cursor += 4;
+            }
+        }
+        _ => unreachable!(),
+    }
+    let start = acc;
+    let end = if within + 1 < count {
+        if cursor + width > offsets.len() {
+            return Err(
+                DiskgraphError::InvalidMetadata("offset delta out of bounds".into()).into(),
+            );
+        }
+        let next_delta = match delta_bytes {
+            2 => u16::from_le_bytes([offsets[cursor], offsets[cursor + 1]]) as u64,
+            3 => {
+                offsets[cursor] as u64
+                    | ((offsets[cursor + 1] as u64) << 8)
+                    | ((offsets[cursor + 2] as u64) << 16)
+            }
+            4 => u32::from_le_bytes([
+                offsets[cursor],
+                offsets[cursor + 1],
+                offsets[cursor + 2],
+                offsets[cursor + 3],
+            ]) as u64,
+            _ => unreachable!(),
+        };
+        start
+            .checked_add(next_delta)
+            .ok_or_else(|| DiskgraphError::InvalidMetadata("offset delta overflow".into()))?
+    } else {
+        decode_offset(offsets, delta_bytes, header_len, idx + 1)?
+    };
+    Ok((start, end))
 }
 
 /// Chunks are fixed-size (`DELTA_CHUNK` offsets, last one partial), so a
