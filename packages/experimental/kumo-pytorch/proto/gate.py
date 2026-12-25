@@ -73,6 +73,8 @@ def run(
 
 
 def _bytes(tensor: torch.Tensor) -> bytes:
+    if tensor.numel() == 0:
+        return b""
     return tensor.detach().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
 

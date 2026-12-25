@@ -126,6 +126,49 @@ def check(
     The whole contract must still be well formed.
     """
 
+    from kumo.pytorch.runtime.runtime import current_runtime
+
+    if engine is None:
+        raise TypeError("engine is required")
+    runtime = current_runtime()
+    if not runtime.is_local:
+        entity_issues = _entity_key_issues(contract)
+        if entity_issues:
+            return entity_issues
+        runtime_issues = list(runtime.check(contract, dataset))
+        is_remote_snapshot = (
+            dataset is None
+            and getattr(engine, "_remote_snapshot", None) is not None
+            and getattr(engine, "_binding", None) is None
+        )
+        if is_remote_snapshot:
+            local_anchor_issues: list[ValidationIssue] = []
+            remote_anchors: AnchorTable | None = None
+            if anchors is not None:
+                local_anchor_issues.extend(runtime.check_anchors(anchors))
+                local_anchor_issues.extend(anchor_issues(contract, anchors))
+                source_issues = _source_issues(engine, {"": anchors.source}, "anchors.source")
+                local_anchor_issues.extend(source_issues)
+                if not source_issues and isinstance(anchors.source, Parquet):
+                    if _has_local_parquet(anchors.source.path):
+                        anchor_preflight = getattr(engine, "check_anchors", None)
+                        if anchor_preflight is not None:
+                            local_anchor_issues.extend(anchor_preflight(anchors))
+                    else:
+                        remote_anchors = anchors
+            if any(issue.code == "RUNTIME-CUSTOM-CODE" for issue in runtime_issues):
+                return tuple(dict.fromkeys([*runtime_issues, *local_anchor_issues]))
+            feeder_issues = runtime.check_remote(
+                engine,
+                dataset,
+                contract,
+                anchors=remote_anchors,
+                inference=inference,
+            )
+            return tuple(dict.fromkeys([*runtime_issues, *feeder_issues, *local_anchor_issues]))
+        _, local_issues = _check(contract, dataset, engine, anchors=anchors, inference=inference)
+        anchor_rt_issues = () if anchors is None else runtime.check_anchors(anchors)
+        return tuple(dict.fromkeys([*runtime_issues, *anchor_rt_issues, *local_issues]))
     return _check(contract, dataset, engine, anchors=anchors, inference=inference)[1]
 
 
@@ -303,13 +346,12 @@ class Plan:
         source = self._require_open()
         if isinstance(source, TaskHost):
             if isinstance(anchors, AnchorTable):
-                from pathlib import Path
-
                 anchor_preflight = getattr(self.engine, "check_anchors", None)
-                check_local_anchors = anchor_preflight is not None and not (
-                    isinstance(anchors.source, Parquet)
+                check_local_anchors = (
+                    anchor_preflight is not None
+                    and isinstance(anchors.source, Parquet)
                     and "://" not in anchors.source.path
-                    and not Path(anchors.source.path).expanduser().exists()
+                    and _has_local_parquet(anchors.source.path)
                 )
                 issues = (
                     *self.runtime.check_anchors(anchors),
@@ -344,9 +386,22 @@ class Plan:
             from kumo.pytorch.aggregate_materialization import _META, MaterializedValues
             from kumo.pytorch.materialization import _local_parquet_files
 
-            files = _local_parquet_files(anchors.source.path)
-            if _META in (pq.read_schema(files[0]).metadata or {}):
+            try:
+                files = _local_parquet_files(anchors.source.path)
+            except FileNotFoundError:
+                files = ()
+            if files and _META in (pq.read_schema(files[0]).metadata or {}):
                 values = MaterializedValues.open(anchors.source.path)
+        if isinstance(anchors, AnchorTable):
+            issues = check(
+                self.contract,
+                self.dataset,
+                self.engine,
+                anchors=anchors if values is None else None,
+                inference=self.inference,
+            )
+            if issues:
+                raise ValidationError(issues)
         if (
             values is None
             and isinstance(anchors, AnchorTable)
@@ -385,16 +440,6 @@ class Plan:
                 raise
         if values is not None:
             source = values._bind(self.contract, source, anchors, self._dataset_fingerprint)
-        if isinstance(anchors, AnchorTable):
-            issues = check(
-                self.contract,
-                self.dataset,
-                self.engine,
-                anchors=anchors if values is None else None,
-                inference=self.inference,
-            )
-            if issues:
-                raise ValidationError(issues)
         if isinstance(anchors, AnchorTable):
             declares_splits = anchors.split is not None
             materializer = getattr(source, "materialize_anchors", None)
@@ -779,10 +824,20 @@ def prepare(
 @overload
 def preview(
     contract: DataLoaderSpec,
-    dataset: Dataset,
+    dataset: Dataset | None,
     engine: Engine,
     requests: Sequence[SampleRequest],
     *,
+    seed: int = 0,
+) -> PreviewResult: ...
+
+
+@overload
+def preview(
+    contract: DataLoaderSpec,
+    *,
+    engine: Engine,
+    requests: Sequence[SampleRequest],
     seed: int = 0,
 ) -> PreviewResult: ...
 
@@ -798,7 +853,7 @@ def preview(
 
 def preview(
     contract_or_task: DataLoaderSpec | Task,
-    dataset_or_requests: Dataset | Sequence[SampleRequest],
+    dataset_or_requests: Dataset | Sequence[SampleRequest] | None = None,
     engine: Engine | None = None,
     requests: Sequence[SampleRequest] | None = None,
     *,
@@ -814,22 +869,48 @@ def preview(
     together. Returns a `PreviewResult`: raw samples, the encoded batch, and an
     encoding summary.
 
-    Called as ``preview(task, requests)`` or
-    ``preview(contract, dataset, engine, requests)``.
+    Called as ``preview(task, requests)``,
+    ``preview(contract, dataset, engine, requests)``, or
+    ``preview(contract, None, engine, requests)`` for an existing-index engine.
     """
 
     if isinstance(contract_or_task, Task):
-        if isinstance(dataset_or_requests, Dataset) or engine is not None or requests is not None:
+        if (
+            dataset_or_requests is None
+            or isinstance(dataset_or_requests, Dataset)
+            or engine is not None
+            or requests is not None
+        ):
             raise TypeError("task preview is preview(task, requests, seed=...)")
         return contract_or_task.preview(dataset_or_requests, seed=seed)
 
-    if not isinstance(dataset_or_requests, Dataset) or engine is None or requests is None:
+    if (
+        (dataset_or_requests is not None and not isinstance(dataset_or_requests, Dataset))
+        or engine is None
+        or requests is None
+    ):
         raise TypeError(
             "contract preview is preview(contract, dataset, engine, requests, seed=...)"
         )
     with prepare(contract_or_task, dataset_or_requests, engine) as plan:
+        host_preview = getattr(plan._source, "host_preview", None)
+        if callable(host_preview):
+            if not requests:
+                raise ValueError("preview requires at least one explicit request")
+            if len(requests) > 8:
+                raise ValueError("preview is limited to 8 requests; provide a smaller selection")
+            return host_preview(tuple(requests), seed=seed)
         # a contract preview fits on its own requests, whatever splits they carry
         return plan.materialize(requests, fit_split=ALL_ANCHORS).preview(requests, seed=seed)
+
+
+def _has_local_parquet(path: str) -> bool:
+    from kumo.pytorch.dataset import _local_parquet_files
+
+    try:
+        return bool(_local_parquet_files(path))
+    except (FileNotFoundError, ValueError):
+        return False
 
 
 def _binding_issues(

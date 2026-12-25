@@ -317,7 +317,9 @@ class Task:
         occurrence of each pair per relation, preserving example isolation.
         """
 
-        if isinstance(self._anchors, RequestAnchors):
+        if isinstance(self._anchors, RequestAnchors) or getattr(
+            self._anchors, "is_requests", False
+        ):
             raise ValueError(
                 "batches() requires a materialized AnchorTable; "
                 "pass Python requests to request_batches(requests)"
@@ -518,6 +520,24 @@ class Task:
             "drop_last": drop_last,
             "output_format": output_format,
         }
+
+        if self._hosted is not None:
+            hosted = self._hosted
+            arguments: dict[str, object] = {
+                "batch_size": batch_size,
+                "epoch": epoch,
+                "seed": seed,
+                "shuffle": shuffle,
+                "rank": rank,
+                "world_size": world_size,
+                "drop_last": drop_last,
+                "output_format": output_format,
+            }
+            return TaskBatches(
+                lambda: hosted.host_request_batches(request_list, arguments),
+                task_fingerprint=self.fingerprints["task"],
+                config=config,
+            )
 
         def produce() -> Iterator[Batch]:
             return request_batches(
@@ -750,6 +770,8 @@ class Task:
             raise ValueError("preview requires at least one explicit request")
         if len(requests) > 8:
             raise ValueError("preview is limited to 8 requests; provide a smaller selection")
+        if self._hosted is not None:
+            return self._hosted.host_preview(tuple(requests), seed=seed)
         return preview_plan(self._assembler, requests, seed=seed)
 
     def bound_contract(self) -> DataLoaderSpec:

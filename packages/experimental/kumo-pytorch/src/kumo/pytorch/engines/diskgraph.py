@@ -361,6 +361,15 @@ class DiskGraphEngine:
         from kumo.pytorch.runtime.runtime import current_runtime
 
         use_remote = (not current_runtime().is_local) if remote is None else remote
+        raw_index_path = getattr(snapshot, "index_path", None)
+        if raw_index_path is None or not isinstance(raw_index_path, (str, os.PathLike)):
+            raise ValueError("snapshot.index_path must be a non-empty path")
+        index_text = os.fspath(raw_index_path)
+        if not isinstance(index_text, str) or not index_text.strip():
+            raise ValueError("snapshot.index_path must be a non-empty path")
+        snapshot_path = Path(index_text)
+        if not snapshot_path.name or snapshot_path.name in {".", ".."}:
+            raise ValueError("snapshot.index_path must identify a physical index build directory")
         if use_remote:
             result = cls.__new__(cls)
             result._initialize(
@@ -368,12 +377,12 @@ class DiskGraphEngine:
                 num_threads=num_threads,
                 random_seed=random_seed,
                 remote_snapshot=_RemoteSnapshot(
-                    str(Path(snapshot.index_path)),
+                    str(snapshot_path),
                     getattr(snapshot, "id", None),
                 ),
             )
             return result
-        base = Path(snapshot.index_path).resolve()
+        base = snapshot_path.resolve()
         root = managed_root()
         if not base.is_relative_to(root):
             raise ValueError(
@@ -394,6 +403,11 @@ class DiskGraphEngine:
     def schema(self) -> DataSchema:
         """Resolved stored schema for a from_snapshot engine."""
         if self._binding is None:
+            if self._remote_snapshot is not None:
+                raise AttributeError(
+                    "schema is not available locally on a remote from_snapshot engine; "
+                    "prepare() resolves it on the owner feeder (use plan.contract.schema)"
+                )
             raise AttributeError("schema is available on from_snapshot engines")
         return self._binding.schema
 
@@ -417,6 +431,8 @@ class DiskGraphEngine:
                     ValidationIssue(
                         "schema",
                         "remote snapshot metadata is resolved by prepare() on the owner feeder",
+                        "run under a disaggregated Runtime, or construct "
+                        "DiskGraphEngine.from_snapshot(..., remote=False) with a local index",
                     ),
                 )
             try:
