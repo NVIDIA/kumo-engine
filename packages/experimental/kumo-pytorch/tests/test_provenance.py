@@ -392,3 +392,96 @@ def test_a_batch_without_events_has_empty_provenance():
         with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
             (batch,) = task.request_batches([api.SampleRequest("early", 2, 5)], provenance=True)
     assert batch.metadata["provenance"].events["history"].num_rows == 0
+
+
+@pytest.mark.parametrize("key_type", ["int64", "string"])
+def test_current_and_history_components_keep_their_own_tables(key_type):
+    # `events` and `current_events` are separate namespaces: one component name
+    # reads orders as history and visits as the current event.
+    rows = {name: table.to_pylist() for name, table in TABLES.items()}
+    schema = SCHEMA
+    if key_type == "string":
+        # Same key type in both tables: a mix-up would be silent, not an error.
+        schema = api.DataSchema(
+            tables=tuple(
+                api.TableSpec("visits", "id", _event_columns("string"), time_column="time")
+                if table.name == "visits"
+                else table
+                for table in SCHEMA.tables
+            ),
+            relations=SCHEMA.relations,
+        )
+        for row in rows["visits"]:
+            row["id"] = f"v{row['id']}"
+    sample = api.SampleSpec(
+        api.EntitySpec("users"),
+        events={
+            "activity": api.EventSpec(
+                api.Rows(("orders",), time=api.TimeWindow("time", None, 0)),
+                {"value": api.Field("value"), "kind": api.Field("kind")},
+            )
+        },
+        current_events={
+            "activity": api.EventSpec(
+                api.Rows(("visits",), time=api.TimeWindow("time", -1, 0)),
+                {"value": api.Field("value"), "kind": api.Field("kind")},
+                limit=1,
+            )
+        },
+    )
+
+    def source(collection: str) -> api.EventSource:
+        return api.EventSource(("activity",), collection=collection)
+
+    contract = api.DataLoaderSpec(
+        schema,
+        sample,
+        api.BatchSpec(
+            inputs={
+                "past": api.Input(
+                    source("history"), api.Fields((api.Encode("value", api.Raw()),)), api.Padded()
+                ),
+                "now": api.Input(
+                    source("current"), api.Fields((api.Encode("value", api.Raw()),)), api.Padded()
+                ),
+                "now_tokens": api.Input(
+                    source("current"),
+                    api.Fields(
+                        (api.Encode("kind", api.Vocabulary(), id_space="tokens"),),
+                        row=api.Tokens(),
+                    ),
+                    api.Nested(fields=api.Padded(), events=api.Padded()),
+                ),
+            },
+            id_spaces=SPACES,
+        ),
+    )
+    requests = [api.SampleRequest("one", 1, 22), api.SampleRequest("two", 2, 12)]
+    stored = {(table, row["id"]): row for table in ("orders", "visits") for row in rows[table]}
+    dataset = api.Dataset({name: api.InMemoryRows(value) for name, value in rows.items()})
+    with api.prepare(contract, dataset, api.InMemoryEngine()) as plan:
+        with plan.materialize(requests) as task:
+            (batch,) = task.request_batches(requests, batch_size=2, provenance=True)
+            fetched = [task.source_rows(batch, sample=sample) for sample in (0, 1)]
+            artifact = task.to_artifact()
+    provenance = batch.metadata["provenance"]
+    expected = {
+        "past": {0: {("orders", "o0"), ("orders", "o1")}, 1: set()},
+        "now": {0: {("visits", rows["visits"][0]["id"])}, 1: {("visits", rows["visits"][1]["id"])}},
+    }
+    for name, tables in expected.items():
+        events = provenance.events[name].to_pylist()
+        for sample, named in tables.items():
+            assert {(r["table"], r["key"]) for r in events if r["sample"] == sample} == named
+        values = batch.inputs[name]["value"]["values"]
+        for row in events:
+            assert (
+                stored[row["table"], row["key"]]["value"] == values[row["sample"], row["position"]]
+            )
+    assert provenance.events["now"].schema.field("key").type == getattr(pa, key_type)()
+    assert provenance.tokens["now_tokens"].columns == ({"activity": "visits.kind"},)
+    for sample, found in enumerate(fetched):
+        assert found["visits"]["id"].to_pylist() == [rows["visits"][sample]["id"]]
+    (served,) = api.ServingAssembler(artifact).assemble(rows, requests, provenance=True)
+    for name in ("past", "now", "now_tokens"):
+        assert served.metadata["provenance"].events[name].equals(provenance.events[name])

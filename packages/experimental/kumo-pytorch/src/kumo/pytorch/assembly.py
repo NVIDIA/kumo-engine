@@ -2762,7 +2762,9 @@ class PreparedBatchPlan:
             # An input and its `EventsOf` followers share rows: build their table once.
             key = (id(rows[name]), None if alive is None else name)
             if key not in built:
-                built[key] = _event_provenance(rows[name], tables, alive)
+                built[key] = _event_provenance(
+                    rows[name], tables[self._event_collection(name)], alive
+                )
             events[name] = built[key]
         tokens = {
             name: TokenProvenance(
@@ -2972,8 +2974,19 @@ class PreparedBatchPlan:
         self.__dict__["_provenance_keys_cache"] = result
         return result
 
-    def _provenance_tables(self) -> dict[str, tuple[str | None, Any]]:
-        """Each event component's source table and primary-key Arrow type."""
+    def _event_collection(self, name: str) -> str:
+        """The event collection (``"history"`` or ``"current"``) an input reads."""
+        source = self._prepared_inputs[name].spec.source
+        if isinstance(source, EventsOf):
+            source = self._prepared_inputs[source.input].spec.source
+        return getattr(source, "collection", "history")
+
+    def _provenance_tables(self) -> dict[str, dict[str, tuple[str | None, Any]]]:
+        """Per event collection, each component's source table and primary-key Arrow type.
+
+        ``SampleSpec.events`` and ``current_events`` are separate namespaces, so
+        the same component name can read a different table in each.
+        """
         import pyarrow as pa
 
         from kumo.pytorch.contract.sample import destination_table
@@ -2982,8 +2995,12 @@ class PreparedBatchPlan:
         if cached is not None:
             return cached
         schema = getattr(self._contract, "schema", None) or getattr(self._source, "schema", None)
-        result: dict[str, tuple[str | None, Any]] = {}
-        for specs in (self.sample.events, self.sample.current_events):
+        result: dict[str, dict[str, tuple[str | None, Any]]] = {}
+        for collection, specs in (
+            ("history", self.sample.events),
+            ("current", self.sample.current_events),
+        ):
+            result[collection] = {}
             for component, event in specs.items():
                 table, key_type = None, None
                 if schema is not None:
@@ -2993,12 +3010,12 @@ class PreparedBatchPlan:
                         key_type = pa.int64()  # the engine's row ID
                     elif definition.columns.get(definition.primary_key) is not None:
                         key_type = definition.columns[definition.primary_key].to_arrow()
-                result.setdefault(component, (table, key_type))
+                result[collection][component] = (table, key_type)
         self.__dict__["_provenance_tables_cache"] = result
         return result
 
     def _provenance_columns(
-        self, name: str, tables: Mapping[str, tuple[str | None, Any]]
+        self, name: str, tables: Mapping[str, Mapping[str, tuple[str | None, Any]]]
     ) -> tuple[dict[str, str | None], ...]:
         """For each field of a token input, its source column per event component."""
         from kumo.pytorch.contract.sample import Field
@@ -3016,7 +3033,8 @@ class PreparedBatchPlan:
                         else self.sample.events
                     )
                     declared = specs[component].fields.get(identity[2])
-                    table = tables.get(component, (None, None))[0]
+                    collection = "current" if identity[0] == "current_events" else "history"
+                    table = tables[collection].get(component, (None, None))[0]
                 elif identity[0] == "entity":
                     component = "entity"
                     declared = self.sample.entity_values.get(identity[1])

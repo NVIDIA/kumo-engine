@@ -625,7 +625,8 @@ row per event read for a sample:
   null for an excluded event.
 - `position`: the event's position within its sample's history, in the
   input's declared order; null for an excluded event.
-- `component`: the event declaration (`SampleSpec.events` name).
+- `component`: the event declaration: its `SampleSpec.events` name, or
+  its `SampleSpec.current_events` name for an input reading current events.
 - `table`: the source table.
 - `key`: the source primary key in its declared Arrow type, or, for a
   keyless table, the engine's row ID. Keyless IDs are stable for one index
