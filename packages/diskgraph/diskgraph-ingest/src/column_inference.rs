@@ -13,12 +13,136 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use arrow_schema::DataType;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::graph_config::{ColumnSpec, IngestedType, SemanticType, TimestampUnit};
-use diskgraph_core::tt_builder::{PRIMARY_ENTITY_COL, TIMESTAMP_COL, PRIMARY_TARGET_COL, WEIGHT_COL};
+use diskgraph_core::tt_builder::{PRIMARY_ENTITY_COL, PRIMARY_TARGET_COL, TIMESTAMP_COL, WEIGHT_COL};
+
+/// Canonical Arrow `DataType` to DiskGraph `IngestedType` + type-metadata mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrowInferredType {
+    pub ingested_dtype: IngestedType,
+    pub fixed_len: Option<usize>,
+    pub precision: Option<u32>,
+    pub scale: Option<i32>,
+}
+
+/// Map an Arrow [`DataType`] to its canonical DiskGraph [`IngestedType`] along
+/// with type-level metadata (`fixed_len`, `precision`, `scale`).
+///
+/// Shared by parquet schema inference (`diskgraph-infer`) and TT stage column
+/// inference (`infer_stage_columns`) so the two paths stay in lockstep.
+pub fn arrow_datatype_to_ingested_type(dtype: &DataType) -> Result<ArrowInferredType> {
+    let mut fixed_len = None;
+    let mut precision = None;
+    let mut scale = None;
+    let ingested_dtype = match dtype {
+        DataType::Int8 => IngestedType::Int8,
+        DataType::Int16 => IngestedType::Int16,
+        DataType::Int32 => IngestedType::Int32,
+        DataType::Int64 => IngestedType::Int64,
+        DataType::UInt8 => IngestedType::UInt8,
+        DataType::UInt16 => IngestedType::UInt16,
+        DataType::UInt32 => IngestedType::UInt32,
+        DataType::UInt64 => IngestedType::UInt64,
+        DataType::Float32 => IngestedType::Float32,
+        DataType::Float64 => IngestedType::Float64,
+        DataType::Boolean => IngestedType::Bool,
+        DataType::Utf8 | DataType::LargeUtf8 => IngestedType::String,
+        DataType::Binary | DataType::LargeBinary => IngestedType::Bytes,
+        DataType::FixedSizeBinary(len) => {
+            if *len < 0 {
+                return Err(anyhow!("invalid fixed-size binary length {}", len));
+            }
+            fixed_len = Some(*len as usize);
+            IngestedType::Bytes
+        }
+        DataType::Date32 => IngestedType::Date,
+        DataType::Timestamp(_, _) => IngestedType::Timestamp,
+        DataType::Decimal128(p, s) => {
+            precision = Some(*p as u32);
+            scale = Some(*s as i32);
+            IngestedType::Decimal128
+        }
+        DataType::Decimal256(p, s) => {
+            precision = Some(*p as u32);
+            scale = Some(*s as i32);
+            IngestedType::Decimal256
+        }
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _) => {
+            let fsl_len = match dtype {
+                DataType::FixedSizeList(_, len) => {
+                    if *len < 0 {
+                        return Err(anyhow!(
+                            "invalid fixed-size list length {} for field {}",
+                            len,
+                            field.name()
+                        ));
+                    }
+                    Some(*len as usize)
+                }
+                _ => None,
+            };
+            match field.data_type() {
+                DataType::Float16 => {
+                    fixed_len = fsl_len;
+                    IngestedType::Float16Array
+                }
+                DataType::Float32 => {
+                    fixed_len = fsl_len;
+                    IngestedType::Float32Array
+                }
+                DataType::Float64 => {
+                    fixed_len = fsl_len;
+                    IngestedType::Float64Array
+                }
+                // Pick the smallest signed width that losslessly fits each Arrow
+                // integer type, matching the scalar inference policy. UInt32/UInt64
+                // stay on Int64Array (existing behavior — tightening that is
+                // a separate change).
+                DataType::Int8 => {
+                    fixed_len = fsl_len;
+                    IngestedType::Int8Array
+                }
+                DataType::Int16 | DataType::UInt8 => {
+                    fixed_len = fsl_len;
+                    IngestedType::Int16Array
+                }
+                DataType::Int32 | DataType::UInt16 => {
+                    fixed_len = fsl_len;
+                    IngestedType::Int32Array
+                }
+                DataType::Int64 | DataType::UInt32 | DataType::UInt64 => {
+                    fixed_len = fsl_len;
+                    IngestedType::Int64Array
+                }
+                DataType::Utf8 | DataType::LargeUtf8 => {
+                    // GraphConfig validation and RowPack only support fixed_len
+                    // on string/bytes scalars and numeric arrays, not StringArray.
+                    IngestedType::StringArray
+                }
+                _ => {
+                    return Err(anyhow!(
+                        "unsupported list element type {} for field {}",
+                        field.data_type(),
+                        field.name()
+                    ));
+                }
+            }
+        }
+        _ => return Err(anyhow!("unsupported arrow type {}", dtype)),
+    };
+    Ok(ArrowInferredType {
+        ingested_dtype,
+        fixed_len,
+        precision,
+        scale,
+    })
+}
 
 /// Infer `ColumnSpec`s for a TT stage parquet from its Arrow schema.
 pub fn infer_stage_columns(parquet_path: &Path) -> Result<Vec<ColumnSpec>> {
@@ -31,28 +155,21 @@ pub fn infer_stage_columns(parquet_path: &Path) -> Result<Vec<ColumnSpec>> {
         .fields()
         .iter()
         .map(|field| {
-            let ingested_dtype = arrow_dtype_to_ingested(field.data_type()).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unsupported TT stage column {} dtype {:?}",
-                    field.name(),
-                    field.data_type()
-                )
-            })?;
-            let fixed_len = match field.data_type() {
-                DataType::FixedSizeList(elem, len)
-                    if *len >= 0
-                        && !matches!(elem.data_type(), DataType::Utf8 | DataType::LargeUtf8) =>
-                {
-                    Some(*len as usize)
-                }
-                _ => None,
-            };
+            let inferred = arrow_datatype_to_ingested_type(field.data_type()).with_context(
+                || {
+                    format!(
+                        "unsupported TT stage column {} dtype {:?}",
+                        field.name(),
+                        field.data_type()
+                    )
+                },
+            )?;
             Ok(ColumnSpec {
                 source_name: None,
                 name: field.name().clone(),
                 source_dtype: Some(format!("{:?}", field.data_type())),
-                ingested_dtype,
-                fixed_len,
+                ingested_dtype: inferred.ingested_dtype,
+                fixed_len: inferred.fixed_len,
                 timestamp_format: None,
                 timestamp_unit: match field.data_type() {
                     DataType::Timestamp(unit, _) => Some(match unit {
@@ -63,51 +180,13 @@ pub fn infer_stage_columns(parquet_path: &Path) -> Result<Vec<ColumnSpec>> {
                     }),
                     _ => None,
                 },
-                precision: None,
-                scale: None,
+                precision: inferred.precision,
+                scale: inferred.scale,
                 semantic_type: infer_semantic_type(field.name(), field.data_type()),
                 multicategorical_delimiter: None,
             })
         })
         .collect()
-}
-
-fn arrow_dtype_to_ingested(dtype: &DataType) -> Option<IngestedType> {
-    match dtype {
-        DataType::Int8 => Some(IngestedType::Int8),
-        DataType::Int16 => Some(IngestedType::Int16),
-        DataType::Int32 => Some(IngestedType::Int32),
-        DataType::Int64 => Some(IngestedType::Int64),
-        DataType::UInt8 => Some(IngestedType::UInt8),
-        DataType::UInt16 => Some(IngestedType::UInt16),
-        DataType::UInt32 => Some(IngestedType::UInt32),
-        DataType::UInt64 => Some(IngestedType::UInt64),
-        DataType::Float32 => Some(IngestedType::Float32),
-        DataType::Float64 => Some(IngestedType::Float64),
-        DataType::Boolean => Some(IngestedType::Bool),
-        DataType::Utf8 | DataType::LargeUtf8 => Some(IngestedType::String),
-        DataType::Binary | DataType::LargeBinary => Some(IngestedType::Bytes),
-        DataType::Date32 => Some(IngestedType::Date),
-        DataType::Timestamp(_, _) => Some(IngestedType::Timestamp),
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _) => {
-            if let DataType::FixedSizeList(_, len) = dtype {
-                if *len < 0 {
-                    return None;
-                }
-            }
-            match field.data_type() {
-                DataType::Float16 => Some(IngestedType::Float16Array),
-                DataType::Float32 => Some(IngestedType::Float32Array),
-                DataType::Float64 => Some(IngestedType::Float64Array),
-                DataType::Int64 => Some(IngestedType::Int64Array),
-                DataType::Utf8 | DataType::LargeUtf8 => Some(IngestedType::StringArray),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
 }
 
 fn infer_semantic_type(name: &str, dtype: &DataType) -> Option<SemanticType> {
@@ -130,7 +209,9 @@ fn infer_semantic_type(name: &str, dtype: &DataType) -> Option<SemanticType> {
         | DataType::UInt32
         | DataType::UInt64
         | DataType::Float32
-        | DataType::Float64 => Some(SemanticType::Numerical),
+        | DataType::Float64
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => Some(SemanticType::Numerical),
         DataType::Boolean => Some(SemanticType::Categorical),
         DataType::Utf8 | DataType::LargeUtf8 => Some(SemanticType::Categorical),
         DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
@@ -245,5 +326,141 @@ mod tests {
 
         assert_eq!(by_name("fsl_str").ingested_dtype, IngestedType::StringArray);
         assert_eq!(by_name("fsl_str").fixed_len, None);
+    }
+
+    #[test]
+    fn arrow_datatype_to_ingested_type_covers_scalars_decimals_and_lists() {
+        let item = |dt: DataType| Arc::new(Field::new("item", dt, true));
+
+        // Scalars & metadata
+        assert_eq!(
+            arrow_datatype_to_ingested_type(&DataType::FixedSizeBinary(16)).unwrap(),
+            ArrowInferredType {
+                ingested_dtype: IngestedType::Bytes,
+                fixed_len: Some(16),
+                precision: None,
+                scale: None,
+            }
+        );
+        assert!(arrow_datatype_to_ingested_type(&DataType::FixedSizeBinary(-1)).is_err());
+
+        assert_eq!(
+            arrow_datatype_to_ingested_type(&DataType::Decimal128(18, 4)).unwrap(),
+            ArrowInferredType {
+                ingested_dtype: IngestedType::Decimal128,
+                fixed_len: None,
+                precision: Some(18),
+                scale: Some(4),
+            }
+        );
+        assert_eq!(
+            arrow_datatype_to_ingested_type(&DataType::Decimal256(50, 6)).unwrap(),
+            ArrowInferredType {
+                ingested_dtype: IngestedType::Decimal256,
+                fixed_len: None,
+                precision: Some(50),
+                scale: Some(6),
+            }
+        );
+
+        // Signed & unsigned integer list widening policy
+        let int_cases = [
+            (DataType::Int8, IngestedType::Int8Array),
+            (DataType::Int16, IngestedType::Int16Array),
+            (DataType::UInt8, IngestedType::Int16Array),
+            (DataType::Int32, IngestedType::Int32Array),
+            (DataType::UInt16, IngestedType::Int32Array),
+            (DataType::Int64, IngestedType::Int64Array),
+            (DataType::UInt32, IngestedType::Int64Array),
+            (DataType::UInt64, IngestedType::Int64Array),
+            (DataType::Float16, IngestedType::Float16Array),
+            (DataType::Float32, IngestedType::Float32Array),
+            (DataType::Float64, IngestedType::Float64Array),
+        ];
+        for (elem, expected) in int_cases {
+            let list = arrow_datatype_to_ingested_type(&DataType::List(item(elem.clone()))).unwrap();
+            assert_eq!(list.ingested_dtype, expected);
+            assert_eq!(list.fixed_len, None);
+
+            let large =
+                arrow_datatype_to_ingested_type(&DataType::LargeList(item(elem.clone()))).unwrap();
+            assert_eq!(large.ingested_dtype, expected);
+            assert_eq!(large.fixed_len, None);
+
+            let fsl =
+                arrow_datatype_to_ingested_type(&DataType::FixedSizeList(item(elem), 5)).unwrap();
+            assert_eq!(fsl.ingested_dtype, expected);
+            assert_eq!(fsl.fixed_len, Some(5));
+        }
+
+        // Utf8 / LargeUtf8 FixedSizeList leaves fixed_len = None
+        for str_dt in [DataType::Utf8, DataType::LargeUtf8] {
+            let fsl =
+                arrow_datatype_to_ingested_type(&DataType::FixedSizeList(item(str_dt), 3)).unwrap();
+            assert_eq!(fsl.ingested_dtype, IngestedType::StringArray);
+            assert_eq!(fsl.fixed_len, None);
+        }
+
+        // Invalid / unsupported shapes error cleanly
+        assert!(
+            arrow_datatype_to_ingested_type(&DataType::FixedSizeList(item(DataType::Float32), -1))
+                .is_err()
+        );
+        assert!(arrow_datatype_to_ingested_type(&DataType::List(item(DataType::Boolean))).is_err());
+        assert!(arrow_datatype_to_ingested_type(&DataType::Null).is_err());
+    }
+
+    #[test]
+    fn infer_stage_columns_propagates_decimal_fixed_binary_and_widened_int_lists() {
+        use arrow_array::builder::{FixedSizeBinaryBuilder, UInt8Builder};
+        use arrow_array::Decimal128Array;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stage_meta.parquet");
+
+        let dec = Decimal128Array::from(vec![12345i128])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+
+        let mut fsb = FixedSizeBinaryBuilder::new(16);
+        fsb.append_value([0u8; 16]).unwrap();
+
+        let mut fsl_u8 = FixedSizeListBuilder::new(UInt8Builder::new(), 3);
+        fsl_u8.values().append_slice(&[1u8, 2, 3]);
+        fsl_u8.append(true);
+
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(dec),
+            Arc::new(fsb.finish()),
+            Arc::new(fsl_u8.finish()),
+        ];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(PRIMARY_ENTITY_COL, DataType::Int64, false),
+            Field::new("amount", arrays[1].data_type().clone(), true),
+            Field::new("raw_key", arrays[2].data_type().clone(), true),
+            Field::new("u8_vec", arrays[3].data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let cols = infer_stage_columns(&path).unwrap();
+        let by_name = |name: &str| cols.iter().find(|c| c.name == name).unwrap();
+
+        assert_eq!(by_name("amount").ingested_dtype, IngestedType::Decimal128);
+        assert_eq!(by_name("amount").precision, Some(10));
+        assert_eq!(by_name("amount").scale, Some(2));
+        assert_eq!(by_name("amount").semantic_type, Some(SemanticType::Numerical));
+
+        assert_eq!(by_name("raw_key").ingested_dtype, IngestedType::Bytes);
+        assert_eq!(by_name("raw_key").fixed_len, Some(16));
+        assert_eq!(by_name("raw_key").semantic_type, None);
+
+        assert_eq!(by_name("u8_vec").ingested_dtype, IngestedType::Int16Array);
+        assert_eq!(by_name("u8_vec").fixed_len, Some(3));
+        assert_eq!(by_name("u8_vec").semantic_type, Some(SemanticType::Sequence));
     }
 }

@@ -35,7 +35,9 @@ mod tests_unit;
 pub mod ts_grouping;
 pub mod utils;
 
-pub use crate::column_inference::infer_stage_columns;
+pub use crate::column_inference::{
+    arrow_datatype_to_ingested_type, infer_stage_columns, ArrowInferredType,
+};
 use crate::config::PeakMemStats;
 use crate::diagnostics::{restrict, DiagnosticCategory, RestrictedDiagnostic};
 pub use crate::config::{IngestOptions, IngestPhase, ResolveColumnSpec, ResolveKind, ALL_PHASES};
