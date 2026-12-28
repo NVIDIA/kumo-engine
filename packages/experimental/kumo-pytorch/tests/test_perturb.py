@@ -580,6 +580,56 @@ def test_an_edited_foreign_key_reads_what_the_new_key_reaches(engine, tmp_path):
         assert _same(built[index], _inputs(expected)), edits
 
 
+def test_the_request_key_is_normalized_as_its_column_declares(tmp_path):
+    """Users keyed by a whole-second timestamp: ticks, or an instant that rounds to the
+    stored key, name user 1 as native lookup does, and the edited account is read.
+
+    In memory only: DiskGraph refuses a timestamp primary key when it builds its index.
+    """
+    engine = "in_memory"
+    schema = replace(
+        LINKED,
+        tables=tuple(
+            replace(table, columns={**table.columns, "id": LINK_TS})
+            if table.name == "users"
+            else replace(table, columns={**table.columns, "user": LINK_TS})
+            if table.name == "txns"
+            else table
+            for table in LINKED.tables
+        ),
+    )
+    contract = _linked_contract(schema)
+    seconds = LINK_TS.to_arrow()
+    tables = dict(
+        LINKED_TABLES,
+        users=LINKED_TABLES["users"].set_column(0, "id", pa.array([1, 2], seconds)),
+        txns=LINKED_TABLES["txns"].set_column(1, "user", pa.array([1, 2, 2], seconds)),
+    )
+    keys = [1, dt.datetime.fromtimestamp(1, dt.UTC), dt.datetime.fromtimestamp(0.5, dt.UTC)]
+    edits = [[SetCell("users", 1, "account", 20)]]
+    plan, anchors = _linked_plan(engine, tables, tmp_path / "base", contract)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        fitted = task.fitted_state
+        requests = [api.SampleRequest("a", key, AT) for key in keys]
+        native = [_inputs(next(task.request_batches([item], batch_size=1))) for item in requests]
+        built = [_variants(task, item, edits) for item in requests]
+        server = api.ServingAssembler(task.to_artifact())
+    rows = {name: table.to_pylist() for name, table in tables.items()}
+    served = [_inputs(batch) for batch in server.perturb(rows, requests[0], edits, batch_size=1)]
+    # Reference: user 1's account set to 20 in the source, prepared afresh.
+    users = [dict(row, account=20) if row["account"] == 10 else row for row in rows["users"]]
+    edited = dict(tables, users=pa.Table.from_pylist(users, schema=tables["users"].schema))
+    plan, anchors = _linked_plan(engine, edited, tmp_path / "edited", contract)
+    with plan, plan.materialize(anchors, fitted=fitted, inference=True) as reference:
+        (expected,) = reference.batches(batch_size=1)
+    expected = _inputs(expected)
+    assert expected[".account.amount.values"].tolist() == [[99.0]]
+    assert _same(served[1], expected)
+    for unedited, (sample_0, sample_1) in zip(native, built, strict=True):
+        assert _same(sample_0, unedited) and not _same(sample_0, expected)
+        assert _same(sample_1, expected)
+
+
 def test_links_task_perturb_cannot_fetch_are_refused():
     """A link found by a non-key column, and a path of several relations, are refused."""
     by_account = api.RelationSpec("by_account", "users", "account", "txns", "account")

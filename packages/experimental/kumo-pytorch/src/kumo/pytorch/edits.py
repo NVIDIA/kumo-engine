@@ -321,7 +321,10 @@ def fetch_rows(
                 f"Task.perturb reads relation paths of one relation, not {list(path)}; "
                 "use ServingAssembler.perturb with the rows instead"
             )
-    named = _edited_rows(schema, entity, paths, request, variants)
+    # The anchor's key as its declared type normalizes it, as native lookup does, so
+    # it matches edit keys and an equal key fetched again.
+    anchor = tables[entity].columns[tables[entity].primary_key].normalize(request.entity_id)
+    named = _edited_rows(schema, entity, paths, anchor, variants)
     fetches: dict[str, EventSpec] = {}
     names: dict[str, str] = {}
     for (relation,), columns in paths.items():
@@ -339,7 +342,7 @@ def fetch_rows(
                 Rows((relation,), time=TimeWindow(column, None, 0), distinct=True),
                 {"_": Constant(None, DType("int64"))},
             )
-    found: dict[str, list[Any]] = {entity: [request.entity_id]}
+    found: dict[str, list[Any]] = {entity: [anchor]}
     if fetches:
         spec = SampleSpec(sample.entity, events=fetches)
         (built,) = source.build(spec, [replace(request, targets=(), candidates={})])
@@ -387,12 +390,12 @@ def _edited_rows(
     schema: DataSchema,
     entity: str,
     paths: Mapping[tuple[str, ...], Any],
-    request: SampleRequest,
+    anchor: Any,
     variants: Sequence[Sequence[Edit]],
 ) -> dict[str, set[Any]]:
     """Primary keys (keyless row IDs) of the rows edits name, and of the rows an edit to
-    the anchor's row points a read relation at. Refuses a link to rows not found by
-    their primary key."""
+    the anchor's row, normalized key ``anchor``, points a read relation at. Refuses a
+    link to rows not found by their primary key."""
 
     tables = {table.name: table for table in schema.tables}
     relations = {relation.name: relation for relation in schema.relations}
@@ -406,7 +409,7 @@ def _edited_rows(
             named = edit.keys if isinstance(edit, (DeleteRows, ShiftTime)) else (edit.key,)
             keys.setdefault(edit.table, set()).update(named)
         # Only the anchor's row starts a path: an inserted row is never the anchor.
-        if not isinstance(edit, SetCell) or (edit.table, edit.key) != (entity, request.entity_id):
+        if not isinstance(edit, SetCell) or (edit.table, edit.key) != (entity, anchor):
             continue
         for (name,) in paths:
             relation = relations[name]
