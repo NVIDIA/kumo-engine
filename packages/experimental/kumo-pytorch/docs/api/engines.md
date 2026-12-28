@@ -131,6 +131,19 @@ lists what it doesn't support yet in `DiskGraphEngine.unsupported`.
 
 - `name`: registry key, the string `engine_from_name` resolves.
 
+#### `Engine.resolve_schema`
+
+```python
+Engine.resolve_schema(schema: DataSchema, dataset: Dataset | None) -> DataSchema
+```
+
+Resolve omitted or stored column types through the engine.
+
+Called by `check` and `prepare` after binding validation succeeds.
+Engines that inspect Parquet metadata can read footers with their own
+backend; engines bound to an existing index resolve against the stored
+index schema.
+
 #### `Engine.open`
 
 ```python
@@ -371,6 +384,23 @@ dataset constructor: zero by default, or `None` for fresh randomness.
 
 Resolved stored schema for a from_snapshot engine.
 
+#### `DiskGraphEngine.resolve_schema`
+
+```python
+DiskGraphEngine.resolve_schema(
+    schema: DataSchema,
+    dataset: Dataset | None,
+) -> DataSchema
+```
+
+Resolve omitted or stored column types through DiskGraph.
+
+Existing-index engines (`from_snapshot`) resolve against the stored
+index schema without reading external sources. Dataset engines inspect
+local Parquet footers in parallel using DiskGraph's native reader
+(falling back to PyArrow when the native binding is unavailable) and
+cache the physical schemas for reuse during index compilation.
+
 #### `DiskGraphEngine.check_contract`
 
 ```python
@@ -522,3 +552,11 @@ InMemoryEngine.check_sources(
 ```
 
 Refuse sources other than `InMemoryRows`, before any data is read.
+
+#### `InMemoryEngine.resolve_schema`
+
+```python
+InMemoryEngine.resolve_schema(schema: DataSchema, dataset: Dataset | None) -> DataSchema
+```
+
+Resolve omitted column types by delegating to the dataset.

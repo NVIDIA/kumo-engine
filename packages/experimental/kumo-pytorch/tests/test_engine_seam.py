@@ -103,6 +103,9 @@ class _RefusesEverything:
 
     name = "refuses_everything"
 
+    def resolve_schema(self, schema, dataset):
+        return schema if dataset is None else dataset.resolve_schema(schema)
+
     def check_contract(self, contract):
         return (ValidationIssue("sample", "this engine runs nothing", "use another contract"),)
 

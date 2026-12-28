@@ -200,6 +200,16 @@ class Engine(Protocol):
 
     name: str
 
+    def resolve_schema(self, schema: DataSchema, dataset: Dataset | None) -> DataSchema:
+        """Resolve omitted or stored column types through the engine.
+
+        Called by `check` and `prepare` after binding validation succeeds.
+        Engines that inspect Parquet metadata can read footers with their own
+        backend; engines bound to an existing index resolve against the stored
+        index schema.
+        """
+        ...
+
     def open(self, dataset: Dataset, schema: DataSchema) -> SampleSource:
         """Bind a dataset for reading. Called after validation has passed."""
         ...
@@ -219,8 +229,6 @@ class ExistingIndexEngine(Protocol):
     """Optional hooks for engines that bind a stored index without a Dataset."""
 
     def _check_binding(self, dataset: Dataset | None, schema: DataSchema) -> tuple[Any, ...]: ...
-
-    def _resolve_index_schema(self, schema: DataSchema) -> DataSchema: ...
 
 
 # --------------------------------------------------------------------------
