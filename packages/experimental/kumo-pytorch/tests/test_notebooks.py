@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
 NEEDS: dict[str, tuple[str, ...]] = {
     "churn": ("diskgraph",),
+    "diy-shapley": (),
     "hm-recommendation": ("torch_geometric",),
     "pragma-fraud": ("diskgraph",),
 }

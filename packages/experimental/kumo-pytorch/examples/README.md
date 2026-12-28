@@ -15,6 +15,10 @@ CPU.
 - [churn](churn/) predicts which customers will stop buying, using classic
   point-in-time features such as counts and sums over recent weeks. It runs on
   the DiskGraph engine, and also shows how to serve a single prediction.
+- [diy-shapley](diy-shapley/) explains a trained model with Shapley values the
+  notebook computes itself. It uses `Task.perturb` to rebuild each coalition from
+  edited source rows, and checks the result against an answer planted in the data.
+  It runs on the in-memory engine.
 
 If you're new to kumo-pytorch, the [guide](../docs/README.md) explains the
 ideas these examples use.
