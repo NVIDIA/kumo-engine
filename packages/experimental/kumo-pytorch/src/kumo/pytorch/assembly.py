@@ -2574,6 +2574,8 @@ class PreparedBatchPlan:
         # Native buffers and the requested encoding surface are independent:
         # inspectable output still permits Raw values without tensor encodings.
         encoding_model = model if encoding_model is None else encoding_model
+        if provenance and model_adapter is not None:
+            raise ValueError("provenance is not available with a model_adapter")
         declarations = {
             name: value.declarations
             for name, value in self._prepared_inputs.items()

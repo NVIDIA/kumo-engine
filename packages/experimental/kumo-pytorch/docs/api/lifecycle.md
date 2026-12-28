@@ -456,7 +456,8 @@ occurrence of each pair per relation, preserving example isolation.
 `provenance=True` adds `Provenance` to `Batch.metadata["provenance"]`:
 the source table, key and time of every event behind each event input.
 It leaves inputs and targets unchanged, and costs nothing when off. It
-is refused with columnar output and with `retrieval_group_size > 1`.
+is refused with columnar output, with `retrieval_group_size > 1` and
+with a `model_adapter`.
 
 #### `Task.request_batches`
 

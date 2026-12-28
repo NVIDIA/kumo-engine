@@ -296,7 +296,8 @@ class Task:
         ``provenance=True`` adds `Provenance` to ``Batch.metadata["provenance"]``:
         the source table, key and time of every event behind each event input.
         It leaves inputs and targets unchanged, and costs nothing when off. It
-        is refused with columnar output and with ``retrieval_group_size > 1``.
+        is refused with columnar output, with ``retrieval_group_size > 1`` and
+        with a ``model_adapter``.
         """
 
         if isinstance(self._anchors, RequestAnchors):
@@ -349,6 +350,10 @@ class Task:
             raise ValueError("provenance is not available for columnar output")
         if provenance and retrieval_group_size > 1:
             raise ValueError("provenance is not available with retrieval_group_size > 1")
+        if provenance and model_adapter is not None:
+            # An adapter encodes inputs itself, so their retained events and
+            # token fields can't be traced.
+            raise ValueError("provenance is not available with a model_adapter")
         if provenance:
             config["provenance"] = True
         if output_format == "columnar":

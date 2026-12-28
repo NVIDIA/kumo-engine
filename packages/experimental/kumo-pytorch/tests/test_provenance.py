@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from kumo.pytorch import api
+from kumo.pytorch.output import flatten_rows
 
 UTC = dt.UTC
 AT = 100
@@ -282,11 +283,22 @@ def test_request_batches_and_serving_name_supplied_rows(tmp_path):
         )
 
 
+class _StreamAdapter:
+    """Encodes ``stream`` exactly as ordinary model output does, outside its tracing."""
+
+    def encode_input(self, name, spec, get_tokens, row_bounds):
+        if name != "stream":
+            return NotImplemented
+        tokens = flatten_rows(get_tokens(), row_bounds, spec.representation.history, {})
+        return tokens.output(spec.layout, pad=0, field_ids=True)
+
+
 @pytest.mark.parametrize(
     "options,message",
     [
         ({"output_format": "columnar"}, "columnar"),
         ({"output_format": "model", "retrieval_group_size": 2}, "retrieval_group_size"),
+        ({"output_format": "model", "model_adapter": _StreamAdapter()}, "model_adapter"),
         ({"provenance": 1}, "must be a bool"),
     ],
 )
@@ -296,6 +308,19 @@ def test_unsupported_routes_are_refused(tmp_path, options, message):
         with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
             with pytest.raises(ValueError, match=message):
                 task.batches(**{"provenance": True, **options})
+
+
+def test_model_adapter_output_matches_but_cannot_be_traced(tmp_path):
+    # The adapter's stream equals ordinary model output, but provenance can't
+    # see which events Flatten kept inside it, so the pair is refused.
+    dataset, anchors, engine = _binding("diskgraph", tmp_path)
+    with api.prepare(_contract(), dataset, engine) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            (ordinary,) = task.batches(output_format="model")
+            (adapted,) = task.batches(output_format="model", model_adapter=_StreamAdapter())
+            _assert_same(ordinary.inputs, adapted.inputs)
+            with pytest.raises(ValueError, match="model_adapter"):
+                task.batches(output_format="model", model_adapter=_StreamAdapter(), provenance=True)
 
 
 @pytest.mark.parametrize("engine,output_format", ROUTES)
