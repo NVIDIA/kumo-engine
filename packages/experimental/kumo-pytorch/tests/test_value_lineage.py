@@ -457,3 +457,68 @@ def test_field_lineage_reports_its_clock(tmp_path):
     assert lineage["inherited"]["window_column"].to_pylist() == ["time", "time"]
     segment = lineage["segment"].to_pylist()[0]
     assert (segment["window_column"], segment["stop"]) == (None, None)
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_window_bounds_beyond_int64_keep_the_rows_they_select(tmp_path, engine):
+    # In-memory clocks tick in seconds; DiskGraph ticks in this nanosecond clock.
+    unit, scale = ("s", 1) if engine == "in_memory" else ("ns", 10**9)
+    low = -(2**63)
+    schema = replace(
+        SCHEMA,
+        tables=tuple(
+            replace(
+                table,
+                columns={
+                    **table.columns,
+                    "time": api.DType("timestamp", unit=unit, timezone="UTC"),
+                },
+            )
+            if table.name == "orders"
+            else table
+            for table in SCHEMA.tables
+        ),
+    )
+    users = [{"id": 1, "segment": "a"}]
+    orders = [
+        {"id": 1, "user": 1, "time": 10 * scale, "amount": 1.0},
+        {"id": 2, "user": 1, "time": (AT + 1) * scale, "amount": 1.0},  # after the anchor
+    ]
+    # Offsets whose displacement alone leaves int64: `fits` still lands inside
+    # it, `open` starts before every timestamp, `empty` stops before all of them.
+    far = -(2**63) // scale - 10**6
+    windows = {
+        "fits": (far, 0),
+        "open": (2 * far, 0),
+        "empty": (4 * far, 2 * far),
+    }
+    values = {
+        name: api.Aggregate(
+            api.Rows(("orders",), time=api.TimeWindow("time", start, stop)), "count"
+        )
+        for name, (start, stop) in windows.items()
+    }
+    batch = _lineage(engine, tmp_path, values, users=users, orders=orders, schema=schema)
+    anchor = AT * scale
+    # Python integers, independently of the engine's arithmetic.
+    exact = {
+        name: (anchor + start * scale, anchor + stop * scale)
+        for name, (start, stop) in windows.items()
+    }
+    assert low <= exact["fits"][0] and exact["open"][0] < low and exact["empty"][1] < low
+    expected = {"fits": (exact["fits"][0], anchor), "open": (None, anchor), "empty": (low, low)}
+    for name in windows:
+        observed = batch.inputs["user"][name]["values"].tolist()
+        (query,) = batch.metadata["provenance"].values[name].to_pylist()
+        assert (query["start"], query["stop"]) == expected[name]
+        start, stop = exact[name]
+        hand = [order for order in orders if start < order["time"] <= stop]
+        assert len(hand) == observed[0] == {"fits": 1, "open": 1, "empty": 0}[name]
+        # The reported int64 window selects the same rows as the exact one.
+        reported = [
+            order
+            for order in orders
+            if (query["start"] is None or query["start"] < order["time"])
+            and order["time"] <= query["stop"]
+        ]
+        assert reported == hand

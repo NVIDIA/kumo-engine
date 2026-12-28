@@ -103,10 +103,14 @@ class Provenance:
       outermost one.
     - ``start``, ``stop``: the time window on ``window_column``, in
       ``Batch.metadata["timestamp_unit"]``; ``start`` is exclusive, ``stop``
-      inclusive, and null means open. Rows without a window use the table's
-      clock up to the sample time, as row selection does. A field with a
-      clock (its ``time_column``, or a joined table's) reads rows up to the
-      sample time, and ``latest`` takes the latest on ``window_column``.
+      inclusive, and null means open. A bound beyond the int64 range is
+      reported as the int64 window that selects the same timestamps: an open
+      bound when every timestamp satisfies it, and ``start`` and ``stop`` both
+      the int64 minimum when the window ends before every timestamp. Rows
+      without a window use the table's clock up to the sample time, as row
+      selection does. A field with a clock (its ``time_column``, or a joined
+      table's) reads rows up to the sample time, and ``latest`` takes the
+      latest on ``window_column``.
     - ``inputs``: the values a ``compare`` or ``derived`` value is computed from.
 
     :param events: per event input, an Arrow table of source rows.

@@ -2957,11 +2957,29 @@ class PreparedBatchPlan:
         def repeat(value, dtype):
             return pa.repeat(pa.scalar(value, type=dtype), count)
 
-        def bound(offset):
-            if offset is None:
-                return pa.nulls(count, pa.int64())
-            return pa.array(as_of + offset * scale, type=pa.int64())
+        low, high = -(2**63), 2**63 - 1
 
+        def bounds(window_start, window_stop):
+            # Python integers: the displacement alone can exceed int64 when the
+            # bound it lands on does not. A bound past the int64 range is
+            # reported as the int64 window that selects the same timestamps.
+            starts, stops = [], []
+            for anchor in as_of.tolist():
+                start = None if window_start is None else anchor + window_start * scale
+                stop = None if window_stop is None else anchor + window_stop * scale
+                if stop is not None and stop < low:
+                    start = stop = low  # (low, low] selects nothing, as the window does
+                elif stop is not None and stop > high:
+                    stop = None  # every timestamp is at or before it
+                if start is not None and start < low:
+                    start = None  # every timestamp is after it
+                elif start is not None and start > high:
+                    start = high  # no timestamp is after it
+                starts.append(start)
+                stops.append(stop)
+            return pa.array(starts, type=pa.int64()), pa.array(stops, type=pa.int64())
+
+        windows = {name: bounds(query["start"], query["stop"]) for name, query in queries.items()}
         return {
             name: pa.table(
                 {
@@ -2977,8 +2995,8 @@ class PreparedBatchPlan:
                     "group_by": repeat(query["group_by"], lists),
                     "groups": repeat(query["groups"], groups),
                     "window_column": repeat(query["window_column"], strings),
-                    "start": bound(query["start"]),
-                    "stop": bound(query["stop"]),
+                    "start": windows[name][0],
+                    "stop": windows[name][1],
                     "inputs": repeat(query["inputs"], lists),
                 }
             )
