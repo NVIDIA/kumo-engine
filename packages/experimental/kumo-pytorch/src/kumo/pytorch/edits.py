@@ -292,7 +292,12 @@ def fetch_rows(
     request: SampleRequest,
     variants: Sequence[Sequence[Edit]] = (),
 ):
-    """Every row the anchor's variants may read, as Arrow tables, plus keyless row IDs.
+    """Every row the anchor's variants may read, and where inserted keyless rows' IDs start.
+
+    Returns, per table fetched, its rows as an Arrow table and, for a keyless
+    table, their row IDs; and, per keyless table an `InsertRow` names, one past
+    its largest stored row ID, so an inserted row never takes a stored row's ID
+    whichever rows were fetched.
 
     Each relation path the sample reads is fetched without its window start,
     row limit, filters or active interval, so an edit can bring older rows into
@@ -361,7 +366,13 @@ def fetch_rows(
         unique = list(dict.fromkeys(keys))
         rows = source.source_rows(name, _key_array(definition, unique))
         result[name] = (rows, unique if definition.primary_key is None else None)
-    return result
+    ends = {
+        edit.table: source.row_id_end(edit.table)
+        for edits in variants
+        for edit in edits
+        if isinstance(edit, InsertRow) and tables[edit.table].primary_key is None
+    }
+    return result, ends
 
 
 def _key_array(definition: Any, keys: Sequence[Any]) -> Any:
@@ -513,7 +524,17 @@ class Variants:
     unedited rows.
     """
 
-    def __init__(self, base: Any, schema: DataSchema, sample: SampleSpec, request: SampleRequest):
+    def __init__(
+        self,
+        base: Any,
+        schema: DataSchema,
+        sample: SampleSpec,
+        request: SampleRequest,
+        row_id_ends: Mapping[str, int] | None = None,
+    ):
+        """``row_id_ends``: per keyless table, one past its largest stored row ID,
+        when ``base`` holds only some of its rows."""
+
         self._base = base
         self._tables = {table.name: table for table in schema.tables}
         entity = self._tables[sample.entity.table]
@@ -525,6 +546,12 @@ class Variants:
         self._clocks = read_clocks(schema, sample)
         self._positions = {
             name: {self._identity(name, row): index for index, row in enumerate(rows)}
+            for name, rows in base._tables.items()
+        }
+        # Inserted rows' IDs start past every stored row's, fetched or not.
+        ends = row_id_ends or {}
+        self._row_id_ends = {
+            name: max(ends.get(name, 0), max((row.ordinal for row in rows), default=-1) + 1)
             for name, rows in base._tables.items()
         }
 
@@ -585,8 +612,7 @@ class Variants:
             definition = self._tables[table]
             if isinstance(edit, InsertRow):
                 # Ordinals are never reused, even after deleting an inserted row.
-                ordinal = max((row.ordinal for row in base[table]), default=-1) + 1
-                ordinal += inserts.get(table, 0)
+                ordinal = self._row_id_ends[table] + inserts.get(table, 0)
                 inserts[table] = inserts.get(table, 0) + 1
                 row = _Row(table, dict(edit.row), ordinal)
                 key = self._identity(table, row)

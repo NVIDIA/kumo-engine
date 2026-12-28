@@ -81,6 +81,11 @@ class InMemorySource:
             }
         )
 
+    def row_id_end(self, table: str) -> int:
+        """One past the largest row ID of keyless ``table``: its number of rows."""
+
+        return len(self._samples._tables[table])
+
     def fit_graph_fields(
         self,
         sample: SampleSpec,

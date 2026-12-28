@@ -786,6 +786,51 @@ def test_a_named_keyless_row_the_anchor_does_not_read_is_fetched(engine, tmp_pat
     assert _same(built[2], built[0])
 
 
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_inserted_keyless_rows_take_ids_past_every_stored_row(engine, tmp_path):
+    """The task fetches only user 1's visit (row 0), yet inserts take rows 3, 4 and 5."""
+    contract, tables = _keyless_visits()
+    request = api.SampleRequest("a", 1, AT)
+
+    def visit(time, value):
+        return InsertRow("visits", {"user": 1, "time": time, "value": value, "kind": "w"})
+
+    def visit_ids(batch, sample):
+        events = batch.metadata["provenance"].events["history"].to_pylist()
+        return {
+            (row["key"], row["time"])
+            for row in events
+            if row["sample"] == sample and row["table"] == "visits" and not row["excluded"]
+        }
+
+    edits = [visit(91, 7.0), visit(92, 8.0), DeleteRows("visits", [3]), visit(93, 9.0)]
+    plan, anchors = _task(engine, tmp_path / "base", contract=contract, tables=tables)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        fitted = task.fitted_state
+        built = _variants(task, request, [edits])
+        (batch,) = task.perturb(request, [edits], provenance=True)
+        # Row 2 is user 2's: fetching it for another variant changes no insert's ID.
+        (alone,) = task.perturb(request, [[visit(91, 7.0)]], provenance=True)
+        (together,) = task.perturb(
+            request, [[visit(91, 7.0)], [SetCell("visits", 2, "value", 17.0)]], provenance=True
+        )
+        server = api.ServingAssembler(task.to_artifact())
+    assert batch.metadata["edits"]["applied"].to_pylist() == [True] * 4
+    assert visit_ids(batch, 1) >= {("4", 92), ("5", 93)}
+    assert ("3", 91) in visit_ids(alone, 1) and ("3", 91) in visit_ids(together, 1)
+    # Reference: every stored visit given to serving, and a fresh preparation of the
+    # source with rows 3 and 4 appended, row 3 removed and row 5 appended.
+    rows = {name: table.to_pylist() for name, table in tables.items()}
+    (_unedited, served) = server.perturb(rows, request, [edits], batch_size=1)
+    edited = [*rows["visits"], dict(edits[1].row), dict(edits[3].row)]
+    edited = dict(tables, visits=pa.Table.from_pylist(edited, schema=tables["visits"].schema))
+    plan, _anchors = _task(engine, tmp_path / "edited", contract=contract, tables=edited)
+    with plan:
+        expected = _inputs(_expected(plan, fitted, engine, tmp_path / "edited", 1))
+    assert _same(built[1], expected) and _same(_inputs(served), expected)
+    assert batch.inputs["history"]["value"]["values"][1].tolist() == [4.0, 8.0, 9.0]
+
+
 def test_subsecond_clocks_are_refused_by_name(tmp_path):
     """DiskGraph keeps nanoseconds, the in-memory builder behind every variant does not."""
     ns = api.DType("timestamp", unit="ns", timezone="UTC")

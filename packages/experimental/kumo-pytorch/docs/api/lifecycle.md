@@ -534,7 +534,9 @@ and the row an edited relation column of the request's row points
 at, are read too, whatever their time, so a row after the as-of time
 still holds its key against an `InsertRow`. Rows after the as-of time
 are never used, and no edit brings one in. A keyless
-table's rows are addressed by the row ID provenance reports. Relation
+table's rows are addressed by the row ID provenance reports, and an
+inserted one takes the next ID past every stored row's, as if appended
+to the table, whichever rows were read. Relation
 paths of more than one relation, graph neighborhoods and candidate
 sets are not supported yet, nor are millisecond, microsecond or
 nanosecond timestamps on any engine, since variants are built by the

@@ -237,6 +237,7 @@ class ServingAssembler:
             request,
             checked,
             None,
+            None,
             batch_size=batch_size,
             provenance=provenance,
             seed=seed,
@@ -248,6 +249,7 @@ class ServingAssembler:
         request: SampleRequest,
         checked: Sequence[Sequence[Edit]],
         ordinals: Mapping[str, Sequence[int]] | None,
+        row_id_ends: Mapping[str, int] | None,
         *,
         batch_size: int | None,
         provenance: bool,
@@ -269,7 +271,7 @@ class ServingAssembler:
         source = _VariantSource(
             schema,
             base,
-            Variants(base, schema, self.contract.sample, request),
+            Variants(base, schema, self.contract.sample, request, row_id_ends),
             {item.sample_id: (None, *checked)[index] for index, item in enumerate(requests)},
         )
         batches = request_batches(

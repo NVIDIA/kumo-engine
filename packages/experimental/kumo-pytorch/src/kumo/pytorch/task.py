@@ -618,7 +618,9 @@ class Task:
         at, are read too, whatever their time, so a row after the as-of time
         still holds its key against an `InsertRow`. Rows after the as-of time
         are never used, and no edit brings one in. A keyless
-        table's rows are addressed by the row ID provenance reports. Relation
+        table's rows are addressed by the row ID provenance reports, and an
+        inserted one takes the next ID past every stored row's, as if appended
+        to the table, whichever rows were read. Relation
         paths of more than one relation, graph neighborhoods and candidate
         sets are not supported yet, nor are millisecond, microsecond or
         nanosecond timestamps on any engine, since variants are built by the
@@ -643,7 +645,7 @@ class Task:
             server = self.__dict__["_serving"] = ServingAssembler(self.to_artifact())
         contract = server.contract
         checked = check_edits(contract.schema, contract.sample, variants)
-        fetched = fetch_rows(
+        fetched, row_id_ends = fetch_rows(
             self._assembler._source, contract.schema, contract.sample, request, checked
         )
         rows = {table.name: [] for table in contract.schema.tables}
@@ -656,6 +658,7 @@ class Task:
             request,
             checked,
             ordinals,
+            row_id_ends,
             batch_size=batch_size,
             provenance=provenance,
             seed=seed,

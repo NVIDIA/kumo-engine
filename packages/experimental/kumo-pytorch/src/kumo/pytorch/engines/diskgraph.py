@@ -2552,6 +2552,11 @@ class DiskGraphSource:
             }
         )
 
+    def row_id_end(self, table: str) -> int:
+        """One past the largest node ID of keyless ``table``; no stored row has a larger one."""
+
+        return max((high for _low, high in self._node_ranges.get(table, ())), default=-1) + 1
+
     def _feature_arrays(
         self,
         table: str,
