@@ -602,3 +602,105 @@ def test_links_task_perturb_cannot_fetch_are_refused():
                 task.perturb(request, edits)
         rows = {name: table.to_pylist() for name, table in LINKED_TABLES.items()}
         server.perturb(rows, request, edits)  # serving has the rows
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_no_edit_brings_in_a_row_dated_after_the_as_of_time(engine, tmp_path):
+    """Serving given every stored row, and the task, never move a later row into the past."""
+    request = api.SampleRequest("a", 1, 30)
+    variants = [
+        [ShiftTime("orders", ["o4"], -25)],  # 50 -> 25
+        [SetCell("orders", "o4", "time", 25)],
+        [SetCell("orders", "o3", "value", 9.0), ShiftTime("orders", ["o3"], -20)],  # 40 -> 20
+    ]
+    plan, anchors = _task(engine, tmp_path)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        # Fresh inference over the stored rows: o3 and o4 are after 30, so no variant differs.
+        reference = _inputs(_expected(plan, task.fitted_state, engine, tmp_path, 1, at=30))
+        server = api.ServingAssembler(task.to_artifact())
+        (task_batch,) = task.perturb(request, variants)
+        task_built = _variants(task, request, variants)
+    rows = {name: table.to_pylist() for name, table in TABLES.items()}
+    (serving_batch,) = server.perturb(rows, request, variants)
+    serving_built = [
+        _inputs(item) for item in server.perturb(rows, request, variants, batch_size=1)
+    ]
+    for built in (task_built, serving_built):
+        assert all(_same(sample, reference) for sample in built)
+    for batch in (task_batch, serving_batch):
+        edits = batch.metadata["edits"].to_pylist()
+        assert [row["applied"] for row in edits] == [False] * 4
+        assert all("no row the anchor reads has key" in row["reason"] for row in edits)
+
+
+def _recorded_txns():
+    """LINKED, with txns clocked by ``recorded`` but read by ``time``."""
+    schema = replace(
+        LINKED,
+        tables=tuple(
+            replace(table, columns={**table.columns, "recorded": LINK_TS}, time_column="recorded")
+            if table.name == "txns"
+            else table
+            for table in LINKED.tables
+        ),
+    )
+    recorded = pa.array([200, 40, 50], type=LINK_TS.to_arrow())
+    tables = dict(LINKED_TABLES, txns=LINKED_TABLES["txns"].append_column("recorded", recorded))
+    contract = _linked_contract(schema)
+    events = dict(contract.sample.events)
+    by_time = api.Rows(("txns",), time=api.TimeWindow("time", None, 0))
+    events["txns"] = replace(events["txns"], rows=by_time)
+    return replace(contract, sample=replace(contract.sample, events=events)), tables
+
+
+def _seconds(column, value):
+    """A time column's integer seconds as a datetime, for building an Arrow table."""
+    if column in ("time", "recorded") and isinstance(value, int):
+        return dt.datetime.fromtimestamp(value, dt.UTC)
+    return value
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_rows_are_dated_by_the_clock_the_sample_reads_them_by(engine, tmp_path):
+    """t1 is recorded at 200, after the as-of time, but the sample reads txns by ``time`` (30)."""
+    contract, tables = _recorded_txns()
+    variants = [
+        [SetCell("txns", "t1", "value", 9.0)],
+        [ShiftTime("txns", ["t1"], -150)],  # moves ``recorded``, which no read uses
+        [SetCell("txns", "t1", "time", 150)],  # read after the as-of time: dropped
+        [InsertRow("txns", {"id": "t9", "user": 1, "time": 60, "recorded": 300, "value": 7.0})],
+    ]
+    request = api.SampleRequest("a", 1, AT)
+    plan, anchors = _linked_plan(engine, tables, tmp_path / "base", contract=contract)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        fitted = task.fitted_state
+        (batch,) = task.perturb(request, variants)
+        built = _variants(task, request, variants)
+        server = api.ServingAssembler(task.to_artifact())
+        edits = batch.metadata["edits"].to_pylist()
+        assert [row["applied"] for row in edits] == [True, False, True, True]
+        assert edits[1]["reason"] == "the sample is the same as sample 0"
+        assert edits[2]["reason"] == "moved after the as-of time, so dropped: 't1'"
+        values = batch.inputs["txns"]["value"]["values"]
+        assert values[1].tolist()[:1] == [9.0] and values[4].tolist() == [1.0, 7.0]
+        with pytest.raises(ValueError, match="txns.time is a clock the sample reads"):
+            task.perturb(request, [[SetCell("txns", "t1", "time", None)]])
+    rows = {name: table.to_pylist() for name, table in tables.items()}
+    served = [_inputs(item) for item in server.perturb(rows, request, variants, batch_size=1)]
+    for index, edits in enumerate(variants, start=1):
+        # The edits applied to the stored rows in plain Python, then prepared afresh.
+        txns = tables["txns"].to_pylist()
+        for edit in edits:
+            if isinstance(edit, InsertRow):
+                txns.append({name: _seconds(name, value) for name, value in edit.row.items()})
+            elif isinstance(edit, ShiftTime):
+                txns[0]["recorded"] += dt.timedelta(seconds=edit.seconds)
+            else:
+                txns[0][edit.column] = _seconds(edit.column, edit.value)
+        edited = dict(tables, txns=pa.Table.from_pylist(txns, schema=tables["txns"].schema))
+        path = tmp_path / f"edited-{index}"
+        plan, anchors = _linked_plan(engine, edited, path, contract=contract)
+        with plan, plan.materialize(anchors, fitted=fitted, inference=True) as task:
+            (expected,) = task.batches(batch_size=1)
+        assert _same(built[index], _inputs(expected)), edits
+        assert _same(served[index], _inputs(expected)), edits

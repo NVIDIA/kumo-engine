@@ -284,7 +284,12 @@ and `edits`, an Arrow table with one row per edit: `sample`,
 `applied` and `reason`. An edit is not applied when no supplied row
 has its key, when an inserted row is dated after the as-of time, or
 when its whole variant builds the same sample as sample 0. A row
-moved after the as-of time is dropped and its edit says so.
+moved after the as-of time is dropped and its edit says so. A
+supplied row dated after the as-of time is never read: an edit to it
+is not applied, so no edit brings it in, though `DeleteRows` still
+frees its key for an `InsertRow`. Rows are dated by the clock each
+read of their table uses: its time window's column, else the table's
+clock.
 
 **Parameters**
 
@@ -386,7 +391,9 @@ class ShiftTime(table: str, keys: tuple[Any, ...], delta: timedelta | int | str)
 
 Move rows in time by changing their table's clock column.
 
-A row moved past the anchor's as-of time is dropped.
+A row moved past the anchor's as-of time is dropped. It is dated by the
+clocks the sample reads its table by, so shifting a table clock no read
+uses changes nothing.
 
 **Parameters**
 
@@ -410,7 +417,8 @@ class InsertRow(table: str, row: Mapping[str, Any])
 
 Add a row. Columns left out are `None`; the primary key is required.
 
-A row dated after the anchor's as-of time is not added.
+A row dated after the anchor's as-of time, by the clocks the sample reads
+its table by, is not added.
 
 **Parameters**
 

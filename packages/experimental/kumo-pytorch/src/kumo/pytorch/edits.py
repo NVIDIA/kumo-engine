@@ -10,6 +10,10 @@ result is built into a sample exactly as training and serving build one:
 point-in-time filters, windows and limits, aggregates and the fitted encoders.
 Rows are addressed by primary key or, for a keyless table, by the row ID that
 provenance reports.
+
+A row is dated by the clock each read of its table uses: the read's
+``TimeWindow`` or ``Field`` time column, else the table's clock. A row no read
+can see at the as-of time is never read, and no edit brings it in.
 """
 
 from __future__ import annotations
@@ -79,7 +83,9 @@ class SetCell:
 class ShiftTime:
     """Move rows in time by changing their table's clock column.
 
-    A row moved past the anchor's as-of time is dropped.
+    A row moved past the anchor's as-of time is dropped. It is dated by the
+    clocks the sample reads its table by, so shifting a table clock no read
+    uses changes nothing.
 
     :param table: a table with a clock.
     :param keys: primary keys, or row IDs for a keyless table.
@@ -120,7 +126,8 @@ class ShiftTime:
 class InsertRow:
     """Add a row. Columns left out are ``None``; the primary key is required.
 
-    A row dated after the anchor's as-of time is not added.
+    A row dated after the anchor's as-of time, by the clocks the sample reads
+    its table by, is not added.
 
     :param table: the table to add to.
     :param row: column name to a value of its declared type.
@@ -155,13 +162,15 @@ def check_edits(
 
     Refused, naming the variant, edit, table and column: an unknown table or
     column, a value or key not of its declared type, a ``SetCell`` on a primary
-    key or that clears a clock, a ``ShiftTime`` on a table without a clock, and
-    an ``InsertRow`` without a primary key.
+    key or that clears a clock (the table's, or one the sample reads it by), a
+    ``ShiftTime`` on a table without a clock, and an ``InsertRow`` without a
+    primary key or one of those clocks.
     """
 
     if isinstance(variants, (str, bytes)) or not isinstance(variants, Sequence):
         raise TypeError("variants must be a sequence of edit sequences")
     tables = {table.name: table for table in schema.tables}
+    reads = read_clocks(schema, sample)
     result = []
     for v, edits in enumerate(variants):
         if isinstance(edits, (str, bytes)) or not isinstance(edits, Sequence):
@@ -189,6 +198,8 @@ def check_edits(
                     ) from None
 
             clock = table_clock(table)
+            # The read clocks too: a read cannot place a row without a time.
+            clocks = [c for c in dict.fromkeys((clock, *sorted(reads.get(table.name) or ()))) if c]
             if isinstance(edit, (DeleteRows, ShiftTime)):
                 keys = tuple(key(item) for item in edit.keys)
                 if isinstance(edit, ShiftTime):
@@ -214,8 +225,11 @@ def check_edits(
                         f"{where}: {table.name}.{edit.column} is the primary key; "
                         "delete the row and insert another instead"
                     )
-                if edit.column == clock and edit.value is None:
-                    raise ValueError(f"{where}: {table.name}.{clock} is the clock; it needs a time")
+                if edit.column in clocks and edit.value is None:
+                    what = "the clock" if edit.column == clock else "a clock the sample reads"
+                    raise ValueError(
+                        f"{where}: {table.name}.{edit.column} is {what}; it needs a time"
+                    )
                 value = _value(dtype, edit.value, f"{where} {table.name}.{edit.column}")
                 edit = replace(edit, key=key(edit.key), value=value)
             else:
@@ -232,8 +246,9 @@ def check_edits(
                     raise ValueError(
                         f"{where}: InsertRow needs primary key {table.name}.{table.primary_key}"
                     )
-                if clock is not None and row[clock] is None:
-                    raise ValueError(f"{where}: InsertRow needs clock {table.name}.{clock}")
+                for name in clocks:
+                    if row[name] is None:
+                        raise ValueError(f"{where}: InsertRow needs clock {table.name}.{name}")
                 edit = replace(edit, row=row)
             checked.append(edit)
         result.append(tuple(checked))
@@ -434,6 +449,58 @@ def _read_paths(sample: SampleSpec) -> dict[tuple[str, ...], set[str | None]]:
     return reads
 
 
+def read_clocks(schema: DataSchema, sample: SampleSpec) -> dict[str, frozenset[str] | None]:
+    """Per table a relation path of the sample reaches, the clocks its reads stop at.
+
+    Each read stops at the as-of time by its own clock: its ``TimeWindow`` or
+    ``Field`` time column, else the table's clock. A table some read does not
+    filter by time, such as the middle of a longer path, maps to ``None``.
+    """
+
+    tables = {table.name: table for table in schema.tables}
+    clocks: dict[str, set[str] | None] = {}
+
+    def read(start: str, path: tuple[str, ...], column: str | None) -> str:
+        table = start
+        for index, relation in enumerate(path):
+            table = destination_table(schema, table, (relation,))
+            last = index == len(path) - 1
+            clock = (column or table_clock(tables[table])) if last else None
+            if clock is None:
+                clocks[table] = None
+            elif clocks.get(table, set()) is not None:
+                clocks.setdefault(table, set()).add(clock)
+        return table
+
+    def rows(start: str, spec: Rows) -> str:
+        return read(start, spec.path, spec.time.column if spec.time else None)
+
+    def value(start: str, item: Any) -> None:
+        if isinstance(item, Field):
+            read(start, item.path, item.time_column)
+        elif isinstance(item, Aggregate):
+            source = item.source
+            while isinstance(source, GroupBy):
+                source = source.source
+            rows(start, source)
+        elif isinstance(item, Compare):
+            value(start, item.left)
+
+    entity = sample.entity.table
+    for item in sample.entity_values.values():
+        value(entity, item)
+    for spec in (*sample.events.values(), *sample.current_events.values()):
+        table = rows(entity, spec.rows)
+        for item in spec.fields.values():
+            value(table, item)
+    for dated in sample.dated_entity_values.values():
+        assert isinstance(dated, DatedEntityValue)
+        table = rows(entity, dated.rows)
+        for item in (dated.field, *dated.fields.values()):
+            value(table, item)
+    return {table: None if found is None else frozenset(found) for table, found in clocks.items()}
+
+
 # -- applying edits ------------------------------------------------------------
 
 
@@ -453,6 +520,7 @@ class Variants:
             entity.columns[entity.primary_key].normalize(request.entity_id),
         )
         self._cutoff = cutoff_to_epoch(request.as_of_time)
+        self._clocks = read_clocks(schema, sample)
         self._positions = {
             name: {self._identity(name, row): index for index, row in enumerate(rows)}
             for name, rows in base._tables.items()
@@ -462,9 +530,22 @@ class Variants:
         key = self._tables[table].primary_key
         return row.ordinal if key is None else row.values[key]
 
-    def _late(self, table: str, values: Mapping[str, Any]) -> bool:
-        clock = table_clock(self._tables[table])
-        return clock is not None and timestamp_to_epoch(values[clock]) > self._cutoff
+    def _seen(self, table: str, key: Any, values: Mapping[str, Any]) -> bool:
+        """Whether the anchor can read a row with ``values`` at the as-of time.
+
+        It can read its own row, and a row some read of ``table`` sees by that
+        read's clock.
+        """
+
+        clocks = self._clocks.get(table)
+        return (
+            not clocks
+            or (table, key) == self._entity
+            or any(
+                values[clock] is not None and timestamp_to_epoch(values[clock]) <= self._cutoff
+                for clock in clocks
+            )
+        )
 
     def builder(self, edits: Sequence[Edit]) -> tuple[Any, list[tuple[bool, str | None]]]:
         """The sample builder for ``edits`` and, per edit, (applied, reason)."""
@@ -509,7 +590,7 @@ class Variants:
                 key = self._identity(table, row)
                 if current(table, key) is not None:
                     raise ValueError(f"InsertRow repeats {table} key {key!r} of an existing row")
-                if self._late(table, row.values):
+                if not self._seen(table, key, row.values):
                     report.append((False, "dated after the as-of time; not added"))
                     continue
                 added.setdefault(table, {})[key] = row
@@ -522,9 +603,16 @@ class Variants:
                 if row is None:
                     missing.append(key)
                     continue
+                if isinstance(edit, DeleteRows) and (table, key) == self._entity:
+                    raise ValueError(f"DeleteRows cannot delete the anchor's own {table} row")
+                if not self._seen(table, key, row.values):
+                    # Dated after the as-of time: no edit brings it in, but deleting
+                    # it frees its key for an InsertRow.
+                    missing.append(key)
+                    if isinstance(edit, DeleteRows):
+                        put(table, key, None)
+                    continue
                 if isinstance(edit, DeleteRows):
-                    if (table, key) == self._entity:
-                        raise ValueError(f"DeleteRows cannot delete the anchor's own {table} row")
                     put(table, key, None)
                     continue
                 values = dict(row.values)
@@ -533,7 +621,7 @@ class Variants:
                 else:
                     clock = table_clock(definition)
                     values[clock] = _shift(values[clock], edit.delta)
-                if self._late(table, values):
+                if not self._seen(table, key, values):
                     dropped.append(key)
                     put(table, key, None)
                 else:

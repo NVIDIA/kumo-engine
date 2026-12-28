@@ -214,7 +214,12 @@ class ServingAssembler:
         ``applied`` and ``reason``. An edit is not applied when no supplied row
         has its key, when an inserted row is dated after the as-of time, or
         when its whole variant builds the same sample as sample 0. A row
-        moved after the as-of time is dropped and its edit says so.
+        moved after the as-of time is dropped and its edit says so. A
+        supplied row dated after the as-of time is never read: an edit to it
+        is not applied, so no edit brings it in, though `DeleteRows` still
+        frees its key for an `InsertRow`. Rows are dated by the clock each
+        read of their table uses: its time window's column, else the table's
+        clock.
 
         :param rows: as for `assemble`. A keyless table's rows are addressed
             by their index in ``rows``.

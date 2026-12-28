@@ -756,9 +756,12 @@ variant 3: 0.757
 ```
 
 Shifting a purchase past the cutoff drops it, since the model may not see rows
-after the cutoff; the `edits` table says so. An edit whose key matches no row
-the request reads, or whose variant builds the same sample as sample 0, is
-reported as not applied. On a task, `task.perturb(request, variants)` does the
+after the cutoff; the `edits` table says so. For the same reason no edit brings
+in a row dated after the cutoff, even when `rows` holds it: shifting it earlier
+is not applied. Rows are dated by the clock each read uses, so with
+`TimeWindow("at")` on a table whose clock is another column, `at` decides. An
+edit whose key matches no row the request reads, or whose variant builds the
+same sample as sample 0, is reported as not applied. On a task, `task.perturb(request, variants)` does the
 same without `rows`: it reads the request's rows from the engine once, including
 rows a window or limit leaves out, so an edit can bring them in. It also reads
 the rows the edits name and the row an edited foreign key of the request's own
