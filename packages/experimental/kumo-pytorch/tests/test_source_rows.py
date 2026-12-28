@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -93,3 +95,43 @@ def test_source_rows_decode_mixed_binary_keys(tmp_path):
     found = _rows_for_every_sample(*_keyed(tmp_path, "in_memory", keys, types), "inspectable")
     orders = [key for rows in found for key in rows["orders"]["id"].to_pylist()]
     assert sorted(orders) == sorted(keys["orders"].to_pylist())
+
+
+@pytest.mark.parametrize("engine,shards", [("in_memory", 1), ("diskgraph", 1), ("diskgraph", 3)])
+def test_keyless_lookup_omits_missing_row_ids(tmp_path, engine, shards):
+    contract = _contract()
+    schema = contract.schema
+    keyless = tuple(
+        replace(table, primary_key=None) if table.name == "orders" else table
+        for table in schema.tables
+    )
+    contract = replace(contract, schema=replace(schema, tables=keyless))
+    dataset, anchors, bound = _binding(engine, tmp_path)
+    if shards > 1:
+        bound = api.DiskGraphEngine(num_threads=1, num_shards=shards)
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            (batch,) = task.batches(provenance=True)
+            events = batch.metadata["provenance"].events["stream"]
+            ids = sorted(
+                {
+                    key
+                    for table, key in zip(events["table"].to_pylist(), events["key"].to_pylist())
+                    if table == "orders"
+                }
+            )
+            source = task._assembler._source
+
+            def lookup(keys):
+                return source.source_rows("orders", pa.array(keys, pa.int64()))
+
+            single = {key: lookup([key]).to_pylist() for key in ids}
+            # The stream reads every order, so the IDs name the 8 stored orders.
+            assert sorted(row["id"] for rows in single.values() for row in rows) == sorted(
+                TABLES["orders"]["id"].to_pylist()
+            )
+            missing = [max(ids) + 1, 2**40, -1]
+            mixed = lookup([ids[0], missing[0], ids[1], missing[1], ids[0], missing[2]])
+            assert mixed.to_pylist() == single[ids[0]] + single[ids[1]] + single[ids[0]]
+            empty = lookup(missing)
+            assert empty.num_rows == 0 and empty.schema == TABLES["orders"].schema

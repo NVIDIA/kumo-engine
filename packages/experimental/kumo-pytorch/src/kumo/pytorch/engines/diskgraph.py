@@ -2516,10 +2516,19 @@ class DiskGraphSource:
         return values
 
     def source_rows(self, table: str, keys: Any) -> Any:
-        """Stored rows of ``table`` by primary key, or by node ID for a keyless table."""
+        """Stored rows of ``table`` by primary key, or by node ID for a keyless table.
+
+        Keys and IDs that name no stored row are omitted; order and repeats are kept.
+        """
         definition = self._tables[table]
         if definition.primary_key is None:
-            ids = [int(key) for key in keys.to_pylist()]
+            # A missing ID names no row: omit it, as a missing primary key is.
+            ranges = self._node_id_ranges().get(table, ())
+            ids = [
+                int(key)
+                for key in keys.to_pylist()
+                if key is not None and any(low <= key <= high for low, high in ranges)
+            ]
         else:
             ids = [
                 int(node) for node in self._sampler.lookup_node_ids(table, keys) if node is not None
@@ -2535,6 +2544,20 @@ class DiskGraphSource:
                 for name in names
             }
         )
+
+    def _node_id_ranges(self) -> dict[str, tuple[tuple[int, int], ...]]:
+        """Per node table, the inclusive node ID range of each index shard."""
+        cached = self.__dict__.get("_node_id_ranges_cache")
+        if cached is None:
+            metadata = json.loads(Path(self._index_path, "index_metadata.json").read_text())
+            cached = {
+                node["name"]: tuple(
+                    (int(shard["min_id"]), int(shard["max_id"])) for shard in node.get("shards", ())
+                )
+                for node in metadata.get("node_types", ())
+            }
+            self.__dict__["_node_id_ranges_cache"] = cached
+        return cached
 
     def _feature_arrays(
         self,
