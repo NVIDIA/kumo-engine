@@ -332,7 +332,9 @@ row once (`distinct`) or every visit, the `group_by` keys and, in `groups`,
 each `GroupBy` with its keys and named reductions, and the absolute time
 window on `window_column`, from `start` (exclusive) to `stop` (inclusive).
 A window reaching past the int64 timestamp range is reported as the int64
-window that selects the same rows.
+window that selects the same rows. A `derived` value lists the values it is
+computed from in `inputs`, and a `constant` carries its `value` in its
+declared type.
 Rows declared without a window get the table's clock up to the sample time, as
 row selection does; a field with a clock reads rows up to the sample time.
 For example, counting the source rows in that window that pass the filters

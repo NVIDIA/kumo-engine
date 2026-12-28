@@ -2845,6 +2845,7 @@ class PreparedBatchPlan:
                 "start": None,
                 "stop": None,
                 "inputs": None,
+                "value": None,
             }
             if isinstance(declared, Field):
                 table = destination(declared.path)
@@ -2917,7 +2918,7 @@ class PreparedBatchPlan:
             elif isinstance(declared, Derived):
                 query.update(operation=str(declared.operation), inputs=list(declared.inputs))
             elif isinstance(declared, Constant):
-                query.update(kind="constant")
+                query.update(kind="constant", value=declared)
             return query
 
         definition = tables.get(entity)
@@ -2956,6 +2957,16 @@ class PreparedBatchPlan:
 
         def repeat(value, dtype):
             return pa.repeat(pa.scalar(value, type=dtype), count)
+
+        def literal(constant):
+            # A constant's value in its declared Arrow type, so a typed NULL
+            # keeps its type; other kinds have none.
+            if constant is None:
+                return pa.nulls(count, pa.null())
+            dtype = constant.dtype.to_arrow()
+            value = constant.value
+            scalar = value.cast(dtype) if isinstance(value, pa.Scalar) else pa.scalar(value, dtype)
+            return pa.repeat(scalar, count)
 
         low, high = -(2**63), 2**63 - 1
 
@@ -2998,6 +3009,7 @@ class PreparedBatchPlan:
                     "start": windows[name][0],
                     "stop": windows[name][1],
                     "inputs": repeat(query["inputs"], lists),
+                    "value": literal(query["value"]),
                 }
             )
             for name, query in queries.items()

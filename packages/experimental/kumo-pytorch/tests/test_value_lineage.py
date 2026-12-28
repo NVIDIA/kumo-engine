@@ -154,12 +154,14 @@ def test_lineage_queries_reproduce_the_aggregates(tmp_path, engine):
     assert (busy["kind"], busy["operation"]) == ("compare", "count greater_than 3")
 
 
-def _lineage(engine, tmp_path, entity_values, *, users=USERS, orders=ORDERS, schema=SCHEMA):
-    """One batch over every user, reading ``entity_values`` raw."""
+def _lineage(
+    engine, tmp_path, entity_values, *, users=USERS, orders=ORDERS, schema=SCHEMA, reads=None
+):
+    """One batch over every user, reading ``reads`` (default: ``entity_values``) raw."""
     inputs = {
         "user": api.Input(
             api.EntitySource(),
-            api.Fields(tuple(api.Encode(name, api.Raw()) for name in entity_values)),
+            api.Fields(tuple(api.Encode(name, api.Raw()) for name in reads or entity_values)),
             api.Separate(),
         )
     }
@@ -522,3 +524,55 @@ def test_window_bounds_beyond_int64_keep_the_rows_they_select(tmp_path, engine):
             and order["time"] <= query["stop"]
         ]
         assert reported == hand
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_derived_lineage_keeps_the_constants_it_reads(tmp_path, engine):
+    values = {
+        "count": api.Aggregate(api.Rows(("orders",)), "count"),
+        "factor": api.Constant(3, api.DType("int64")),
+        "offset": api.Constant(0.5, api.DType("float64")),
+        "missing": api.Constant(None, api.DType("int64")),  # a typed NULL
+        "weighted": api.Derived("multiply", ("count", "factor")),
+        "shifted": api.Derived("add", ("weighted", "offset")),
+        "unknown": api.Derived("multiply", ("count", "missing")),
+    }
+    # The input reads only derived values; the constants arrive as their inputs.
+    reads = ("shifted", "unknown")
+    batch = _lineage(engine, tmp_path, values, reads=reads)
+    lineage = batch.metadata["provenance"].values
+    assert set(lineage) == set(values)
+    operations = {"add": lambda a, b: a + b, "multiply": lambda a, b: a * b}
+
+    def replay(name, sample):
+        """Recompute a value from its lineage closure and the source rows alone."""
+        query = lineage[name].to_pylist()[sample]
+        if query["kind"] == "constant":
+            return query["value"]
+        if query["kind"] == "aggregate":
+            return sum(
+                1
+                for order in ORDERS
+                if order["user"] == query["key"] and order[query["window_column"]] <= query["stop"]
+            )
+        operands = [replay(item, sample) for item in query["inputs"]]
+        if any(operand is None for operand in operands):
+            return None
+        return operations[query["operation"]](*operands)
+
+    for name in reads:
+        observed = batch.inputs["user"][name]
+        for sample, (value, valid) in enumerate(
+            zip(observed["values"].tolist(), observed["valid"].tolist(), strict=True)
+        ):
+            assert replay(name, sample) == (value if valid else None)
+    # Hand value for user 1: 26 orders by day 50, so 26 * 3 + 0.5.
+    assert batch.inputs["user"]["shifted"]["values"].tolist()[0] == 78.5
+    types = {name: lineage[name].schema.field("value").type for name in values}
+    assert (types["factor"], types["offset"], types["missing"]) == (
+        pa.int64(),
+        pa.float64(),
+        pa.int64(),
+    )
+    assert lineage["missing"]["value"].null_count == len(USERS)
+    assert types["count"] == pa.null() and lineage["count"]["value"].null_count == len(USERS)

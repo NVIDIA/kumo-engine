@@ -690,6 +690,9 @@ describing the rows that define it, rather than listing them:
   table's) reads rows up to the sample time, and `latest` takes the
   latest on `window_column`.
 - `inputs`: the values a `compare` or `derived` value is computed from.
+- `value`: a `constant`'s value in its declared Arrow type, so a typed
+  NULL is a null of that type; for every other kind, a column of Arrow
+  type null.
 
 **Parameters**
 
