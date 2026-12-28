@@ -2838,23 +2838,45 @@ class PreparedBatchPlan:
                 "column": None,
                 "operation": None,
                 "filters": None,
+                "distinct": None,
                 "group_by": None,
+                "groups": None,
                 "window_column": None,
                 "start": None,
                 "stop": None,
                 "inputs": None,
             }
             if isinstance(declared, Field):
+                table = destination(declared.path)
                 query.update(
-                    table=destination(declared.path),
+                    table=table,
                     path=list(declared.path),
                     column=declared.column,
                     operation=declared.selection if declared.path else None,
                 )
+                # The field's clock, as row selection resolves it: its own
+                # `time_column`, else a joined table's clock; rows up to the anchor.
+                clock = declared.time_column
+                if clock is None and declared.path and table in tables:
+                    clock = table_clock(tables[table])
+                if clock is not None:
+                    query.update(window_column=clock, start=None, stop=0)
             elif isinstance(declared, Aggregate):
                 source, groups = declared.source, []
                 while isinstance(source, GroupBy):
-                    groups.append(list(source.keys))
+                    groups.append(
+                        {
+                            "keys": list(source.keys),
+                            "values": [
+                                {
+                                    "name": output,
+                                    "operation": reduction.operation,
+                                    "column": reduction.column,
+                                }
+                                for output, reduction in source.values.items()
+                            ],
+                        }
+                    )
                     source = source.source
                 table = destination(source.path)
                 filters = [
@@ -2880,7 +2902,9 @@ class PreparedBatchPlan:
                     column=declared.column,
                     operation=declared.operation,
                     filters=filters,
-                    group_by=[key for keys in reversed(groups) for key in keys] or None,
+                    distinct=source.distinct,
+                    group_by=[key for group in reversed(groups) for key in group["keys"]] or None,
+                    groups=list(reversed(groups)) or None,
                 )
                 if window is not None:
                     query.update(window_column=window.column, start=window.start, stop=window.stop)
@@ -2925,6 +2949,10 @@ class PreparedBatchPlan:
             keys = pa.array(ids)
         samples = pa.array(np.arange(count), type=pa.int64())
         strings, lists = pa.string(), pa.list_(pa.string())
+        reductions = pa.list_(
+            pa.struct([("name", strings), ("operation", strings), ("column", strings)])
+        )
+        groups = pa.list_(pa.struct([("keys", lists), ("values", reductions)]))
 
         def repeat(value, dtype):
             return pa.repeat(pa.scalar(value, type=dtype), count)
@@ -2945,7 +2973,9 @@ class PreparedBatchPlan:
                     "column": repeat(query["column"], strings),
                     "operation": repeat(query["operation"], strings),
                     "filters": repeat(query["filters"], lists),
+                    "distinct": repeat(query["distinct"], pa.bool_()),
                     "group_by": repeat(query["group_by"], lists),
+                    "groups": repeat(query["groups"], groups),
                     "window_column": repeat(query["window_column"], strings),
                     "start": bound(query["start"]),
                     "stop": bound(query["stop"]),

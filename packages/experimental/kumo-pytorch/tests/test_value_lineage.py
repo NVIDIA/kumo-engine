@@ -271,3 +271,189 @@ def test_uint64_entity_keys_keep_their_type(tmp_path, engine):
     )
     keys = batch.metadata["provenance"].values["segment"]["key"]
     assert keys.type == pa.uint64() and keys.to_pylist() == ids
+
+
+def _reduce(operation: str, values: list) -> float:
+    present = [value for value in values if value is not None]
+    if operation == "count":
+        return len(values)
+    if operation == "sum":
+        return sum(present)
+    if operation == "mean":
+        return sum(present) / len(present)
+    if operation == "max":
+        return max(present)
+    raise AssertionError(f"no hand reduction for {operation!r}")
+
+
+def _replay(query: dict, rows: list[dict]) -> float:
+    """Apply a lineage query to the rows its window and filters select, by hand."""
+    for layer in query["groups"] or ():
+        grouped: dict[tuple, list[dict]] = {}
+        for row in rows:
+            grouped.setdefault(tuple(row[key] for key in layer["keys"]), []).append(row)
+        rows = [
+            {
+                **dict(zip(layer["keys"], key, strict=True)),
+                **{
+                    item["name"]: _reduce(
+                        item["operation"],
+                        [member.get(item["column"]) for member in members],
+                    )
+                    for item in layer["values"]
+                },
+            }
+            for key, members in grouped.items()
+        ]
+    return _reduce(query["operation"], [row.get(query["column"]) for row in rows])
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_grouped_lineage_names_every_reduction(tmp_path, engine):
+    schema = replace(
+        SCHEMA,
+        tables=tuple(
+            replace(table, columns={**table.columns, "kind": api.DType("string")})
+            if table.name == "orders"
+            else table
+            for table in SCHEMA.tables
+        ),
+    )
+    users = [{"id": 1, "segment": "a"}, {"id": 2, "segment": "b"}]
+    orders = [
+        {"id": i, "user": user, "time": time, "amount": amount, "kind": kind}
+        for i, (user, time, amount, kind) in enumerate(
+            [
+                (1, 10, 2.0, "a"),
+                (1, 20, 8.0, "a"),
+                (1, 30, 4.0, "b"),
+                (1, AT + 1, 99.0, "b"),  # after the anchor
+                (2, 10, 1.0, "a"),
+            ]
+        )
+    ]
+    by_kind = ("user", "kind")
+
+    def reduced(operation):
+        grouped = api.GroupBy(
+            api.Rows(("orders",)), by_kind, {"r": api.Reduce(operation, "amount")}
+        )
+        return api.Aggregate(grouped, "sum", "r")
+
+    counts = api.GroupBy(api.Rows(("orders",)), by_kind, {"n": api.Reduce("count")})
+    values = {
+        "sum_of_means": reduced("mean"),
+        "sum_of_maxes": reduced("max"),
+        "nested": api.Aggregate(
+            api.GroupBy(counts, ("user",), {"top": api.Reduce("max", "n")}), "sum", "top"
+        ),
+    }
+    batch = _lineage(engine, tmp_path, values, users=users, orders=orders, schema=schema)
+    lineage = batch.metadata["provenance"].values
+    # Hand values: user 1 has kind a (2, 8) and kind b (4); user 2 kind a (1).
+    expected = {"sum_of_means": [9.0, 1.0], "sum_of_maxes": [12.0, 1.0], "nested": [2, 1]}
+    for name in values:
+        observed = batch.inputs["user"][name]["values"].tolist()
+        assert observed == expected[name]
+        for query in lineage[name].to_pylist():
+            assert query["group_by"] == [key for group in query["groups"] for key in group["keys"]]
+            selected = [
+                order
+                for order in orders
+                if order["user"] == query["key"] and order[query["window_column"]] <= query["stop"]
+            ]
+            assert _replay(query, selected) == observed[query["sample"]]
+    assert lineage["nested"]["groups"][0].as_py() == [
+        {"keys": ["user", "kind"], "values": [{"name": "n", "operation": "count", "column": None}]},
+        {"keys": ["user"], "values": [{"name": "top", "operation": "max", "column": "n"}]},
+    ]
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_aggregate_lineage_says_whether_visits_are_distinct(tmp_path, engine):
+    # NON_TEMPORAL intermediate tables; the final Rows has its own window.
+    schema = replace(
+        SCHEMA,
+        tables=tuple(
+            replace(table, time_column=api.NON_TEMPORAL) if table.name == "orders" else table
+            for table in SCHEMA.tables
+        ),
+    )
+    users = [{"id": 1, "segment": "a"}, {"id": 2, "segment": "b"}]
+    orders = [
+        {"id": i, "user": user, "time": i, "amount": float(i)}
+        for i, user in enumerate((1, 1, 2, 2, 2), start=1)
+    ]
+    path = ("orders", "orders", "orders")
+    values = {
+        name: api.Aggregate(api.Rows(path, time=api.TimeWindow("time"), distinct=flag), "count")
+        for name, flag in (("distinct", True), ("visits", False))
+    }
+    batch = _lineage(engine, tmp_path, values, users=users, orders=orders, schema=schema)
+    lineage = batch.metadata["provenance"].values
+    for name in values:
+        observed = batch.inputs["user"][name]["values"].tolist()
+        for query in lineage[name].to_pylist():
+            assert query["distinct"] == (name == "distinct")
+            # users -> orders -> users -> orders, walked by hand.
+            visits = [
+                last
+                for first in orders
+                if first["user"] == query["key"]
+                for last in orders
+                if last["user"] == first["user"] and last["time"] <= query["stop"]
+            ]
+            hand = len({order["id"] for order in visits}) if query["distinct"] else len(visits)
+            assert hand == observed[query["sample"]]
+    # Two orders visited twice each for user 1, three visited three times for user 2.
+    assert batch.inputs["user"]["visits"]["values"].tolist() == [4, 9]
+
+
+def test_field_lineage_reports_its_clock(tmp_path):
+    # DiskGraph refuses joined fields and field time columns.
+    clock = api.DType("timestamp", unit="s", timezone="UTC")
+    schema = replace(
+        SCHEMA,
+        tables=tuple(
+            replace(table, columns={**table.columns, "other_time": clock})
+            if table.name == "orders"
+            else table
+            for table in SCHEMA.tables
+        ),
+    )
+    users = [{"id": 1, "segment": "a"}, {"id": 2, "segment": "b"}]
+    orders = [
+        {"id": 1, "user": 1, "time": 10, "other_time": 30, "amount": 2.0},
+        {"id": 2, "user": 1, "time": 30, "other_time": 10, "amount": 8.0},
+        {"id": 3, "user": 1, "time": AT + 1, "other_time": AT + 1, "amount": 99.0},
+        {"id": 4, "user": 2, "time": 20, "other_time": 40, "amount": 5.0},
+    ]
+
+    def latest(**options):
+        return api.Field("amount", ("orders",), selection="latest", **options)
+
+    values = {
+        "by_time": latest(time_column="time"),
+        "by_other_time": latest(time_column="other_time"),
+        "inherited": latest(),
+        "segment": api.Field("segment"),
+    }
+    batch = _lineage("in_memory", tmp_path, values, users=users, orders=orders, schema=schema)
+    lineage = batch.metadata["provenance"].values
+    expected = {"by_time": [8.0, 5.0], "by_other_time": [2.0, 5.0], "inherited": [8.0, 5.0]}
+    for name, hand in expected.items():
+        observed = batch.inputs["user"][name]["values"].tolist()
+        assert observed == hand
+        for query in lineage[name].to_pylist():
+            assert query["start"] is None and query["stop"] == AT
+            column = query["window_column"]
+            eligible = [
+                order
+                for order in orders
+                if order["user"] == query["key"] and order[column] <= query["stop"]
+            ]
+            chosen = max(eligible, key=lambda order: order[column])
+            assert chosen[query["column"]] == observed[query["sample"]]
+    assert lineage["inherited"]["window_column"].to_pylist() == ["time", "time"]
+    segment = lineage["segment"].to_pylist()[0]
+    assert (segment["window_column"], segment["stop"]) == (None, None)

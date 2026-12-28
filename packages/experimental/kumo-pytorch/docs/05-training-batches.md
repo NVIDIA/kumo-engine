@@ -327,11 +327,14 @@ and each value a derived one depends on, gets a table with one row per sample.
 The row describes the query that defines the value: `kind` (`field`,
 `aggregate`, `compare`, `derived` or `constant`), the `table` and relation
 `path` followed from the entity `key`, the `column` and `operation`, any
-`filters` (including an active-interval test) and `group_by` keys, and the
-absolute time window, from `start` (exclusive) to `stop` (inclusive). Rows
-declared without a window get the table's clock up to the sample time, as row
-selection does. For example, counting the source rows in that window that
-pass the filters reproduces a `count`.
+`filters` (including an active-interval test), whether traversal counts each
+row once (`distinct`) or every visit, the `group_by` keys and, in `groups`,
+each `GroupBy` with its keys and named reductions, and the absolute time
+window on `window_column`, from `start` (exclusive) to `stop` (inclusive).
+Rows declared without a window get the table's clock up to the sample time, as
+row selection does; a field with a clock reads rows up to the sample time.
+For example, counting the source rows in that window that pass the filters
+reproduces a `count`.
 
 `task.source_rows(batch, sample=...)` reads back the stored rows that
 provenance names for one sample, as an Arrow table per source table:

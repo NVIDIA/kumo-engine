@@ -94,11 +94,19 @@ class Provenance:
       comparison or derived operation.
     - ``filters``: the declared row filters, as text, plus the anchor-time
       test of an active interval (`Rows.active`).
+    - ``distinct``: for an aggregate, whether traversal keeps one visit per
+      destination row (`Rows.distinct`) rather than every visit.
     - ``group_by``: grouping keys, innermost first, for a grouped aggregate.
+    - ``groups``: for a grouped aggregate, each `GroupBy` innermost first, with
+      its ``keys`` and the named reductions in ``values`` (each a ``name``,
+      ``operation`` and ``column``); ``column`` then names a value of the
+      outermost one.
     - ``start``, ``stop``: the time window on ``window_column``, in
       ``Batch.metadata["timestamp_unit"]``; ``start`` is exclusive, ``stop``
       inclusive, and null means open. Rows without a window use the table's
-      clock up to the sample time, as row selection does.
+      clock up to the sample time, as row selection does. A field with a
+      clock (its ``time_column``, or a joined table's) reads rows up to the
+      sample time, and ``latest`` takes the latest on ``window_column``.
     - ``inputs``: the values a ``compare`` or ``derived`` value is computed from.
 
     :param events: per event input, an Arrow table of source rows.
