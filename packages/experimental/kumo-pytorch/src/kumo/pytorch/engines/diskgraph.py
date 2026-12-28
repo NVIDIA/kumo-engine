@@ -601,6 +601,13 @@ class DiskGraphSource:
         self._cache_root = self._column_cache.root
         metadata = json.loads(Path(artifact.path, "index_metadata.json").read_text())
         self._clock = metadata.get("timestamp_unit", "seconds")
+        # Node IDs each table holds, for looking keyless rows up by ID.
+        self._node_ranges = {
+            item["name"]: tuple(
+                (int(shard["min_id"]), int(shard["max_id"])) for shard in item.get("shards", ())
+            )
+            for item in metadata.get("node_types", ())
+        }
         self._num_threads = num_threads
         self._random_seed = random_seed
         self._tables = {table.name: table for table in schema.tables}
@@ -2523,7 +2530,7 @@ class DiskGraphSource:
         definition = self._tables[table]
         if definition.primary_key is None:
             # A missing ID names no row: omit it, as a missing primary key is.
-            ranges = self._node_id_ranges().get(table, ())
+            ranges = self._node_ranges.get(table, ())
             ids = [
                 int(key)
                 for key in keys.to_pylist()
@@ -2544,20 +2551,6 @@ class DiskGraphSource:
                 for name in names
             }
         )
-
-    def _node_id_ranges(self) -> dict[str, tuple[tuple[int, int], ...]]:
-        """Per node table, the inclusive node ID range of each index shard."""
-        cached = self.__dict__.get("_node_id_ranges_cache")
-        if cached is None:
-            metadata = json.loads(Path(self._index_path, "index_metadata.json").read_text())
-            cached = {
-                node["name"]: tuple(
-                    (int(shard["min_id"]), int(shard["max_id"])) for shard in node.get("shards", ())
-                )
-                for node in metadata.get("node_types", ())
-            }
-            self.__dict__["_node_id_ranges_cache"] = cached
-        return cached
 
     def _feature_arrays(
         self,

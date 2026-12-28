@@ -766,7 +766,9 @@ same without `rows`: it reads the request's rows from the engine once, including
 rows a window or limit leaves out, so an edit can bring them in. It also reads
 the rows the edits name and the row an edited foreign key of the request's own
 row points at, so `SetCell("users", 3, "account", 20)` reads account 20. A
-keyless table's rows are addressed by the row ID provenance reports. Graph
+keyless table's rows are addressed by the row ID provenance reports. A named
+row dated after the cutoff is read only to keep its key taken: inserting a row
+with that key is refused unless the edit set deletes it first. Graph
 neighborhoods and candidate sets aren't supported yet.
 
 ## Pitfalls

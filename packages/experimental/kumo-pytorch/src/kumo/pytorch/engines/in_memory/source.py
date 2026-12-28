@@ -57,7 +57,10 @@ class InMemorySource:
         return self._samples.build(spec, requests)
 
     def source_rows(self, table: str, keys: Any) -> Any:
-        """Rows of ``table`` by primary key, or by row index for a keyless table."""
+        """Rows of ``table`` by primary key, or by row index for a keyless table.
+
+        Keys or indexes the table does not hold are left out.
+        """
         import pyarrow as pa
 
         definition = next(item for item in self.schema.tables if item.name == table)

@@ -615,7 +615,9 @@ class Task:
         window starts, row limits or filters, so an edit can let the next row
         fill a limit or move an older row into a window. Rows the edits name,
         and the row an edited relation column of the request's row points
-        at, are read too. Rows after the as-of time are never used. A keyless
+        at, are read too, whatever their time, so a row after the as-of time
+        still holds its key against an `InsertRow`. Rows after the as-of time
+        are never used, and no edit brings one in. A keyless
         table's rows are addressed by the row ID provenance reports. Relation
         paths of more than one relation, graph neighborhoods and candidate
         sets are not supported yet. See `ServingAssembler.perturb` for the

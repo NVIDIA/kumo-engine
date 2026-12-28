@@ -297,9 +297,11 @@ def fetch_rows(
     Each relation path the sample reads is fetched without its window start,
     row limit, filters or active interval, so an edit can bring older rows into
     a window or let the next row fill a limit. Rows stop at the as-of time.
-    Rows the ``variants`` name by primary key are fetched too, and so are the
-    rows an edited relation column of the anchor's row points at, so an
-    edited foreign key reads what the new key reaches.
+    Rows the ``variants`` name, by primary key or keyless row ID, are fetched
+    too, and so are the rows an edited relation column of the anchor's row
+    points at, so an edited foreign key reads what the new key reaches. These
+    are fetched whatever their time, as serving holds them: `Variants` never
+    reads one dated after the as-of time, and its key stays taken.
 
     Refused: a path of more than one relation, and an edit to the anchor's
     row that links it to rows found by a column other than their primary key.
@@ -339,20 +341,19 @@ def fetch_rows(
         for event in built.history.events:
             if event.key is not None:
                 found.setdefault(names[event.source], []).append(event.key)
-    cutoff = cutoff_to_epoch(request.as_of_time)
     for name, keys in named.items():
         definition = tables[name]
-        rows = source.source_rows(name, _key_array(definition, sorted(keys, key=repr)))
-        stored = rows[definition.primary_key].to_pylist()
-        clock = table_clock(definition)
-        if clock is not None and name != entity:
-            # As for the rows a path reaches, rows after the as-of time are dropped.
-            times = rows[clock].to_pylist()
+        keys = sorted(keys, key=repr)
+        if definition.primary_key is None:
+            # Rows carry no ID, so look each up alone; an ID the table lacks finds none.
             stored = [
                 key
-                for key, time in zip(stored, times, strict=True)
-                if time is None or timestamp_to_epoch(time) <= cutoff
+                for key in keys
+                if source.source_rows(name, _key_array(definition, [key])).num_rows
             ]
+        else:
+            rows = source.source_rows(name, _key_array(definition, keys))
+            stored = rows[definition.primary_key].to_pylist()
         found.setdefault(name, []).extend(stored)
     result = {}
     for name, keys in found.items():
@@ -378,20 +379,21 @@ def _edited_rows(
     request: SampleRequest,
     variants: Sequence[Sequence[Edit]],
 ) -> dict[str, set[Any]]:
-    """Primary keys of the rows edits name, and of the rows an edit to the anchor's row
-    points a read relation at. Refuses a link to rows not found by their primary key."""
+    """Primary keys (keyless row IDs) of the rows edits name, and of the rows an edit to
+    the anchor's row points a read relation at. Refuses a link to rows not found by
+    their primary key."""
 
     tables = {table.name: table for table in schema.tables}
     relations = {relation.name: relation for relation in schema.relations}
     keys: dict[str, set[Any]] = {}
     for edit in (edit for edits in variants for edit in edits):
         key = tables[edit.table].primary_key
-        if key is not None:
-            if isinstance(edit, InsertRow):
+        if isinstance(edit, InsertRow):
+            if key is not None:  # an inserted keyless row gets a new row ID
                 keys.setdefault(edit.table, set()).add(edit.row[key])
-            else:
-                named = edit.keys if isinstance(edit, (DeleteRows, ShiftTime)) else (edit.key,)
-                keys.setdefault(edit.table, set()).update(named)
+        else:
+            named = edit.keys if isinstance(edit, (DeleteRows, ShiftTime)) else (edit.key,)
+            keys.setdefault(edit.table, set()).update(named)
         # Only the anchor's row starts a path: an inserted row is never the anchor.
         if not isinstance(edit, SetCell) or (edit.table, edit.key) != (entity, request.entity_id):
             continue

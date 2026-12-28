@@ -704,3 +704,83 @@ def test_rows_are_dated_by_the_clock_the_sample_reads_them_by(engine, tmp_path):
             (expected,) = task.batches(batch_size=1)
         assert _same(built[index], _inputs(expected)), edits
         assert _same(served[index], _inputs(expected)), edits
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_a_row_after_the_as_of_time_keeps_its_key(engine, tmp_path):
+    """o4 is at 50, after 30: inserting another o4 repeats its key unless o4 is deleted first."""
+    request = api.SampleRequest("a", 1, 30)
+    replacement = dict(TABLES["orders"].to_pylist()[4], time=_seconds("time", 25), value=99.0)
+    insert = [InsertRow("orders", replacement)]
+    variants = [[DeleteRows("orders", ["o4"]), *insert]]
+    plan, anchors = _task(engine, tmp_path / "full")
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        fitted = task.fitted_state
+        server = api.ServingAssembler(task.to_artifact())
+        with pytest.raises(ValueError, match="repeats orders key 'o4'"):
+            task.perturb(request, [insert])
+        built = _variants(task, request, variants)
+    rows = {name: table.to_pylist() for name, table in TABLES.items()}
+    with pytest.raises(ValueError, match="repeats orders key 'o4'"):
+        server.perturb(rows, request, [insert])
+    served = [_inputs(item) for item in server.perturb(rows, request, variants, batch_size=1)]
+    # The stored orders with o4 replaced, prepared afresh.
+    plan, _anchors = _task(engine, tmp_path / "edited", tables=_edited_orders(variants[0]))
+    with plan:
+        expected = _inputs(_expected(plan, fitted, engine, tmp_path / "edited", 1, at=30))
+    assert _same(built[1], expected) and _same(served[1], expected)
+    assert not _same(built[0], expected)
+
+
+def _keyless_visits():
+    """The provenance fixture with ``visits`` keyless: the contract and its tables."""
+    schema = replace(
+        SCHEMA,
+        tables=tuple(
+            replace(
+                table,
+                primary_key=None,
+                columns={k: v for k, v in table.columns.items() if k != "id"},
+            )
+            if table.name == "visits"
+            else table
+            for table in SCHEMA.tables
+        ),
+    )
+    return replace(_contract(), schema=schema), dict(
+        TABLES, visits=TABLES["visits"].drop_columns(["id"])
+    )
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_a_named_keyless_row_the_anchor_does_not_read_is_fetched(engine, tmp_path):
+    """Moving user 2's visit to user 1 by its row ID equals preparing the moved visit."""
+    contract, tables = _keyless_visits()
+    request = api.SampleRequest("a", 1, AT)
+    plan, anchors = _task(engine, tmp_path / "base", contract=contract, tables=tables)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        fitted = task.fitted_state
+        (other,) = task.request_batches([api.SampleRequest("b", 2, AT)], provenance=True)
+        events = other.metadata["provenance"].events["history"].to_pylist()
+        (visit,) = [
+            int(row["key"]) for row in events if row["table"] == "visits" and row["time"] == 60
+        ]
+        stored = task._assembler._source.source_rows("visits", pa.array([visit]))
+        assert stored["value"].to_pylist() == [1002.0]
+        variants = [[SetCell("visits", visit, "user", 1)], [DeleteRows("visits", [99])]]
+        (batch,) = task.perturb(request, variants)
+        built = _variants(task, request, variants)
+    edits = batch.metadata["edits"].to_pylist()
+    assert [row["applied"] for row in edits] == [True, False]
+    assert edits[1]["reason"] == "no row the anchor reads has key 99"
+    # The stored visits with that one (value 1002) moved to user 1, prepared afresh.
+    visits = [
+        dict(row, user=1) if row["value"] == 1002.0 else row for row in tables["visits"].to_pylist()
+    ]
+    edited = dict(tables, visits=pa.Table.from_pylist(visits, schema=tables["visits"].schema))
+    plan, _anchors = _task(engine, tmp_path / "edited", contract=contract, tables=edited)
+    with plan:
+        expected = _inputs(_expected(plan, fitted, engine, tmp_path / "edited", 1))
+    assert _same(built[1], expected)
+    assert not _same(built[0], expected)
+    assert _same(built[2], built[0])
