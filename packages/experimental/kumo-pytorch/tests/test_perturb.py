@@ -784,3 +784,26 @@ def test_a_named_keyless_row_the_anchor_does_not_read_is_fetched(engine, tmp_pat
     assert _same(built[1], expected)
     assert not _same(built[0], expected)
     assert _same(built[2], built[0])
+
+
+def test_subsecond_clocks_are_refused_by_name(tmp_path):
+    """DiskGraph keeps nanoseconds, the in-memory builder behind every variant does not."""
+    ns = api.DType("timestamp", unit="ns", timezone="UTC")
+    schema = replace(
+        LINKED,
+        tables=tuple(
+            replace(table, columns={**table.columns, "time": ns}) if table.name == "txns" else table
+            for table in LINKED.tables
+        ),
+    )
+    times = pa.array([30_000_000_001, 40_000_000_001, 50_000_000_001], type=ns.to_arrow())
+    tables = dict(LINKED_TABLES, txns=LINKED_TABLES["txns"].set_column(3, "time", times))
+    request = api.SampleRequest("a", 1, AT)
+    plan, anchors = _linked_plan("diskgraph", tables, tmp_path, contract=_linked_contract(schema))
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        (batch,) = task.request_batches([request], batch_size=1)
+        assert batch.inputs["txns"]["value"]["values"].tolist() == [[1.0]]
+        message = "does not support subsecond timestamps yet: txns.time is declared in 'ns' ticks"
+        with pytest.raises(ValueError, match=message) as raised:
+            task.perturb(request, [])
+    assert "DiskGraphEngine" not in str(raised.value)

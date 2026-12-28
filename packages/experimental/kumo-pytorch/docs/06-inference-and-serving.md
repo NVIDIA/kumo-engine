@@ -769,7 +769,8 @@ row points at, so `SetCell("users", 3, "account", 20)` reads account 20. A
 keyless table's rows are addressed by the row ID provenance reports. A named
 row dated after the cutoff is read only to keep its key taken: inserting a row
 with that key is refused unless the edit set deletes it first. Graph
-neighborhoods and candidate sets aren't supported yet.
+neighborhoods, candidate sets and subsecond timestamps aren't supported yet; see
+[limitations](limitations.md).
 
 ## Pitfalls
 

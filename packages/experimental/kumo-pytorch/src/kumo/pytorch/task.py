@@ -620,13 +620,24 @@ class Task:
         are never used, and no edit brings one in. A keyless
         table's rows are addressed by the row ID provenance reports. Relation
         paths of more than one relation, graph neighborhoods and candidate
-        sets are not supported yet. See `ServingAssembler.perturb` for the
-        ``variants`` and ``edits`` metadata.
+        sets are not supported yet, nor are millisecond, microsecond or
+        nanosecond timestamps on any engine, since variants are built by the
+        in-memory sample builder, which keeps whole seconds. See
+        `ServingAssembler.perturb` for the ``variants`` and ``edits`` metadata.
         """
 
         from kumo.pytorch.edits import check_edits, fetch_rows
         from kumo.pytorch.serving import ServingAssembler
 
+        for table in self.contract.schema.tables:
+            for name, dtype in table.columns.items():
+                if dtype.name == "timestamp" and dtype.unit != "s":
+                    raise ValueError(
+                        f"Task.perturb does not support subsecond timestamps yet: "
+                        f"{table.name}.{name} is declared in {dtype.unit!r} ticks, and "
+                        "variants are rebuilt by the in-memory sample builder, which "
+                        "keeps whole seconds; see the limitations page"
+                    )
         server = self.__dict__.get("_serving")
         if server is None:
             server = self.__dict__["_serving"] = ServingAssembler(self.to_artifact())
