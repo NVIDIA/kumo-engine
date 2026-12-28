@@ -551,6 +551,33 @@ fn whole_decimal_i256(value: arrow_buffer::i256, scale: i8) -> Result<num_bigint
     Ok(apply_decimal_scale_i256(value, i32::from(scale)))
 }
 
+fn list_slice_bounds(array: &ArrayRef, row: usize) -> Option<(usize, usize, &ArrayRef)> {
+    if let Some(list) = array.as_any().downcast_ref::<arrow_array::ListArray>() {
+        let offsets = list.value_offsets();
+        Some((
+            offsets[row] as usize,
+            offsets[row + 1] as usize,
+            list.values(),
+        ))
+    } else if let Some(list) = array.as_any().downcast_ref::<arrow_array::LargeListArray>() {
+        let offsets = list.value_offsets();
+        Some((
+            offsets[row] as usize,
+            offsets[row + 1] as usize,
+            list.values(),
+        ))
+    } else if let Some(list) = array
+        .as_any()
+        .downcast_ref::<arrow_array::FixedSizeListArray>()
+    {
+        let start = list.value_offset_at(row);
+        let end = start + list.value_length() as usize;
+        Some((start, end, list.values()))
+    } else {
+        None
+    }
+}
+
 fn list_elements<T>(
     values: &ArrayRef,
     start: usize,
@@ -3060,29 +3087,7 @@ impl<'p> RowAccess<'p> {
             let parsed = parse_string_as_float32_array(str_arr.value(self.row))?;
             return Ok(Some(f(&parsed)?));
         }
-        let (start, end, values) = if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::ListArray>()
-        {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) = array.as_any().downcast_ref::<arrow_array::LargeListArray>() {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
-        {
-            let start = list.value_offset_at(self.row) as usize;
-            let end = start + list.value_length() as usize;
-            (start, end, list.values())
-        } else {
+        let Some((start, end, values)) = list_slice_bounds(&array, self.row) else {
             return Err(anyhow!("list cast"));
         };
         match values.data_type() {
@@ -3170,29 +3175,7 @@ impl<'p> RowAccess<'p> {
                 values: FloatListValues::Parsed(parsed),
             }));
         }
-        let (start, end, values) = if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::ListArray>()
-        {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) = array.as_any().downcast_ref::<arrow_array::LargeListArray>() {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
-        {
-            let start = list.value_offset_at(self.row) as usize;
-            let end = start + list.value_length() as usize;
-            (start, end, list.values())
-        } else {
+        let Some((start, end, values)) = list_slice_bounds(&array, self.row) else {
             return Err(anyhow!("list cast"));
         };
         let values = match values.data_type() {
@@ -3280,29 +3263,7 @@ impl<'p> RowAccess<'p> {
                 values: IntListValues::Parsed(parsed),
             }));
         }
-        let (start, end, values) = if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::ListArray>()
-        {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) = array.as_any().downcast_ref::<arrow_array::LargeListArray>() {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
-        {
-            let start = list.value_offset_at(self.row) as usize;
-            let end = start + list.value_length() as usize;
-            (start, end, list.values())
-        } else {
+        let Some((start, end, values)) = list_slice_bounds(&array, self.row) else {
             return Err(anyhow!(
                 "ingest type mismatch: column={} row={} declared=Int*Array \
                  but parquet column is neither a list nor a string scalar \
@@ -3400,28 +3361,8 @@ impl<'p> RowAccess<'p> {
                 values: StringListValues::Parsed(parsed),
             }));
         }
-        let (start, end, values) = if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::ListArray>()
-        {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) = array.as_any().downcast_ref::<arrow_array::LargeListArray>() {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
-        {
-            let start = list.value_offset_at(self.row) as usize;
-            let end = start + list.value_length() as usize;
-            (start, end, list.values())
+        let (start, end, values) = if let Some(bounds) = list_slice_bounds(&array, self.row) {
+            bounds
         } else if let Some(delim) = multicat_delim.as_deref() {
             return Ok(self
                 .with_string(idx, |text| Ok(split_multicat_string(text, delim)))?
@@ -3496,29 +3437,7 @@ impl<'p> RowAccess<'p> {
             let f64_vec: Vec<f64> = parsed.iter().map(|&v| v as f64).collect();
             return Ok(Some(f(&f64_vec)?));
         }
-        let (start, end, values) = if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::ListArray>()
-        {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) = array.as_any().downcast_ref::<arrow_array::LargeListArray>() {
-            let offsets = list.value_offsets();
-            (
-                offsets[self.row] as usize,
-                offsets[self.row + 1] as usize,
-                list.values(),
-            )
-        } else if let Some(list) =
-            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
-        {
-            let start = list.value_offset_at(self.row) as usize;
-            let end = start + list.value_length() as usize;
-            (start, end, list.values())
-        } else {
+        let Some((start, end, values)) = list_slice_bounds(&array, self.row) else {
             return Err(anyhow!("list cast"));
         };
         let Some(values_arr) = values.as_any().downcast_ref::<arrow_array::Float64Array>() else {
