@@ -13,9 +13,12 @@ from kumo_s3.session import AWS_NAMESPACE, ambient_session, bucket_region, files
 #: those: everything eager above is the binding the platform uses too, and
 #: stays cheap for it.
 _LAZY_EXPORTS = {
+    "AlreadyExistsError": "object_store",
     "S3SourceBackend": "backend",
     "S3SinkBackend": "sink",
     "probe": "backend",
+    "put_object_if_absent": "object_store",
+    "s3_client": "object_store",
     "source_access": "access",
 }
 

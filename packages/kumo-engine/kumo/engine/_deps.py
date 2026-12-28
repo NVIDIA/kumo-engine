@@ -8,6 +8,7 @@ import importlib
 import os
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -304,10 +305,25 @@ def _store(asset: Asset, sha256: str, settings: Any) -> Optional[str]:
         if filesystem.get_file_info(marker).is_file:
             return settings.root.uri(relative)
         _prepared(filesystem, root)
-        for name, path in asset.files().items():
+        files = list(asset.files().items())
+
+        def _upload(item: Tuple[str, Path]) -> None:
+            name, path = item
             with open(path, 'rb') as reader, \
                     filesystem.open_output_stream(f'{root}/{name}') as writer:
                 shutil.copyfileobj(reader, writer, 1 << 20)
+
+        if len(files) > 1:
+            from kumo.engine._artifact_transfer import (
+                artifact_transfer_workers,
+            )
+
+            workers = min(artifact_transfer_workers(), len(files))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_upload, files))
+        else:
+            for item in files:
+                _upload(item)
         location = settings.root.uri(relative)
         with filesystem.open_output_stream(marker) as writer:
             writer.write(manifest_bytes(_manifest(asset, sha256, location)))
@@ -349,15 +365,30 @@ def _fetch(connector: Any, path: str, sha256: str) -> Optional[Path]:
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = Path(tempfile.mkdtemp(prefix=f'.{sha256}-', dir=target.parent))
     try:
-        for info in filesystem.get_file_info(FileSelector(root,
-                                                          recursive=True)):
-            if info.type != FileType.File:
-                continue
+        entries = [
+            info for info in filesystem.get_file_info(
+                FileSelector(root, recursive=True))
+            if info.type == FileType.File
+        ]
+
+        def _download(info: Any) -> None:
             local = partial / info.path[len(root) + 1:]
             local.parent.mkdir(parents=True, exist_ok=True)
             with filesystem.open_input_stream(info.path) as reader, \
                     open(local, 'wb') as writer:
                 shutil.copyfileobj(reader, writer, 1 << 20)
+
+        if len(entries) > 1:
+            from kumo.engine._artifact_transfer import (
+                artifact_transfer_workers,
+            )
+
+            workers = min(artifact_transfer_workers(), len(entries))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_download, entries))
+        else:
+            for info in entries:
+                _download(info)
         try:
             partial.rename(target)
         except OSError:
