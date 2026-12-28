@@ -1,24 +1,24 @@
 {
   "by_category": {
     "books": {
-      "mean": -0.05,
-      "mean_abs": 0.14,
-      "users": 77
+      "bought": 77,
+      "mean": -0.04,
+      "mean_abs": 0.11
     },
     "games": {
-      "mean": 1.15,
-      "mean_abs": 1.15,
-      "users": 58
+      "bought": 58,
+      "mean": 0.66,
+      "mean_abs": 0.66
     },
     "music": {
+      "bought": 74,
       "mean": 0.0,
-      "mean_abs": 0.1,
-      "users": 74
+      "mean_abs": 0.07
     },
     "segment": {
+      "bought": 100,
       "mean": -0.01,
-      "mean_abs": 0.07,
-      "users": 100
+      "mean_abs": 0.07
     }
   },
   "one_user": {
