@@ -19,6 +19,7 @@ use diskgraph_fs::{
     CloudTransfer, CloudTransferConfig, GcsConfig, S3Config,
 };
 use diskgraph_ingest::coercion::CoercionMode;
+use diskgraph_ingest::column_inference::arrow_datatype_to_ingested_type;
 use diskgraph_ingest::config_converter::map_kumo_dtype;
 use diskgraph_ingest::graph_config::{
     ColumnSpec, DataSource, EdgeTableSpec, FKeySpec, ForeignKeySpec, GraphConfig, IngestedType,
@@ -1011,52 +1012,11 @@ pub(crate) fn infer_parquet_schema_from_arrow(
                 field.name()
             ));
         }
-        let (fixed_len, precision, scale) = arrow_type_metadata(field.data_type())?;
-        let mut ingested_dtype = match field.data_type() {
-            DataType::Float64 => IngestedType::Float64,
-            DataType::List(field)
-            | DataType::LargeList(field)
-            | DataType::FixedSizeList(field, _) => match field.data_type() {
-                DataType::Float16 => IngestedType::Float16Array,
-                DataType::Float32 => IngestedType::Float32Array,
-                DataType::Float64 => IngestedType::Float64Array,
-                // Pick the smallest signed width that losslessly fits each Arrow
-                // type, matching the scalar inference policy below. UInt32/UInt64
-                // stay on Int64Array (today's behavior — tightening that is
-                // a separate change).
-                DataType::Int8 => IngestedType::Int8Array,
-                DataType::Int16 | DataType::UInt8 => IngestedType::Int16Array,
-                DataType::Int32 | DataType::UInt16 => IngestedType::Int32Array,
-                DataType::Int64 | DataType::UInt32 | DataType::UInt64 => IngestedType::Int64Array,
-                DataType::Utf8 | DataType::LargeUtf8 => IngestedType::StringArray,
-                _ => return Err(anyhow!("unsupported list type {}", field.data_type())),
-            },
-            DataType::Int8 => IngestedType::Int8,
-            DataType::Int16 => IngestedType::Int16,
-            DataType::Int32 => IngestedType::Int32,
-            DataType::Int64 => IngestedType::Int64,
-            DataType::UInt8 => IngestedType::UInt8,
-            DataType::UInt16 => IngestedType::UInt16,
-            DataType::UInt32 => IngestedType::UInt32,
-            DataType::UInt64 => IngestedType::UInt64,
-            DataType::Float32 => IngestedType::Float32,
-            DataType::Boolean => IngestedType::Bool,
-            DataType::Utf8 | DataType::LargeUtf8 => IngestedType::String,
-            DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_) => {
-                IngestedType::Bytes
-            }
-            DataType::Date32 => IngestedType::Date,
-            DataType::Timestamp(_, _) => IngestedType::Timestamp,
-            DataType::Decimal128(_, _) => IngestedType::Decimal128,
-            DataType::Decimal256(_, _) => IngestedType::Decimal256,
-            _ => {
-                return Err(anyhow!(
-                    "unsupported parquet type {} for column {}",
-                    field.data_type(),
-                    field.name()
-                ))
-            }
-        };
+        let inferred = arrow_datatype_to_ingested_type(field.data_type())?;
+        let mut ingested_dtype = inferred.ingested_dtype;
+        let fixed_len = inferred.fixed_len;
+        let precision = inferred.precision;
+        let scale = inferred.scale;
         if matches!(
             field.data_type(),
             DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_)
@@ -1317,103 +1277,6 @@ fn apply_string_stats_overrides(columns: &mut [ColumnSpec], stats: &[Option<Colu
             }
         }
     }
-}
-
-fn arrow_type_metadata(
-    source_dtype: &DataType,
-) -> Result<(Option<usize>, Option<u32>, Option<i32>)> {
-    let mut precision = None;
-    let mut scale = None;
-    let mut fixed_len = None;
-    match source_dtype {
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64
-        | DataType::Float32
-        | DataType::Float64
-        | DataType::Boolean
-        | DataType::Utf8
-        | DataType::LargeUtf8
-        | DataType::Binary
-        | DataType::LargeBinary
-        | DataType::Date32
-        | DataType::Timestamp(_, _) => {}
-        DataType::FixedSizeBinary(len) => {
-            fixed_len = Some(*len as usize);
-        }
-        DataType::Decimal128(p, s) => {
-            precision = Some(*p as u32);
-            scale = Some(*s as i32);
-        }
-        DataType::Decimal256(p, s) => {
-            precision = Some(*p as u32);
-            scale = Some(*s as i32);
-        }
-        DataType::List(field) | DataType::LargeList(field) => match field.data_type() {
-            DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Utf8
-            | DataType::LargeUtf8 => {}
-            _ => {
-                return Err(anyhow!(
-                    "unsupported list element type {} for field {}",
-                    field.data_type(),
-                    field.name()
-                ))
-            }
-        },
-        DataType::FixedSizeList(field, len) => {
-            if *len < 0 {
-                return Err(anyhow!(
-                    "invalid fixed-size list length {} for field {}",
-                    len,
-                    field.name()
-                ));
-            }
-            match field.data_type() {
-                DataType::Float16
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64 => {
-                    fixed_len = Some(*len as usize);
-                }
-                DataType::Utf8 | DataType::LargeUtf8 => {
-                    // GraphConfig validation and RowPack only support fixed_len
-                    // on string/bytes scalars and numeric arrays, not StringArray.
-                }
-                _ => {
-                    return Err(anyhow!(
-                        "unsupported list element type {} for field {}",
-                        field.data_type(),
-                        field.name()
-                    ))
-                }
-            }
-        }
-        _ => return Err(anyhow!("unsupported arrow type {}", source_dtype)),
-    };
-    Ok((fixed_len, precision, scale))
 }
 
 fn infer_csv_schema(

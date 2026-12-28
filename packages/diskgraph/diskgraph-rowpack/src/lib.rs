@@ -7772,10 +7772,8 @@ fn decode_and_append_to_builder(
                             }
                             let (head, tail) = data.split_at(byte_len);
                             *data = tail;
-                            for chunk in head.chunks_exact(2) {
-                                scratch
-                                    .float16
-                                    .push(f16::from_le_bytes([chunk[0], chunk[1]]));
+                            for &chunk in head.as_chunks::<2>().0 {
+                                scratch.float16.push(f16::from_le_bytes(chunk));
                             }
                         }
                         other => {
