@@ -21,6 +21,7 @@ pub mod graph_config;
 pub mod index_metadata;
 pub mod io;
 pub mod mapping;
+pub mod parquet_schema;
 pub mod progress;
 pub mod sample_weight;
 pub mod scratch;

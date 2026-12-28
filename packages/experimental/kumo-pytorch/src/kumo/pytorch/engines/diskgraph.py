@@ -90,7 +90,13 @@ from kumo.pytorch.engine import AnchorTask, GraphRoot, SampleSource, register_en
 from kumo.pytorch.engines.parquet_anchors import ParquetAnchors, check_parquet_anchors
 from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED, Unsupported
 from kumo.pytorch.index_binding import IndexBinding, open_index
-from kumo.pytorch.materialization import _DiskGraphIndex, ensure_diskgraph_index
+from kumo.pytorch.materialization import (
+    ParquetSchemaSnapshot,
+    _DiskGraphIndex,
+    _files_snapshot_key,
+    _read_parquet_schemas,
+    ensure_diskgraph_index,
+)
 from kumo.pytorch.spec import DataLoaderSpec, ValidationIssue
 
 __all__ = ["DiskGraphEngine"]
@@ -317,6 +323,7 @@ class DiskGraphEngine:
         self.encoder_cutoffs = tuple(
             dict.fromkeys(cutoff_nanos(value) for value in encoder_cutoffs)
         )
+        self._parquet_schema_cache: dict[str, ParquetSchemaSnapshot] = {}
 
     @classmethod
     def from_snapshot(
@@ -354,10 +361,32 @@ class DiskGraphEngine:
             raise AttributeError("schema is available on from_snapshot engines")
         return self._binding.schema
 
-    def _resolve_index_schema(self, schema: DataSchema) -> DataSchema:
-        if self._binding is None:
+    def resolve_schema(self, schema: DataSchema, dataset: Dataset | None) -> DataSchema:
+        """Resolve omitted or stored column types through DiskGraph.
+
+        Existing-index engines (``from_snapshot``) resolve against the stored
+        index schema without reading external sources. Dataset engines inspect
+        local Parquet footers in parallel using DiskGraph's native reader
+        (falling back to PyArrow when the native binding is unavailable) and
+        cache the physical schemas for reuse during index compilation.
+        """
+        if self._binding is not None:
+            if dataset is not None:
+                raise ValueError("an existing-index engine does not accept Dataset")
+            return self._binding.resolve(schema)[0]
+        if dataset is None:
             raise ValueError("dataset is required unless the engine binds an existing index")
-        return self._binding.resolve(schema)[0]
+
+        def read_table_schemas(table_name: str, paths: Sequence[str]) -> Mapping[str, Any]:
+            snapshot_key = _files_snapshot_key(paths)
+            cached = self._parquet_schema_cache.get(table_name)
+            if cached is not None and cached[0] == snapshot_key:
+                return cached[1]
+            schemas = _read_parquet_schemas(paths, num_threads=self.num_threads)
+            self._parquet_schema_cache[table_name] = (snapshot_key, schemas)
+            return schemas
+
+        return dataset._resolve_schema_with_reader(schema, read_schemas=read_table_schemas)
 
     def _check_binding(self, dataset: Dataset | None, schema: DataSchema):
         if self._binding is not None and dataset is not None:
@@ -370,7 +399,7 @@ class DiskGraphEngine:
             )
         if dataset is None:
             try:
-                self._resolve_index_schema(schema)
+                self.resolve_schema(schema, None)
             except ValueError as error:
                 return (ValidationIssue("schema", str(error)),)
         return ()
@@ -551,6 +580,7 @@ class DiskGraphEngine:
             num_threads=self.num_threads,
             column_stats=(column_stats, self.encoder_cutoffs) if ingests else None,
             index_build_id=self.index_build_id,
+            resolved_schemas=self._parquet_schema_cache,
         )
         return DiskGraphSource(
             artifact,

@@ -62,6 +62,12 @@ class InMemoryEngine:
             ),
         )
 
+    def resolve_schema(self, schema: DataSchema, dataset: Dataset | None) -> DataSchema:
+        """Resolve omitted column types by delegating to the dataset."""
+        if dataset is None:
+            raise ValueError("dataset is required for schema resolution")
+        return dataset.resolve_schema(schema)
+
     def open(self, dataset: Dataset, schema: DataSchema) -> SampleSource:
         tables = {}
         for table, source in dataset.tables.items():

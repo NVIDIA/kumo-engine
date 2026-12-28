@@ -20,7 +20,7 @@ A `Dataset` names no engine and, apart from in-memory rows, is serializable.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from glob import glob, has_magic
 from pathlib import Path
@@ -91,9 +91,21 @@ class Parquet:
         import pyarrow.parquet as pq
 
         binding = None
+        seen_ids: set[int] = set()
+        seen_names: set[tuple[str, ...]] = set()
         for path in _local_parquet_files(self.path) if file_columns is None else file_columns:
             try:
                 names = pq.read_schema(path).names if file_columns is None else file_columns[path]
+                if binding is not None:
+                    names_id = id(names)
+                    if names_id in seen_ids:
+                        continue
+                    names_key = tuple(names)
+                    if names_key in seen_names:
+                        seen_ids.add(names_id)
+                        continue
+                else:
+                    names_key = tuple(names)
                 duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
                 if duplicates:
                     raise ValueError(f"duplicate physical column names {duplicates}")
@@ -121,6 +133,8 @@ class Parquet:
                         f"column binding differs across Parquet files: {current!r} != {binding!r}"
                     )
                 binding = current
+                seen_names.add(names_key)
+                seen_ids.add(id(names))
             except _MissingParquetColumns:
                 raise
             except (ValueError, OSError) as error:
@@ -200,7 +214,29 @@ class Dataset:
 
     def resolve_schema(self, schema: DataSchema) -> DataSchema:
         """Fill omitted types from Parquet metadata, without reading rows."""
-        import pyarrow.parquet as pq
+        return self._resolve_schema_with_reader(schema)
+
+    def _resolve_schema_with_reader(
+        self,
+        schema: DataSchema,
+        *,
+        read_schemas: Callable[[str, Sequence[str]], Mapping[str, Any]] | None = None,
+    ) -> DataSchema:
+        """Fill omitted types using a pluggable Parquet footer reader."""
+        if read_schemas is None:
+
+            def _pyarrow_read_schemas(_table_name: str, paths: Sequence[str]) -> dict[str, Any]:
+                import pyarrow.parquet as pq
+
+                result: dict[str, Any] = {}
+                for path in paths:
+                    try:
+                        result[path] = pq.read_schema(path)
+                    except (ValueError, OSError) as error:
+                        raise ValueError(f"in {path!r}: {error}") from error
+                return result
+
+            read_schemas = _pyarrow_read_schemas
 
         tables = []
         errors = []
@@ -217,14 +253,30 @@ class Dataset:
                 tables.append(table)
                 continue
             try:
+                paths = _local_parquet_files(source.path)
+                schemas = read_schemas(table.name, paths)
+                names_by_schema_id: dict[int, tuple[str, ...]] = {}
+                file_columns: dict[str, tuple[str, ...]] = {}
+                for path, physical in schemas.items():
+                    sid = id(physical)
+                    names = names_by_schema_id.get(sid)
+                    if names is None:
+                        names = tuple(physical.names)
+                        names_by_schema_id[sid] = names
+                    file_columns[path] = names
                 binding = source._bind_columns(
-                    None if table.columns is None else tuple(table.columns)
+                    None if table.columns is None else tuple(table.columns),
+                    file_columns=file_columns,
                 )
                 columns = dict.fromkeys(binding) if table.columns is None else dict(table.columns)
                 declared_columns = table.columns or {}
-                for path in _local_parquet_files(source.path):
+                checked_schema_ids: set[int] = set()
+                last_path = paths[-1]
+                for path, metadata in schemas.items():
+                    sid = id(metadata)
+                    if sid in checked_schema_ids:
+                        continue
                     try:
-                        metadata = pq.read_schema(path)
                         for name, expected in columns.items():
                             actual = DType.from_arrow(metadata.field(binding[name]).type)
                             if expected is None:
@@ -239,10 +291,11 @@ class Dataset:
                                 )
                     except (KeyError, ValueError, OSError) as error:
                         raise ValueError(f"in {path!r}: {error}") from error
+                    checked_schema_ids.add(sid)
                 try:
                     tables.append(replace(table, columns=columns))
                 except ValueError as error:
-                    raise ValueError(f"in {path!r}: {error}") from error
+                    raise ValueError(f"in {last_path!r}: {error}") from error
             except _MissingParquetColumns as error:
                 errors.append(f"bind {table.name} in {error.path!r}: {error}")
                 tables.append(table)

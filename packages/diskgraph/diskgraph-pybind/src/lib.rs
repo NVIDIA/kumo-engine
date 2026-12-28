@@ -192,6 +192,7 @@ mod custom_tt_contract;
 mod custom_tt_entry;
 mod exact_quantiles;
 mod index_metadata;
+mod parquet_schema;
 mod runtime_batch_iterator;
 mod sampling_plan;
 mod string_lookup;
@@ -2055,6 +2056,10 @@ fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<DiskManager>()?;
     m.add_function(wrap_pyfunction!(estimate_ingest_size, m)?)?;
     m.add_function(wrap_pyfunction!(index_metadata::read_index_metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        parquet_schema::read_parquet_schema_parallel,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(success_marker::read_success_marker, m)?)?;
     m.add_function(wrap_pyfunction!(success_marker::write_success_marker, m)?)?;
     m.add_function(wrap_pyfunction!(success_marker::touch_success_marker, m)?)?;

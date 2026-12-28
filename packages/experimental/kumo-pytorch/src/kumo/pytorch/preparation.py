@@ -146,10 +146,18 @@ def _check(
     try:
         # Keep reporting declaration issues for a bad binding when types are
         # already known, but never read metadata through a missing binding.
-        if dataset is None and not issues:
-            assert isinstance(engine, ExistingIndexEngine)
-            contract = replace(contract, schema=engine._resolve_index_schema(contract.schema))
-        contract = contract.resolve(dataset=None if issues else dataset)
+        if not issues:
+            resolver = getattr(engine, "resolve_schema", None)
+            if resolver is not None:
+                resolved_schema = resolver(contract.schema, dataset)
+                contract = (
+                    contract
+                    if resolved_schema is contract.schema
+                    else replace(contract, schema=resolved_schema)
+                )
+            contract = contract.resolve(dataset=dataset if resolver is None else None)
+        else:
+            contract = contract.resolve(dataset=None)
     except (ValueError, KeyError, OSError) as error:
         if not issues:
             issues.append(

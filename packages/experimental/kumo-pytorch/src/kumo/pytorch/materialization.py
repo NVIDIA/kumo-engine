@@ -33,6 +33,44 @@ from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED
 _MANIFEST = "index_manifest.json"
 _MANIFEST_VERSION = 3
 
+ParquetSchemaSnapshot = tuple[tuple[tuple[str, int, int], ...], Mapping[str, Any]]
+
+
+def _files_snapshot_key(paths: Sequence[str]) -> tuple[tuple[str, int, int], ...]:
+    result = []
+    for path in paths:
+        stat = Path(path).stat()
+        result.append((path, stat.st_size, stat.st_mtime_ns))
+    return tuple(result)
+
+
+def _read_parquet_schemas(
+    paths: Sequence[str],
+    *,
+    num_threads: int | None = None,
+) -> dict[str, Any]:
+    """Read Arrow schemas for local Parquet paths, using Rust Rayon when available."""
+    if not paths:
+        return {}
+    reader = None
+    try:
+        diskgraph = _import_diskgraph()
+        reader = getattr(diskgraph, "read_parquet_schema_parallel", None)
+    except ImportError:
+        reader = None
+    if reader is not None:
+        schemas = reader(list(paths), num_threads=num_threads)
+        return dict(zip(paths, schemas, strict=True))
+    import pyarrow.parquet as pq
+
+    result: dict[str, Any] = {}
+    for path in paths:
+        try:
+            result[path] = pq.read_schema(path)
+        except (ValueError, OSError) as error:
+            raise ValueError(f"in {path!r}: {error}") from error
+    return result
+
 
 @dataclass(frozen=True)
 class _DiskGraphIndex:
@@ -82,6 +120,7 @@ def ensure_diskgraph_index(
     dataset_name: str = "default",
     column_stats: tuple[Sequence[StatRequest], Sequence[int | None]] | None = None,
     index_build_id: str | None = None,
+    resolved_schemas: Mapping[str, ParquetSchemaSnapshot] | None = None,
 ) -> _DiskGraphIndex:
     """Reuse or build the base index while opening a DiskGraph engine.
 
@@ -118,6 +157,9 @@ def ensure_diskgraph_index(
         dataset,
         num_shards=num_shards,
         dataset_name=dataset_name,
+        num_threads=num_threads,
+        resolved_schemas=resolved_schemas,
+        physical_snapshot=physical_snapshot,
     )
     config_json = json.dumps(config, sort_keys=True, separators=(",", ":"))
     stats_options = {}
@@ -228,10 +270,12 @@ def _compile_diskgraph_config(
     *,
     num_shards: int,
     dataset_name: str,
+    num_threads: int | None = None,
+    resolved_schemas: Mapping[str, ParquetSchemaSnapshot] | None = None,
+    physical_snapshot: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     try:
         import pyarrow as pa
-        import pyarrow.parquet as pq
     except ImportError as error:  # pragma: no cover - installed with DiskGraph
         raise ImportError("DiskGraph materialization requires pyarrow") from error
 
@@ -250,26 +294,53 @@ def _compile_diskgraph_config(
                 f"local Parquet paths are required; got {source.path!r}"
             )
         paths = _local_parquet_files(source.path)
-        schemas = {}
-        for path in paths:
+        schemas = None
+        if resolved_schemas is not None:
+            cached = resolved_schemas.get(table.name)
+            if cached is not None:
+                if physical_snapshot is not None and table.name in physical_snapshot:
+                    expected_key = tuple(
+                        (item["path"], item["size"], item["mtime_ns"])
+                        for item in physical_snapshot[table.name]["files"]
+                    )
+                else:
+                    expected_key = _files_snapshot_key(paths)
+                if cached[0] == expected_key:
+                    schemas = cached[1]
+        if schemas is None:
             try:
-                schemas[path] = pq.read_schema(path)
+                schemas = _read_parquet_schemas(paths, num_threads=num_threads)
             except Exception as error:
                 raise ValueError(
-                    f"table {table.name!r}: cannot read Parquet schema from {path}: {error}"
+                    f"table {table.name!r}: cannot read Parquet schema: {error}"
                 ) from error
+        names_by_schema_id: dict[int, tuple[str, ...]] = {}
+        file_columns: dict[str, tuple[str, ...]] = {}
+        for path, physical in schemas.items():
+            sid = id(physical)
+            names = names_by_schema_id.get(sid)
+            if names is None:
+                names = tuple(physical.names)
+                names_by_schema_id[sid] = names
+            file_columns[path] = names
         try:
             binding = source._bind_columns(
                 tuple(table.columns),
-                file_columns={path: schema.names for path, schema in schemas.items()},
+                file_columns=file_columns,
             )
         except _MissingParquetColumns as error:
             raise ValueError(f"Parquet table {table.name!r} in {error.path!r} {error}") from error
         except (ValueError, OSError) as error:
             raise ValueError(f"bind {table.name} {error}") from error
         source_types[table.name] = {}
+        checked_source_types: dict[int, dict[str, str]] = {}
         for path, physical in schemas.items():
-            source_types[table.name][path] = {}
+            sid = id(physical)
+            cached_types = checked_source_types.get(sid)
+            if cached_types is not None:
+                source_types[table.name][path] = dict(cached_types)
+                continue
+            col_types: dict[str, str] = {}
             for name, declared in table.columns.items():
                 actual = physical.field(binding[name]).type
                 try:
@@ -295,7 +366,9 @@ def _compile_diskgraph_config(
                         f"physical {actual} resolves to {resolved!r}; supply matching typed data"
                         + _float_integer_hint(resolved, declared)
                     )
-                source_types[table.name][path][name] = str(actual)
+                col_types[name] = str(actual)
+            checked_source_types[sid] = col_types
+            source_types[table.name][path] = col_types
         configs[table.name] = {
             "name": table.name,
             "columns": [
