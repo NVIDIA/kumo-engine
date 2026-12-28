@@ -461,11 +461,69 @@ fn promote_legacy_cloud_parquet_table(
     Ok(())
 }
 
+const SOURCE_SCHEMA_THREADS_ENV: &str = "DISKGRAPH_SOURCE_SCHEMA_THREADS";
+const DEFAULT_SOURCE_SCHEMA_THREADS_MAX: usize = 128;
+
+#[cfg(unix)]
+fn soft_open_file_limit() -> Option<usize> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return None;
+    }
+    if lim.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    usize::try_from(lim.rlim_cur).ok()
+}
+
+#[cfg(not(unix))]
+fn soft_open_file_limit() -> Option<usize> {
+    None
+}
+
+fn source_schema_threads_for(
+    file_count: usize,
+    parallelism: usize,
+    env_override: Option<&str>,
+    soft_nofile: Option<usize>,
+) -> usize {
+    let fd_cap = soft_nofile.map_or(usize::MAX, |limit| (limit / 4).max(1));
+    let parsed_override = env_override.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match trimmed.parse::<usize>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                tracing::warn!(
+                    env = SOURCE_SCHEMA_THREADS_ENV,
+                    value = raw,
+                    "ignoring invalid DISKGRAPH_SOURCE_SCHEMA_THREADS override"
+                );
+                None
+            }
+        }
+    });
+    let desired = parsed_override.unwrap_or_else(|| {
+        parallelism
+            .saturating_mul(2)
+            .clamp(2, DEFAULT_SOURCE_SCHEMA_THREADS_MAX)
+    });
+    desired.min(fd_cap).max(1).min(file_count.max(1))
+}
+
 fn source_schema_threads(file_count: usize) -> usize {
-    effective_parallelism()
-        .saturating_mul(2)
-        .clamp(2, 32)
-        .min(file_count.max(1))
+    let env_override = std::env::var(SOURCE_SCHEMA_THREADS_ENV).ok();
+    source_schema_threads_for(
+        file_count,
+        effective_parallelism(),
+        env_override.as_deref(),
+        soft_open_file_limit(),
+    )
 }
 
 fn load_parquet_source_schemas(
@@ -18310,7 +18368,7 @@ fn format_decimal_from_bigint(value: &num_bigint::BigInt, scale: i32) -> String 
 
 #[cfg(test)]
 mod tests_cgroup {
-    use super::{choose_ingest_num_shards, table_sized_bytes};
+    use super::{choose_ingest_num_shards, source_schema_threads_for, table_sized_bytes};
 
     #[test]
     fn pinned_shard_count_cannot_weaken_ingest_memory_floor() {
@@ -18326,5 +18384,58 @@ mod tests_cgroup {
         let local = table_sized_bytes(None, || 20);
         let zero_declared = table_sized_bytes(Some(0), || 30);
         assert_eq!(declared + local + zero_declared, 60);
+    }
+
+    #[test]
+    fn source_schema_threads_default_cap_override_and_fd_limit() {
+        // Default raises cap from 32 to 128 on high-core hosts.
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, None, Some(10_240)),
+            128
+        );
+        assert_eq!(
+            source_schema_threads_for(100_000, 128, None, Some(10_240)),
+            128
+        );
+        // Small hosts keep 2x parallelism with minimum 2.
+        assert_eq!(source_schema_threads_for(100, 4, None, Some(10_240)), 8);
+        assert_eq!(source_schema_threads_for(100, 1, None, Some(10_240)), 2);
+        // Clamped by file_count (at least 1).
+        assert_eq!(source_schema_threads_for(5, 64, None, Some(10_240)), 5);
+        assert_eq!(source_schema_threads_for(0, 64, None, Some(10_240)), 1);
+
+        // Explicit DISKGRAPH_SOURCE_SCHEMA_THREADS override.
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("200"), Some(10_240)),
+            200
+        );
+        assert_eq!(
+            source_schema_threads_for(10, 64, Some("200"), Some(10_240)),
+            10
+        );
+        // Invalid or zero overrides fall back to default.
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("0"), Some(10_240)),
+            128
+        );
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("not-a-number"), Some(10_240)),
+            128
+        );
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("  "), Some(10_240)),
+            128
+        );
+
+        // Respects soft RLIMIT_NOFILE cap (soft_nofile / 4, minimum 1).
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, None, Some(256)),
+            64
+        );
+        assert_eq!(
+            source_schema_threads_for(100_000, 64, Some("200"), Some(128)),
+            32
+        );
+        assert_eq!(source_schema_threads_for(100_000, 64, None, Some(2)), 1);
     }
 }
