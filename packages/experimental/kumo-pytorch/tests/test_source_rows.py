@@ -135,3 +135,8 @@ def test_keyless_lookup_omits_missing_row_ids(tmp_path, engine, shards):
             assert mixed.to_pylist() == single[ids[0]] + single[ids[1]] + single[ids[0]]
             empty = lookup(missing)
             assert empty.num_rows == 0 and empty.schema == TABLES["orders"].schema
+            # A null ID names no stored row, so it is left out like a missing one.
+            nullable = lookup([ids[0], None, ids[1], ids[0]])
+            assert nullable.to_pylist() == single[ids[0]] + single[ids[1]] + single[ids[0]]
+            nulls = lookup([None, None])
+            assert nulls.num_rows == 0 and nulls.schema == TABLES["orders"].schema
