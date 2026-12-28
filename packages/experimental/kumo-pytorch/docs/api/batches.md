@@ -630,9 +630,9 @@ row per event read for a sample:
 - `table`: the source table.
 - `key`: the source primary key in its declared Arrow type, or, for a
   keyless table, the engine's row ID. Keyless IDs are stable for one index
-  on one engine, not across engines. When the components of one input key
-  their tables with different types, keys are strings, with binary keys in
-  hex.
+  on one engine, not across engines. When the components an input
+  declares key their tables with different types, keys are strings, with
+  binary keys in hex, in every batch, whichever components it read.
 - `time`: the event time, in `Batch.metadata["timestamp_unit"]`
   (seconds when absent).
 - `excluded`: true for an event the engine returned but the input left

@@ -419,6 +419,55 @@ def test_a_batch_without_events_has_empty_provenance():
     assert batch.metadata["provenance"].events["history"].num_rows == 0
 
 
+@pytest.mark.parametrize("engine,output_format", ROUTES)
+def test_mixed_key_type_does_not_depend_on_the_batch(tmp_path, engine, output_format):
+    # `history` and `stream` declare orders (string keys) and visits (int64
+    # keys), so their keys are strings even in a batch that read only visits,
+    # or nothing; `nested` reads only orders and keeps their string type.
+    requests = [
+        api.SampleRequest("only-visits", 2, 13),
+        api.SampleRequest("both", 1, AT),
+        api.SampleRequest("nothing", 2, 5),
+    ]
+    dataset, anchors, bound = _binding(engine, tmp_path)
+    with api.prepare(_contract(), dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            runs = {
+                size: list(
+                    task.request_batches(
+                        requests, batch_size=size, output_format=output_format, provenance=True
+                    )
+                )
+                for size in (1, len(requests))
+            }
+    per_sample = {}
+    for size, batches in runs.items():
+        for name in ("history", "stream", "nested"):
+            tables = [batch.metadata["provenance"].events[name] for batch in batches]
+            assert {table.schema.field("key").type for table in tables} == {pa.string()}
+            pa.concat_tables(tables)  # one schema for the whole run
+        found = []
+        for batch in batches:
+            stream = batch.metadata["provenance"].events["stream"].to_pylist()
+            for sample in range(batch.batch_size):
+                found.append(
+                    {(row["table"], row["key"]) for row in stream if row["sample"] == sample}
+                )
+        per_sample[size] = found
+    # Every event the sample's cutoff admits, from the stored rows alone.
+    expected = [
+        {
+            (table, str(row["id"]))
+            for (table, _), row in _source_rows().items()
+            if row["user"] == request.entity_id
+            and row["time"] <= dt.datetime.fromtimestamp(request.as_of_time, UTC)
+        }
+        for request in requests
+    ]
+    assert expected[0] == {("visits", "101")} and not expected[2]
+    assert per_sample[1] == per_sample[len(requests)] == expected
+
+
 @pytest.mark.parametrize("key_type", ["int64", "string"])
 def test_current_and_history_components_keep_their_own_tables(key_type):
     # `events` and `current_events` are separate namespaces: one component name

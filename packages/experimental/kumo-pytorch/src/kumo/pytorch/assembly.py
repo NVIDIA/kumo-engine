@@ -248,16 +248,27 @@ def _key_strings(keys: Any) -> Any:
     return keys.cast(pa.string())
 
 
-def _typed_keys(origin: _RowOrigin, take: np.ndarray | None, types: Sequence[Any]) -> Any:
+def _typed_keys(
+    origin: _RowOrigin,
+    take: np.ndarray | None,
+    types: Sequence[Any],
+    declared: Sequence[Any] | None = None,
+) -> Any:
     """Keys of the ``take`` read rows, each in its component's declared type.
 
     ``types`` gives the Arrow key type per ``origin.names`` entry, or ``None``
-    to infer it. Components keyed by different types give strings.
+    to infer it. ``declared`` gives the key types of every component the
+    input declares, read in this batch or not (default: ``types``). When
+    those differ, keys are strings, so one input's key type never depends on
+    which components a batch happened to read.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    mixed = len({str(item) for item in types}) > 1
+    declared = types if declared is None else declared
+    mixed = len({str(item) for item in declared}) > 1
+    empty = pa.string() if mixed else declared[0] if declared else None
+    empty = pa.null() if empty is None else empty
     if isinstance(origin.keys, tuple):
         parts = [
             part.cast(dtype) if dtype is not None and part.type != dtype else part
@@ -266,12 +277,12 @@ def _typed_keys(origin: _RowOrigin, take: np.ndarray | None, types: Sequence[Any
         if mixed:
             parts = [_key_strings(part) for part in parts]
         if not parts:
-            return pa.array([], type=pa.null())
+            return pa.array([], type=empty)
         keys = pa.concat_arrays(parts) if len(parts) > 1 else parts[0]
         return keys if take is None else pc.take(keys, pa.array(take))
     rows = np.arange(len(origin.owners)) if take is None else take
     if not types:
-        return pa.array([], type=pa.null())
+        return pa.array([], type=empty)
     if not mixed:
         return pa.array([origin.keys[row] for row in rows.tolist()], type=types[0])
     codes = origin.components[rows]
@@ -1495,12 +1506,16 @@ def _masked_layout(targets, boundaries, layout, *, source_indices=None):
 
 
 def _event_provenance(
-    rows: _Rows, tables: Mapping[str, tuple[str | None, Any]], alive: np.ndarray | None = None
+    rows: _Rows,
+    tables: Mapping[str, tuple[str | None, Any]],
+    alive: np.ndarray | None = None,
+    components: Sequence[str] | None = None,
 ) -> Any:
     """One row per event read for a sample: retained events by row, then excluded.
 
     ``alive`` marks the retained rows that kept at least one token; the others
-    count as excluded.
+    count as excluded. ``components`` are the event declarations the input
+    reads, which fix its key type whether or not this batch read each one.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -1533,6 +1548,9 @@ def _event_provenance(
     names = pa.array(origin.names, type=pa.string())
     sources = pa.array([tables.get(name, (None, None))[0] for name in origin.names], pa.string())
     key_types = [tables.get(name, (None, None))[1] for name in origin.names]
+    declared = (
+        None if components is None else [tables.get(name, (None, None))[1] for name in components]
+    )
     indices = pa.array(codes)
     return pa.table(
         {
@@ -1541,7 +1559,7 @@ def _event_provenance(
             "position": pa.array(np.concatenate((position, missing)), mask=hidden),
             "component": pc.take(names, indices),
             "table": pc.take(sources, indices),
-            "key": _typed_keys(origin, take, key_types),
+            "key": _typed_keys(origin, take, key_types, declared),
             "time": origin.times if take is None else pc.take(origin.times, pa.array(take)),
             "excluded": pa.array(hidden),
         }
@@ -2765,7 +2783,10 @@ class PreparedBatchPlan:
             key = (id(rows[name]), None if alive is None else name)
             if key not in built:
                 built[key] = _event_provenance(
-                    rows[name], tables[self._event_collection(name)], alive
+                    rows[name],
+                    tables[self._event_collection(name)],
+                    alive,
+                    self._event_source(name).events,
                 )
             events[name] = built[key]
         tokens = {
@@ -3036,12 +3057,16 @@ class PreparedBatchPlan:
         self.__dict__["_provenance_keys_cache"] = result
         return result
 
-    def _event_collection(self, name: str) -> str:
-        """The event collection (``"history"`` or ``"current"``) an input reads."""
+    def _event_source(self, name: str) -> EventSource:
+        """The `EventSource` an input reads: its own, or its parent's for `EventsOf`."""
         source = self._prepared_inputs[name].spec.source
         if isinstance(source, EventsOf):
             source = self._prepared_inputs[source.input].spec.source
-        return getattr(source, "collection", "history")
+        return source
+
+    def _event_collection(self, name: str) -> str:
+        """The event collection (``"history"`` or ``"current"``) an input reads."""
+        return getattr(self._event_source(name), "collection", "history")
 
     def _provenance_tables(self) -> dict[str, dict[str, tuple[str | None, Any]]]:
         """Per event collection, each component's source table and primary-key Arrow type.
