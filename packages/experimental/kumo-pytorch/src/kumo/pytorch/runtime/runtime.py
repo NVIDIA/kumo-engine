@@ -70,6 +70,7 @@ from kumo.pytorch.runtime.shipping import (
     engine_spec,
     foreign_values,
     in_memory_sources,
+    index_key,
     restore_state,
     ship_dataset,
     ship_state,
@@ -560,6 +561,15 @@ def set_runtime(runtime: Runtime | None) -> None:
 
 
 @dataclass(frozen=True)
+class _PreparedPlan:
+    """What rank 0 hands the other ranks after opening the plan on the owner feeder (F6)."""
+
+    contract: DataLoaderSpec
+    snapshot: Artifact
+    dataset_fingerprint: str
+
+
+@dataclass(frozen=True)
 class _Handoff:
     """What rank 0 hands the other ranks after materializing: the task, opened everywhere."""
 
@@ -597,17 +607,49 @@ class HostedSource:
             "inference": inference,
         }
         rendezvous, topology, active = runtime._require_running()
-        if rendezvous.leader:
-            owner = topology.owner()
-            opened = runtime._control(owner).call("open_plan", **self._opening)
-            assert isinstance(opened, Mapping)
-            self._plan_id, self._index = str(opened["plan"]), str(opened["index"])
-            self._artifact = Artifact(str(opened["key"]), self._index)
-            replicas = active.replicate(
-                ArtifactSet((self._artifact,)), owner, topology.replicas_of(owner)
+        snapshot_ref = None if self._engine.snapshot is None else index_key(self._engine.snapshot)
+        call = _fingerprint(
+            (
+                contract,
+                self._engine.name,
+                dict(self._engine.config),
+                snapshot_ref,
+                self._opening["dataset"],
+                inference,
             )
-            self._locations = {fid: dict(paths) for fid, paths in replicas.locations.items()}
-            runtime._rejoins[self._name] = self._rejoin
+        )
+        key = rendezvous.call_key("prepare")
+        if rendezvous.leader:
+            try:
+                owner = topology.owner()
+                opened = runtime._control(owner).call("open_plan", **self._opening)
+                assert isinstance(opened, Mapping)
+                self._plan_id, self._index = str(opened["plan"]), str(opened["index"])
+                self._artifact = Artifact(str(opened["key"]), self._index)
+                replicas = active.replicate(
+                    ArtifactSet((self._artifact,)), owner, topology.replicas_of(owner)
+                )
+                self._locations = {fid: dict(paths) for fid, paths in replicas.locations.items()}
+                runtime._rejoins[self._name] = self._rejoin
+                resolved_contract = opened.get("contract")
+                assert isinstance(resolved_contract, DataLoaderSpec)
+                prepared = _PreparedPlan(
+                    contract=resolved_contract,
+                    snapshot=self._artifact,
+                    dataset_fingerprint=str(opened["dataset_fingerprint"]),
+                )
+            except BaseException as error:
+                rendezvous.fail(key, error)
+                raise
+            rendezvous.publish(key, prepared, call)
+        else:
+            prepared = rendezvous.wait(key, call)
+            self._artifact = prepared.snapshot
+            self._index = prepared.snapshot.path
+        self.resolved_contract: DataLoaderSpec = prepared.contract
+        self.remote_snapshot: Artifact = prepared.snapshot
+        self.artifact_identity: str = prepared.dataset_fingerprint
+        self._opening["contract"] = self.resolved_contract
 
     def _rejoin(self, feeder: FeederRef) -> None:
         """A replacement feeder gets the index (the owner slot also reopens the plan)."""
@@ -1018,7 +1060,7 @@ def _stage_anchors(runtime: Runtime, topology: Topology, anchors: AnchorTable) -
     by their digest, so a feeder that already holds them keeps its copy.
     """
     source = anchors.source
-    if not isinstance(source, Parquet) or all(f.host == here() for f in topology.feeders):
+    if not isinstance(source, Parquet) or "://" in source.path or all(f.host == here() for f in topology.feeders):
         return {}
     paths = _local_parquet_files(source.path)
     files = {Path(path).name: Path(path).read_bytes() for path in paths}

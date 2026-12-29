@@ -11,8 +11,12 @@ import threading
 from collections.abc import Mapping
 from typing import Any
 
+import numpy as np
+
 from kumo.pytorch.runtime import wire
 from kumo.pytorch.runtime.channels import Handler, Pipe
+
+_SMALL_FRAME_BYTES = 4096
 
 
 class SocketPipe(Pipe):
@@ -32,11 +36,21 @@ class SocketPipe(Pipe):
         self._closing = False
         self._ended = False
 
-    def _send_frame(self, kind: int, header: dict, body: bytes | None) -> None:
-        self._sock.sendall(b"".join(wire.frame(kind, header, body)))
+    def _send_frame(self, kind: int, header: dict, body: wire.WireBuffer | None) -> None:
+        prefix, head, payload = wire.frame(kind, header, body)
+        if len(payload) == 0:
+            self._sock.sendall(b"".join((prefix, head)))
+            return
+        if len(payload) <= _SMALL_FRAME_BYTES:
+            self._sock.sendall(b"".join((prefix, head, payload)))
+            return
+        self._sock.sendall(b"".join((prefix, head)))
+        self._sock.sendall(payload)
 
-    def _read(self, size: int) -> bytearray | None:
-        buffer = bytearray(size)
+    def _read(self, size: int) -> memoryview | None:
+        buffer: bytearray | np.ndarray = (
+            bytearray(size) if size <= _SMALL_FRAME_BYTES else np.empty(size, dtype=np.uint8)
+        )
         view = memoryview(buffer)
         got = 0
         while got < size:
@@ -48,7 +62,7 @@ class SocketPipe(Pipe):
                 self._end()
                 return None
             got += count
-        return buffer
+        return view
 
     def _end(self) -> None:
         with self._state:
@@ -60,13 +74,13 @@ class SocketPipe(Pipe):
         prefix = self._read(wire.FRAME_SIZE)
         if prefix is None:
             return None
-        kind, head, body = wire.unframe_prefix(bytes(prefix))
+        kind, head, body = wire.unframe_prefix(prefix)
         rest = self._read(head + body)
         if rest is None:
             return None
-        header = wire.loads(memoryview(rest)[:head])
+        header = wire.loads(rest[:head])
         assert isinstance(header, dict)
-        return kind, header, memoryview(rest)[head:]
+        return kind, header, rest[head:]
 
     def close(self) -> None:
         with self._state:

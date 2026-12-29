@@ -38,6 +38,7 @@ from kumo.pytorch.runtime.control import ControlClient, each
 from kumo.pytorch.runtime.shipping import (
     EngineSpec,
     TaskRecipe,
+    index_key,
     open_dataset,
     open_engine,
     restore_state,
@@ -46,11 +47,6 @@ from kumo.pytorch.runtime.shipping import (
 from kumo.pytorch.runtime.store import ArtifactStore, open_store
 from kumo.pytorch.spec import DataLoaderSpec
 from kumo.pytorch.task import Task
-
-
-def index_key(path: str) -> str:
-    """A base index's store key: its build ID, the last component of its path (F5)."""
-    return f"index-{path.rstrip('/').rsplit('/', 1)[-1]}"
 
 
 def _fence(client: ControlClient, generation: int) -> None:
@@ -338,11 +334,24 @@ class FeederService(flight.FlightServerBase):
         """An index outside this feeder's data root comes from the store, keyed by build ID.
 
         Outside covers both "not on this host" and "visible, but under another Kumo root",
-        which DiskGraph refuses to open (F5).
+        which DiskGraph refuses to open (F5). If this feeder already holds that build ID
+        under its own ``data_root`` (``indexes/<id>`` or ``replicas/index-<id>``), reuse it
+        even when the trainer rank passed a non-existent or foreign snapshot path (F6).
         """
-        if spec.snapshot is None or self._store is None:
+        if spec.snapshot is None:
             return spec
-        if Path(spec.snapshot).resolve().is_relative_to(Path(self._data_root).resolve()):
+        data_root = Path(self._data_root).resolve()
+        snapshot_path = Path(spec.snapshot)
+        if snapshot_path.exists() and snapshot_path.resolve().is_relative_to(data_root):
+            return spec.at(str(snapshot_path.resolve()))
+        build_id = spec.snapshot.rstrip("/").rsplit("/", 1)[-1]
+        for candidate in (
+            data_root / "indexes" / build_id,
+            data_root / "replicas" / index_key(spec.snapshot),
+        ):
+            if (candidate / "diskgraph_config.json").is_file():
+                return spec.at(str(candidate))
+        if self._store is None:
             return spec
         return spec.at(self._fetch({"key": index_key(spec.snapshot)}))
 
@@ -368,7 +377,9 @@ class FeederService(flight.FlightServerBase):
                 process.kill()
 
     # -- task face --------------------------------------------------------------------
-    def _open_plan(self, body: Mapping[str, Any]) -> dict[str, str]:
+    def _open_plan(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        from kumo.pytorch.runtime.runtime import Runtime
+
         contract = body["contract"]
         assert isinstance(contract, DataLoaderSpec)
         spec = body["engine"]
@@ -376,19 +387,26 @@ class FeederService(flight.FlightServerBase):
         key = None if spec.snapshot is None else index_key(spec.snapshot)
         spec = self._local_engine(spec)
         engine = open_engine(spec)
-        plan = prepare(
-            contract,
-            open_dataset(body["dataset"]),
-            engine,
-            inference=bool(body["inference"]),
-        )
-        if plan.contract.fingerprint != contract.fingerprint:
+        with Runtime.local():
+            plan = prepare(
+                contract,
+                open_dataset(body["dataset"]),
+                engine,
+                inference=bool(body["inference"]),
+            )
+        if body["dataset"] is not None and plan.contract.fingerprint != contract.fingerprint:
             plan.close()
             raise ValueError("the feeder resolved the contract differently from the driver")
         plan_id = uuid.uuid4().hex
         self._session(body).plans[plan_id] = (plan, spec)
         index = str(Path(engine.index).resolve())  # type: ignore[attr-defined]
-        return {"plan": plan_id, "index": index, "key": key or index_key(index)}
+        return {
+            "plan": plan_id,
+            "index": index,
+            "key": key or index_key(index),
+            "contract": plan.contract,
+            "dataset_fingerprint": plan._dataset_fingerprint,
+        }
 
     def _materialize(self, body: Mapping[str, Any]) -> Materialized:
         session = self._session(body)

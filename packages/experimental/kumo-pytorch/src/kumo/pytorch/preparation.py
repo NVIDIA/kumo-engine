@@ -232,6 +232,11 @@ class Plan:
             else _fingerprint(dataset)
         )
 
+    @property
+    def remote_snapshot(self) -> Any:
+        """Remote snapshot artifact resolved on the owner feeder, or ``None`` locally."""
+        return getattr(self._source, "remote_snapshot", None)
+
     def materialize(
         self,
         anchors: AnchorTable | Sequence[SampleRequest],
@@ -298,15 +303,19 @@ class Plan:
         source = self._require_open()
         if isinstance(source, TaskHost):
             if isinstance(anchors, AnchorTable):
+                from pathlib import Path
+
+                anchor_preflight = getattr(self.engine, "check_anchors", None)
+                check_local_anchors = anchor_preflight is not None and not (
+                    isinstance(anchors.source, Parquet)
+                    and "://" not in anchors.source.path
+                    and not Path(anchors.source.path).expanduser().exists()
+                )
                 issues = (
                     *self.runtime.check_anchors(anchors),
-                    *check(
-                        self.contract,
-                        self.dataset,
-                        self.engine,
-                        anchors=anchors,
-                        inference=self.inference,
-                    ),
+                    *anchor_issues(self.contract, anchors),
+                    *_source_issues(self.engine, {"": anchors.source}, "anchors.source"),
+                    *(anchor_preflight(anchors) if check_local_anchors else ()),
                 )
                 if issues:
                     raise ValidationError(issues)
@@ -728,6 +737,31 @@ def prepare(
     from kumo.pytorch.runtime.runtime import current_runtime
 
     runtime = current_runtime()
+    if not runtime.is_local and dataset is None:
+        if engine is None:
+            raise TypeError("engine is required")
+        existing_index = isinstance(engine, ExistingIndexEngine)
+        binding_issues: list[ValidationIssue] = []
+        if not existing_index:
+            binding_issues.append(ValidationIssue("dataset", "this engine requires a Dataset"))
+        elif not getattr(engine, "has_existing_index", True):
+            binding_issues.append(
+                ValidationIssue(
+                    "schema", "dataset is required unless the engine binds an existing index"
+                )
+            )
+        issues = (
+            *runtime.check(contract, dataset),
+            *_entity_key_issues(contract),
+            *binding_issues,
+        )
+        if issues:
+            raise ValidationError(issues)
+        source = runtime.open(engine, dataset, contract, inference)
+        contract = getattr(source, "resolved_contract", contract)
+        logger.info("prepare: runtime %r", runtime)
+        return Plan(contract, dataset, engine, source, inference=inference, runtime=runtime)
+
     contract, issues = _check(contract, dataset, engine, inference=inference)
     issues = (*runtime.check(contract, dataset), *issues)
     if issues:
@@ -737,6 +771,7 @@ def prepare(
         encoders = table_column_encoders(contract).values()
         options["column_stats"] = [item for encoder in encoders for item in encoder.requests]
     source = runtime.open(engine, dataset, contract, inference, **options)
+    contract = getattr(source, "resolved_contract", contract)
     logger.info("prepare: runtime %r", runtime)
     return Plan(contract, dataset, engine, source, inference=inference, runtime=runtime)
 

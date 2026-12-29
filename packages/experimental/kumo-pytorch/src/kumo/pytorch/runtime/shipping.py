@@ -28,6 +28,11 @@ from kumo.pytorch.spec import DataLoaderSpec, ValidationIssue, _known_types
 JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
 
 
+def index_key(path: str) -> str:
+    """A base index's store key: its build ID, the last component of its path (F5)."""
+    return f"index-{path.rstrip('/').rsplit('/', 1)[-1]}"
+
+
 @dataclass(frozen=True)
 class EngineSpec:
     """An engine as data: its registry name and constructor keywords, or an index to open."""
@@ -35,11 +40,12 @@ class EngineSpec:
     name: str
     config: Mapping[str, JSONValue]
     snapshot: str | None = None
+    snapshot_id: str | None = None
 
     def at(self, index: str) -> EngineSpec:
         """The same engine, opening the index at ``index`` (a replica's or a producer's)."""
         config = {key: self.config[key] for key in ("num_threads", "random_seed") if key in self.config}
-        return EngineSpec(self.name, config, snapshot=index)
+        return EngineSpec(self.name, config, snapshot=index, snapshot_id=self.snapshot_id)
 
 
 @dataclass(frozen=True)
@@ -94,6 +100,14 @@ def engine_spec(engine: Engine) -> EngineSpec:
             {"num_threads": engine.num_threads, "random_seed": engine.random_seed},  # type: ignore[attr-defined]
             snapshot=str(Path(binding.artifact.path)),
         )
+    remote_snapshot = getattr(engine, "_remote_snapshot", None)
+    if remote_snapshot is not None:
+        return EngineSpec(
+            engine.name,
+            {"num_threads": engine.num_threads, "random_seed": engine.random_seed},  # type: ignore[attr-defined]
+            snapshot=remote_snapshot.index_path,
+            snapshot_id=remote_snapshot.snapshot_id,
+        )
     config: dict[str, JSONValue] = {}
     for name, parameter in inspect.signature(type(engine).__init__).parameters.items():
         if name == "self" or parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
@@ -119,7 +133,8 @@ def open_engine(spec: EngineSpec) -> Engine:
         from kumo.pytorch.engines.diskgraph import DiskGraphEngine
 
         return DiskGraphEngine.from_snapshot(
-            SimpleNamespace(index_path=spec.snapshot, id=None),
+            SimpleNamespace(index_path=spec.snapshot, id=spec.snapshot_id),
+            remote=False,
             **spec.config,  # type: ignore[arg-type]
         )
     return engine_from_name(spec.name, **spec.config)

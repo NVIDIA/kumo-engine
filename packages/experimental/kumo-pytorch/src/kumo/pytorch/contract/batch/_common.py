@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass
 from typing import Any
@@ -27,6 +28,10 @@ def _probability(name: str, value: float) -> None:
 def _map_tensors(value: Any, function: Callable[[torch.Tensor], torch.Tensor]) -> Any:
     if isinstance(value, torch.Tensor):
         return function(value)
+    if isinstance(value, FrozenMapping):
+        return FrozenMapping({name: _map_tensors(item, function) for name, item in value.items()})
+    if isinstance(value, OrderedDict):
+        return OrderedDict((name, _map_tensors(item, function)) for name, item in value.items())
     if isinstance(value, Mapping):
         return {name: _map_tensors(item, function) for name, item in value.items()}
     if isinstance(value, tuple):
@@ -48,4 +53,6 @@ def _move(value: Any, device: torch.device | str, non_blocking: bool) -> Any:
 
 
 def _pin(value: Any) -> Any:
-    return _map_tensors(value, lambda tensor: tensor if tensor.is_cuda else tensor.pin_memory())
+    return _map_tensors(
+        value, lambda tensor: tensor if (tensor.is_cuda or tensor.is_pinned()) else tensor.pin_memory()
+    )

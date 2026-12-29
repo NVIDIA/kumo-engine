@@ -72,7 +72,7 @@ class Pipe:
         self._send_lock = threading.Lock()
 
     # -- transport, per channel -------------------------------------------------------
-    def _send_frame(self, kind: int, header: dict, body: bytes | None) -> None:
+    def _send_frame(self, kind: int, header: dict, body: wire.WireBuffer | None) -> None:
         raise NotImplementedError
 
     def _recv_frame(self) -> tuple[int, dict, Any] | None:
@@ -82,7 +82,7 @@ class Pipe:
         raise NotImplementedError
 
     # -- payload coding; shared memory and in process override these ------------------
-    def _encode(self, header: dict, payload: wire.Payload) -> tuple[dict, bytes | None]:
+    def _encode(self, header: dict, payload: wire.Payload) -> tuple[dict, wire.WireBuffer | None]:
         return header, payload.data()
 
     def _decode(self, header: Mapping[str, Any], body: Any) -> tuple[Batch, int]:
@@ -90,7 +90,7 @@ class Pipe:
 
     # -- what the delivery layer calls ------------------------------------------------
     def send(self, kind: int, header: Mapping[str, Any], payload: wire.Payload | None = None) -> None:
-        body: bytes | None = None
+        body: wire.WireBuffer | None = None
         out = dict(header)
         if payload is not None:
             out, body = self._encode(out, payload)
