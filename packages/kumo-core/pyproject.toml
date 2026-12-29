@@ -101,7 +101,7 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-kumo_core = ["py.typed"]
+kumo_core = ["py.typed", "explain/record_removal_estimator.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
