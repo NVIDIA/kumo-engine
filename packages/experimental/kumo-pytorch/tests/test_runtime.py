@@ -724,12 +724,13 @@ def test_wire_kpb1_dtypes_empty_noncontiguous_nested_arrow_and_zero_copy() -> No
     raw_bytes_decoded = wire.decode_batch(bytes(encoded), pin_memory=False)
     assert_identical(raw_bytes_decoded, batch)
 
-    # Verify legacy torch.save ZIP/pickle frame remains decodable.
+    # Non-KPB1 frames (including legacy torch.save ZIP/pickle blobs) are rejected cleanly.
     import io
 
     legacy_buf = io.BytesIO()
     torch.save(batch, legacy_buf)
-    assert_identical(wire.decode_batch(legacy_buf.getvalue(), pin_memory=False), batch)
+    with pytest.raises(ValueError, match="invalid KPB1"):
+        wire.decode_batch(legacy_buf.getvalue(), pin_memory=False)
 
 
 def test_wire_kpb1_pin_memory_and_shm_cpu_safety(monkeypatch: pytest.MonkeyPatch) -> None:

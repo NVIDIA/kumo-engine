@@ -122,10 +122,11 @@ def _rich_batch() -> Batch:
         }
 
     # Special IEEE-754 bit patterns: -0.0, +0.0, NaN, +inf, -inf
+    special_vals = [0.0, -0.0, float("nan"), float("inf"), float("-inf")]
     inputs["special_fp"] = {
-        "f32": torch.tensor([0.0, -0.0, float("nan"), float("inf"), float("-inf")], dtype=torch.float32),
-        "f16": torch.tensor([0.0, -0.0, float("nan"), float("inf"), float("-inf")], dtype=torch.float16),
-        "bf16": torch.tensor([0.0, -0.0, float("nan"), float("inf"), float("-inf")], dtype=torch.bfloat16),
+        "f32": torch.tensor(special_vals, dtype=torch.float32),
+        "f16": torch.tensor(special_vals, dtype=torch.float16),
+        "bf16": torch.tensor(special_vals, dtype=torch.bfloat16),
     }
 
     # Non-contiguous transpose, strided slice, and non-zero storage_offset slice
@@ -150,7 +151,14 @@ def _rich_batch() -> Batch:
         },
         "scored": OrderedDict(
             [
-                ("holder", _TensorHolder(torch.randn(4, 8, dtype=torch.float16), torch.ones(4, dtype=torch.bool), "h")),
+                (
+                    "holder",
+                    _TensorHolder(
+                        torch.randn(4, 8, dtype=torch.float16),
+                        torch.ones(4, dtype=torch.bool),
+                        "h",
+                    ),
+                ),
                 ("empty_list", []),
                 ("tuple_mix", (1, 2.5, True, False, None, "abc", b"\x00\xff")),
             ]
@@ -164,7 +172,9 @@ def _rich_batch() -> Batch:
         "strings": pa.array(["alpha", None, "gamma"]),
         "timestamps": pa.array([1000, None, 2000], type=pa.timestamp("s", tz="UTC")),
         "decimals": pa.array([Decimal("1.25"), None, Decimal("-3.50")], type=pa.decimal128(10, 2)),
-        "fixed_list": pa.FixedSizeListArray.from_arrays(pa.array([1.0, 2.0, 3.0, 4.0], type=pa.float32()), 2),
+        "fixed_list": pa.FixedSizeListArray.from_arrays(
+            pa.array([1.0, 2.0, 3.0, 4.0], type=pa.float32()), 2
+        ),
         "structs": pa.array([{"k": 1}, None, {"k": 2}], type=pa.struct([("k", pa.int64())])),
     }
     columnar = ColumnarGraph(
@@ -180,7 +190,12 @@ def _rich_batch() -> Batch:
             "e": ColumnarEdges(
                 source_type="items",
                 destination_type="items",
-                index=pa.table({"source": pa.array([0], type=pa.uint32()), "destination": pa.array([1], type=pa.uint32())}),
+                index=pa.table(
+                    {
+                        "source": pa.array([0], type=pa.uint32()),
+                        "destination": pa.array([1], type=pa.uint32()),
+                    }
+                ),
             )
         },
         num_sampled_nodes={"items": (2,)},
@@ -230,7 +245,10 @@ def test_kpb1_empty_and_zero_length_only_batches() -> None:
     assert_identical(wire.decode_batch(raw_empty, pin_memory=False), empty)
 
     zero_only = Batch(
-        inputs={"a": torch.empty((0, 8), dtype=torch.float16), "b": torch.empty((0,), dtype=torch.bool)},
+        inputs={
+            "a": torch.empty((0, 8), dtype=torch.float16),
+            "b": torch.empty((0,), dtype=torch.bool),
+        },
         targets={"t": torch.empty((0, 4), dtype=torch.float32)},
         metadata={"sample_ids": torch.empty((0,), dtype=torch.int64)},
     )
@@ -318,42 +336,51 @@ def test_kpb1_pin_memory_modes_and_fallbacks(monkeypatch: pytest.MonkeyPatch) ->
         assert not tensor.is_pinned()
 
 
-def test_legacy_torch_save_fallback_and_validation() -> None:
+def test_kpb1_validation_errors() -> None:
     batch = Batch(
         inputs={"x": torch.randn(4, 4, dtype=torch.float32)},
         targets={},
         metadata={"sample_ids": torch.arange(4, dtype=torch.int64)},
     )
+
+    # Non-KPB1 frame (including legacy torch.save blob) raises ValueError
     buf = io.BytesIO()
     torch.save(batch, buf)
     legacy_blob = buf.getvalue()
     assert legacy_blob[:4] != wire.MAGIC
-    assert_identical(wire.decode_batch(legacy_blob), batch)
-
-    # Non-Batch legacy blob raises TypeError
-    bad_buf = io.BytesIO()
-    torch.save({"not": "a batch"}, bad_buf)
-    with pytest.raises(TypeError, match="not a Batch"):
-        wire.decode_batch(bad_buf.getvalue())
+    with pytest.raises(ValueError, match="invalid KPB1"):
+        wire.decode_batch(legacy_blob)
 
     # Truncated KPB1 frame raises ValueError
     encoded = bytes(wire.encode_batch(batch))
+    with pytest.raises(ValueError, match="truncated KPB1"):
+        wire.decode_batch(encoded[:4])
     with pytest.raises(ValueError, match="truncated KPB1"):
         wire.decode_batch(encoded[:12])
     with pytest.raises(ValueError, match="truncated KPB1"):
         wire.decode_batch(encoded[:-4])
 
-    # Custom torch.Tensor subclass falls back cleanly to torch.save
+    # Non-Batch input raises TypeError
+    with pytest.raises(TypeError, match="expected Batch"):
+        wire.encode_batch({"not": "a batch"})  # type: ignore[arg-type]
+
+    # Custom torch.Tensor subclass raises TypeError
     custom = Batch(
         inputs={"sub": _CustomTensor(torch.tensor([1.0, 2.0]))},
         targets={},
         metadata={},
     )
-    custom_encoded = wire.encode_batch(custom)
-    assert bytes(memoryview(custom_encoded)[:4]) != wire.MAGIC
-    custom_decoded = wire.decode_batch(custom_encoded)
-    assert type(custom_decoded.inputs["sub"]) is _CustomTensor
-    assert torch.equal(custom_decoded.inputs["sub"], custom.inputs["sub"])
+    with pytest.raises(TypeError, match="unsupported tensor subclass"):
+        wire.encode_batch(custom)
+
+    # Non-strided tensor layout raises ValueError
+    sparse = Batch(
+        inputs={"s": torch.sparse_coo_tensor([[0, 1], [1, 0]], [1.0, 2.0], (2, 2))},
+        targets={},
+        metadata={},
+    )
+    with pytest.raises(ValueError, match="unsupported tensor layout"):
+        wire.encode_batch(sparse)
 
 
 def test_payload_encodes_once_under_concurrency() -> None:
