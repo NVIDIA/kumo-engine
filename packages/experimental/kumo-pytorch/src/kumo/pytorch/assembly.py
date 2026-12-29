@@ -1672,8 +1672,12 @@ def _token_output(
 
     def record_slots(tokens: TokenRows, layout: Any, flattened: bool = False) -> None:
         if field_slots is not None:
+            slots = tokens.slots
+            if isinstance(group.row, Composite):
+                # One composite token encodes every field; specials have no event.
+                slots = np.where(tokens.events >= 0, TokenProvenance.ALL_FIELDS, -1)
             slots = layout_array(
-                torch.from_numpy(tokens.slots.copy()), tokens.boundaries, layout, fill=-1
+                torch.from_numpy(slots.astype(np.int64)), tokens.boundaries, layout, fill=-1
             )
             alive = None
             if flattened:
@@ -1763,9 +1767,9 @@ def _token_output(
             field_pad=field_pad,
         ), targets
     if isinstance(group.row, Composite):
-        return tokens.select(np.arange(len(tokens.values)), rows.boundaries).output(
-            prepared.spec.layout, pad=pad, field_ids=False
-        ), targets
+        tokens = tokens.select(np.arange(len(tokens.values)), rows.boundaries)
+        record_slots(tokens, prepared.spec.layout)
+        return tokens.output(prepared.spec.layout, pad=pad, field_ids=False), targets
     layout = prepared.spec.layout
     record_slots(tokens, layout.fields)
     result = tokens.output(

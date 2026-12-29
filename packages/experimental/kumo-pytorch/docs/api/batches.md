@@ -716,10 +716,12 @@ class TokenProvenance(
 The declared field each token of one token input encodes.
 
 `field_slots` has the shape of the input's `value_ids`: the index into
-`fields` of the field a token encodes, or `-1` for padding, separators
-and other tokens that encode no field. With the input's existing
-`source_event_indices`, which give each token's `row` in
-`Provenance.events`, it names the source row and column of every token.
+`fields` of the field a token encodes, `-1` for padding, separators
+and other tokens that encode no field, or `ALL_FIELDS` (`-2`) for a
+`Composite` token, which encodes every field in `fields` together. With
+the input's existing `source_event_indices`, which give each token's
+`row` in `Provenance.events`, it names the source row and columns of
+every token.
 
 **Parameters**
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 
 @dataclass(frozen=True)
@@ -16,10 +16,12 @@ class TokenProvenance:
     """The declared field each token of one token input encodes.
 
     ``field_slots`` has the shape of the input's ``value_ids``: the index into
-    ``fields`` of the field a token encodes, or ``-1`` for padding, separators
-    and other tokens that encode no field. With the input's existing
-    ``source_event_indices``, which give each token's ``row`` in
-    `Provenance.events`, it names the source row and column of every token.
+    ``fields`` of the field a token encodes, ``-1`` for padding, separators
+    and other tokens that encode no field, or `ALL_FIELDS` (``-2``) for a
+    `Composite` token, which encodes every field in ``fields`` together. With
+    the input's existing ``source_event_indices``, which give each token's
+    ``row`` in `Provenance.events`, it names the source row and columns of
+    every token.
 
     :param field_slots: per-token field index, laid out like ``value_ids``.
     :param fields: declared field names, in the input's field order.
@@ -27,6 +29,9 @@ class TokenProvenance:
         ``{component: "table.column"}``; ``None`` for a derived or constant
         field.
     """
+
+    ALL_FIELDS: ClassVar[int] = -2
+    """The ``field_slots`` value of a token that encodes every field (`Composite`)."""
 
     field_slots: Any
     fields: tuple[str, ...]

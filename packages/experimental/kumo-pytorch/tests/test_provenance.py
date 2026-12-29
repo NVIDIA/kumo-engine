@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import replace
 from pathlib import Path
 
 import pyarrow as pa
@@ -417,6 +418,73 @@ def test_a_batch_without_events_has_empty_provenance():
         with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
             (batch,) = task.request_batches([api.SampleRequest("early", 2, 5)], provenance=True)
     assert batch.metadata["provenance"].events["history"].num_rows == 0
+
+
+@pytest.mark.parametrize("engine,output_format", ROUTES)
+def test_composite_tokens_encode_every_field(tmp_path, engine, output_format):
+    boundaries = (2.5, 5.5)  # no stored value sits on a boundary
+    fields = (
+        api.Encode("kind", api.Vocabulary()),
+        api.Encode("value", api.Buckets(boundaries=boundaries)),
+    )
+
+    def composite(history):
+        return api.Input(
+            api.EventSource(("orders", "visits")),
+            api.Fields(fields, row=api.Composite(id_space="tokens"), history=history),
+            api.Padded(),
+        )
+
+    spaces = {"tokens": api.IdSpace(specials={**SPACES["tokens"].specials, "sep": "sep"})}
+    contract = _contract()
+    contract = replace(
+        contract,
+        batch=replace(
+            contract.batch,
+            inputs={
+                "grouped": composite(api.Grouped()),
+                "flattened": composite(api.Flatten(max_tokens=100, separator="sep")),
+            },
+            id_spaces=spaces,
+        ),
+    )
+    (batch,) = _batches(contract, engine, tmp_path, output_format=output_format, provenance=True)
+    provenance = batch.metadata["provenance"]
+    stored = {(table, str(key)): row for (table, key), row in _source_rows().items()}
+    columns = tuple(
+        {name: f"{name}.{field}" for name in ("orders", "visits")} for field in ("kind", "value")
+    )
+    for name in ("grouped", "flattened"):
+        tokens = provenance.tokens[name]
+        assert tokens.fields == ("kind", "value") and tokens.columns == columns
+        events = provenance.events[name].to_pylist()
+        source = {row["row"]: (row["table"], row["key"]) for row in events if not row["excluded"]}
+        encoded = batch.inputs[name]
+        assert tokens.field_slots.shape == encoded["value_ids"].shape
+        seen, by_tuple = set(), {}
+        for valid, row, slot, value in zip(
+            encoded["valid"].flatten().tolist(),
+            encoded["source_event_indices"].flatten().tolist(),
+            tokens.field_slots.flatten().tolist(),
+            encoded["value_ids"].flatten().tolist(),
+            strict=True,
+        ):
+            if not valid or row < 0:
+                assert slot == -1  # padding and separators encode no field
+                continue
+            assert slot == api.TokenProvenance.ALL_FIELDS
+            # The tuple the token encodes, read through `columns` from the stored row.
+            table, key = source[row]
+            read = {
+                field: stored[(table, key)][column[table].split(".")[1]]
+                for field, column in zip(tokens.fields, tokens.columns, strict=True)
+            }
+            encoded_tuple = (read["kind"], sum(read["value"] > cut for cut in boundaries))
+            assert by_tuple.setdefault(encoded_tuple, value) == value
+            seen.add(row)
+        # Distinct tuples get distinct tokens, and every included event has one.
+        assert len(set(by_tuple.values())) == len(by_tuple) > 1
+        assert seen == set(source)
 
 
 @pytest.mark.parametrize("engine,output_format", ROUTES)

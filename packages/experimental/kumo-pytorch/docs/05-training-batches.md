@@ -310,9 +310,10 @@ list of older history.
 
 For a token input, `provenance.tokens[name].field_slots` has the shape of
 `value_ids`. Each value indexes `fields` (and the matching `columns`, its
-source column for each event declaration), or is `-1` for a token that encodes
-no field. With `source_event_indices`, that names the row and column of every
-token. A token budget (`max_tokens`) can drop some tokens of an included
+source column for each event declaration), is `-1` for a token that encodes
+no field, or is `TokenProvenance.ALL_FIELDS` (`-2`) for a `Composite` token,
+which encodes every field together. With `source_event_indices`, that names
+the row and columns of every token. A token budget (`max_tokens`) can drop some tokens of an included
 event; `excluded` only covers events dropped as a whole.
 
 For a graph input, `provenance.nodes[name][table]` has a row per node, in the
