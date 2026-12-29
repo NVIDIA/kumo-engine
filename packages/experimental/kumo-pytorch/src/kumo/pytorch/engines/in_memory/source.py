@@ -56,6 +56,36 @@ class InMemorySource:
     ) -> list[BuiltSample]:
         return self._samples.build(spec, requests)
 
+    def source_rows(self, table: str, keys: Any) -> Any:
+        """Rows of ``table`` by primary key, or by row index for a keyless table.
+
+        Keys or indexes the table does not hold, and nulls, are left out.
+        """
+        import pyarrow as pa
+
+        definition = next(item for item in self.schema.tables if item.name == table)
+        stored = self._samples._tables[table]
+        if definition.primary_key is None:
+            selected = [
+                stored[key]
+                for key in keys.to_pylist()
+                if key is not None and 0 <= key < len(stored)
+            ]
+        else:
+            index = self._samples._index(table, definition.primary_key)
+            selected = [index[key][0] for key in keys.to_pylist() if key in index]
+        return pa.table(
+            {
+                column: pa.array([row.values[column] for row in selected], type=dtype.to_arrow())
+                for column, dtype in definition.columns.items()
+            }
+        )
+
+    def row_id_end(self, table: str) -> int:
+        """One past the largest row ID of keyless ``table``: its number of rows."""
+
+        return len(self._samples._tables[table])
+
     def fit_graph_fields(
         self,
         sample: SampleSpec,

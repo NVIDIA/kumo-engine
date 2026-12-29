@@ -1,0 +1,378 @@
+{
+  "$type": "DataLoaderSpec",
+  "batch": {
+    "$type": "BatchSpec",
+    "batching": {
+      "$type": "Batching",
+      "bucket_by_length": false,
+      "drop_last": false,
+      "length_input": null,
+      "max_samples": 64,
+      "max_tokens": null
+    },
+    "encodings": {},
+    "field_names": {},
+    "id_spaces": {},
+    "inputs": {
+      "recent": {
+        "$type": "Input",
+        "layout": {
+          "$type": "Padded"
+        },
+        "representation": {
+          "$type": "Fields",
+          "field_names": null,
+          "field_space": null,
+          "fields": [
+            {
+              "$type": "Encode",
+              "encoding": {
+                "$type": "ZScore",
+                "dtype": "float32",
+                "mean": null,
+                "scale": null
+              },
+              "field": "amount",
+              "id_space": null
+            },
+            {
+              "$type": "Encode",
+              "encoding": {
+                "$type": "Vocabulary",
+                "max_size": null,
+                "min_frequency": 1,
+                "missing_id": 0,
+                "unknown_id": 1,
+                "values": null
+              },
+              "field": "category",
+              "id_space": null
+            }
+          ],
+          "forbidden_fields": [],
+          "history": {
+            "$type": "Grouped"
+          },
+          "row": {
+            "$type": "Columns"
+          }
+        },
+        "source": {
+          "$type": "EventSource",
+          "collection": "history",
+          "events": [
+            "recent"
+          ],
+          "keep": "last",
+          "max_events": null,
+          "order": "ascending"
+        }
+      },
+      "user": {
+        "$type": "Input",
+        "layout": {
+          "$type": "Separate"
+        },
+        "representation": {
+          "$type": "Fields",
+          "field_names": null,
+          "field_space": null,
+          "fields": [
+            {
+              "$type": "Encode",
+              "encoding": {
+                "$type": "Vocabulary",
+                "max_size": null,
+                "min_frequency": 1,
+                "missing_id": 0,
+                "unknown_id": 1,
+                "values": null
+              },
+              "field": "segment",
+              "id_space": null
+            },
+            {
+              "$type": "Encode",
+              "encoding": {
+                "$type": "ZScore",
+                "dtype": "float32",
+                "mean": null,
+                "scale": null
+              },
+              "field": "purchases_so_far",
+              "id_space": null
+            },
+            {
+              "$type": "Encode",
+              "encoding": {
+                "$type": "Raw"
+              },
+              "field": "recent_count",
+              "id_space": null
+            }
+          ],
+          "forbidden_fields": [],
+          "history": {
+            "$type": "Grouped"
+          },
+          "row": {
+            "$type": "Columns"
+          }
+        },
+        "source": {
+          "$type": "EntitySource"
+        }
+      }
+    },
+    "targets": {
+      "active": {
+        "$type": "LabelTarget",
+        "encoding": {
+          "$type": "Raw"
+        },
+        "id_space": null,
+        "source": "next_week"
+      }
+    }
+  },
+  "sample": {
+    "$type": "SampleSpec",
+    "candidate_sets": {},
+    "current_events": {},
+    "dated_entity_values": {},
+    "entity": {
+      "$type": "EntitySpec",
+      "available_from": null,
+      "entity_type": "user",
+      "filters": [],
+      "table": "users"
+    },
+    "entity_values": {
+      "purchases_so_far": {
+        "$type": "Aggregate",
+        "column": null,
+        "dtype": {
+          "$type": "DType",
+          "name": "int64",
+          "precision": null,
+          "scale": null,
+          "timezone": null,
+          "unit": null
+        },
+        "operation": "count",
+        "source": {
+          "$type": "Rows",
+          "active": null,
+          "distinct": true,
+          "filters": [],
+          "path": [
+            "user_purchases"
+          ],
+          "time": {
+            "$type": "TimeWindow",
+            "column": "at",
+            "start": null,
+            "stop": 0
+          }
+        }
+      },
+      "recent_count": {
+        "$type": "Aggregate",
+        "column": null,
+        "dtype": {
+          "$type": "DType",
+          "name": "int64",
+          "precision": null,
+          "scale": null,
+          "timezone": null,
+          "unit": null
+        },
+        "operation": "count",
+        "source": {
+          "$type": "Rows",
+          "active": null,
+          "distinct": true,
+          "filters": [],
+          "path": [
+            "user_purchases"
+          ],
+          "time": {
+            "$type": "TimeWindow",
+            "column": "at",
+            "start": -1209600,
+            "stop": 0
+          }
+        }
+      },
+      "segment": {
+        "$type": "Field",
+        "column": "segment",
+        "path": [],
+        "reference_time": "sample",
+        "selection": "one",
+        "time_column": null
+      }
+    },
+    "events": {
+      "recent": {
+        "$type": "EventSpec",
+        "fields": {
+          "amount": {
+            "$type": "Field",
+            "column": "amount",
+            "path": [],
+            "reference_time": "sample",
+            "selection": "one",
+            "time_column": null
+          },
+          "category": {
+            "$type": "Field",
+            "column": "category",
+            "path": [],
+            "reference_time": "sample",
+            "selection": "one",
+            "time_column": null
+          }
+        },
+        "limit": 16,
+        "order": "descending",
+        "rows": {
+          "$type": "Rows",
+          "active": null,
+          "distinct": true,
+          "filters": [],
+          "path": [
+            "user_purchases"
+          ],
+          "time": {
+            "$type": "TimeWindow",
+            "column": "at",
+            "start": -1209600,
+            "stop": 0
+          }
+        }
+      }
+    },
+    "neighborhoods": {},
+    "targets": {
+      "next_week": {
+        "$type": "Aggregate",
+        "column": null,
+        "dtype": {
+          "$type": "DType",
+          "name": "int64",
+          "precision": null,
+          "scale": null,
+          "timezone": null,
+          "unit": null
+        },
+        "operation": "count",
+        "source": {
+          "$type": "Rows",
+          "active": null,
+          "distinct": true,
+          "filters": [],
+          "path": [
+            "user_purchases"
+          ],
+          "time": {
+            "$type": "TimeWindow",
+            "column": "at",
+            "start": 0,
+            "stop": 604800
+          }
+        }
+      }
+    }
+  },
+  "schema": {
+    "$type": "DataSchema",
+    "relations": [
+      {
+        "$type": "RelationSpec",
+        "left_key": "user_id",
+        "left_table": "users",
+        "name": "user_purchases",
+        "right_key": "user_id",
+        "right_table": "purchases"
+      }
+    ],
+    "tables": [
+      {
+        "$type": "TableSpec",
+        "columns": {
+          "amount": {
+            "$type": "DType",
+            "name": "float64",
+            "precision": null,
+            "scale": null,
+            "timezone": null,
+            "unit": null
+          },
+          "at": {
+            "$type": "DType",
+            "name": "timestamp",
+            "precision": null,
+            "scale": null,
+            "timezone": "UTC",
+            "unit": "s"
+          },
+          "category": {
+            "$type": "DType",
+            "name": "string",
+            "precision": null,
+            "scale": null,
+            "timezone": null,
+            "unit": null
+          },
+          "purchase_id": {
+            "$type": "DType",
+            "name": "int64",
+            "precision": null,
+            "scale": null,
+            "timezone": null,
+            "unit": null
+          },
+          "user_id": {
+            "$type": "DType",
+            "name": "int64",
+            "precision": null,
+            "scale": null,
+            "timezone": null,
+            "unit": null
+          }
+        },
+        "name": "purchases",
+        "primary_key": "purchase_id",
+        "time_column": "at"
+      },
+      {
+        "$type": "TableSpec",
+        "columns": {
+          "segment": {
+            "$type": "DType",
+            "name": "string",
+            "precision": null,
+            "scale": null,
+            "timezone": null,
+            "unit": null
+          },
+          "user_id": {
+            "$type": "DType",
+            "name": "int64",
+            "precision": null,
+            "scale": null,
+            "timezone": null,
+            "unit": null
+          }
+        },
+        "name": "users",
+        "primary_key": "user_id",
+        "time_column": {
+          "$type": "NonTemporal"
+        }
+      }
+    ]
+  },
+  "version": 3
+}

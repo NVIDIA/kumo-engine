@@ -271,6 +271,92 @@ print(first.to("cpu").inputs["user"]["segment"]["values"].device)
 cpu
 ```
 
+## Tracing inputs to source rows
+
+To explain a prediction, you need the source row behind each input value.
+Pass `provenance=True` to `Task.batches`, `Task.request_batches` or
+`ServingAssembler.assemble`. The batch then carries a
+`kp.Provenance` in `metadata["provenance"]`. Inputs and targets don't change,
+and nothing extra is computed when the flag is off.
+
+`provenance.events` has one Arrow table per event input, with a row for each
+event an engine read for a sample. `row` is the same index as the input's
+`source_event_indices` and `owner`, and `position` is the place in the sample's
+history:
+
+```python
+traced = next(task.batches(split="train", provenance=True))
+events = traced.metadata["provenance"].events["recent"]
+print(events.column_names)
+for row in events.slice(0, 3).select(["sample", "position", "table", "key", "time"]).to_pylist():
+    print(row)
+```
+
+<!-- test: output -->
+```text
+['sample', 'row', 'position', 'component', 'table', 'key', 'time', 'excluded']
+{'sample': 0, 'position': 0, 'table': 'purchases', 'key': 106, 'time': 522000}
+{'sample': 0, 'position': 1, 'table': 'purchases', 'key': 107, 'time': 608400}
+{'sample': 0, 'position': 2, 'table': 'purchases', 'key': 108, 'time': 694800}
+```
+
+`key` is the primary key, in the column's declared type. `time` is the event
+time. A keyless table gets the engine's row ID instead of a key; that ID is
+stable for one index on one engine. An event the input read but left out, under
+`max_events` or `missing="skip_event"`, has `excluded=True` and no `row`.
+DiskGraph applies some limits while reading, so it can list fewer excluded
+events than the in-memory engine; never treat the excluded rows as a complete
+list of older history.
+
+For a token input, `provenance.tokens[name].field_slots` has the shape of
+`value_ids`. Each value indexes `fields` (and the matching `columns`, its
+source column for each event declaration), is `-1` for a token that encodes
+no field, or is `TokenProvenance.ALL_FIELDS` (`-2`) for a `Composite` token,
+which encodes every field together. With `source_event_indices`, that names
+the row and columns of every token. A token budget (`max_tokens`) can drop some tokens of an included
+event; `excluded` only covers events dropped as a whole.
+
+For a graph input, `provenance.nodes[name][table]` has a row per node, in the
+order of `inputs[name]["nodes"][table]`, with its `sample` and `key`. With
+`topology="sampled"` it also records how sampling reached the node: its `hop`
+(`0` for the seed) and the `path` of `relation`/`direction` steps from the
+seed. These are discovery hops, not shortest-path distances. The `relations`
+topology keeps no discovery order, so `hop` and `path` are null there.
+
+`provenance.values` covers entity values. Each value an entity input reads,
+and each value a derived one depends on, gets a table with one row per sample.
+The row describes the query that defines the value: `kind` (`field`,
+`aggregate`, `compare`, `derived` or `constant`), the `table` and relation
+`path` followed from the entity `key`, the `column` and `operation`, any
+`filters` (including an active-interval test), whether traversal counts each
+row once (`distinct`) or every visit, the `group_by` keys and, in `groups`,
+each `GroupBy` with its keys and named reductions, and the absolute time
+window on `window_column`, from `start` (exclusive) to `stop` (inclusive).
+A window reaching past the int64 timestamp range is reported as the int64
+window that selects the same rows. A `derived` value lists the values it is
+computed from in `inputs`, and a `constant` carries its `value` in its
+declared type.
+Rows declared without a window get the table's clock up to the sample time, as
+row selection does; a field with a clock reads rows up to the sample time.
+For example, counting the source rows in that window that pass the filters
+reproduces a `count`.
+
+`task.source_rows(batch, sample=...)` reads back the stored rows that
+provenance names for one sample, as an Arrow table per source table:
+
+```python
+rows = task.source_rows(traced, sample=0)
+print(rows["purchases"].select(["purchase_id", "amount"]).to_pylist()[:2])
+```
+
+<!-- test: output -->
+```text
+[{'purchase_id': 106, 'amount': 7.0}, {'purchase_id': 107, 'amount': 8.0}]
+```
+
+Provenance holds source keys, so it carries the same access controls as your
+source data.
+
 ## Self-supervised targets
 
 Some targets are derived from an input rather than from future rows:

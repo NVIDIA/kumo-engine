@@ -304,6 +304,28 @@ different numbers of steps. Short-rank repetitions are marked in
 kumo-pytorch splits anchors across ranks; moving batches to GPUs and running
 distributed training is up to your training loop.
 
+[Provenance](05-training-batches.md#tracing-inputs-to-source-rows) covers event inputs,
+the tokens built from them, and graph nodes. Entity values are described by the query that defines them, not by a list of
+the rows they reduce, and dated entity values aren't covered. Node hops and
+paths need `topology="sampled"`. It is refused with columnar output,
+with `retrieval_group_size > 1` and with a `model_adapter`, which encodes
+inputs itself, so the events and fields behind its tokens can't be traced. Events an engine never read, such as those
+past an `EventSpec` limit, aren't listed as excluded. DiskGraph applies
+`max_events` while reading, so with `output_format="model"` it lists no events
+dropped by that limit. Keyless row IDs differ between engines.
+
+[What-if variants](06-inference-and-serving.md#what-if-variants-of-one-request)
+(`Task.perturb`, `ServingAssembler.perturb`) rebuild each variant in Python with
+the in-memory sample builder, one request per call, at about a millisecond or
+more per variant. They don't support graph neighborhoods or candidate sets,
+and since that builder keeps whole seconds, they refuse millisecond,
+microsecond and nanosecond timestamps, even on a `DiskGraphEngine` task that
+batches them natively. `Task.perturb` needs a clock on every table a relation path reaches, to find the
+rows a request may read. It refuses a relation path of more than one relation,
+and an edit to the request's own row that links it through a relation whose
+other side isn't a primary key, since it can't find those rows by key; use
+`ServingAssembler.perturb` with the rows for both.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed

@@ -400,6 +400,7 @@ Task.batches(
     model_adapter: Any = None,
     output_format: Literal['inspectable', 'model', 'columnar'] = 'inspectable',
     deduplicate_edges: bool = False,
+    provenance: bool = False,
 ) -> TaskBatches
 ```
 
@@ -452,6 +453,12 @@ may repeat across native chunks. `deduplicate_edges=True` is available
 only for columnar output: it allocates edge arrays to retain the first
 occurrence of each pair per relation, preserving example isolation.
 
+`provenance=True` adds `Provenance` to `Batch.metadata["provenance"]`:
+the source table, key and time of every event behind each event input.
+It leaves inputs and targets unchanged, and costs nothing when off. It
+is refused with columnar output, with `retrieval_group_size > 1` and
+with a `model_adapter`.
+
 #### `Task.request_batches`
 
 ```python
@@ -466,6 +473,7 @@ Task.request_batches(
     world_size: int = 1,
     drop_last: bool | None = None,
     output_format: Literal['inspectable', 'model'] = 'inspectable',
+    provenance: bool = False,
 ) -> TaskBatches
 ```
 
@@ -480,6 +488,60 @@ use `Task.batches` with `output_format="model"`.
 
 Without shuffling or length bucketing, requests are visited in the order
 supplied (within each rank), subject to padding and `drop_last`.
+`provenance` is as for `Task.batches`.
+
+#### `Task.source_rows`
+
+```python
+Task.source_rows(batch: Batch, *, sample: int) -> dict[str, Any]
+```
+
+The stored source rows behind one sample of a `provenance=True` batch.
+
+Returns an Arrow table per source table with every declared column, one
+row for each event (excluded events too) and graph node that
+`batch.metadata["provenance"]` names for `sample`, the index of the
+sample in the batch. Rows appear once each, in the order provenance
+first names them; tables follow the same order. Values are read as
+stored, not as of the sample's time, so a row the engine no longer
+holds is left out. Columns have the bound contract's types, so a
+timestamp whose type was inferred comes back in UTC. The task must
+still be open.
+
+#### `Task.perturb`
+
+```python
+Task.perturb(
+    request: SampleRequest,
+    variants: Sequence[Sequence[Any]],
+    *,
+    batch_size: int | None = None,
+    provenance: bool = False,
+    seed: int = 0,
+) -> list[Batch]
+```
+
+Inference batches of `request` unedited, then once per edit set in `variants`.
+
+Reads the rows the request's anchor may read once, through this
+task's engine, and builds every variant from them as
+`ServingAssembler.perturb` does: sample 0 is unedited and sample `k`
+applies `variants[k - 1]`. The rows fetched are those the sample's
+relation paths reach, up to the as-of time and without the contract's
+window starts, row limits or filters, so an edit can let the next row
+fill a limit or move an older row into a window. Rows the edits name,
+and the row an edited relation column of the request's row points
+at, are read too, whatever their time, so a row after the as-of time
+still holds its key against an `InsertRow`. Rows after the as-of time
+are never used, and no edit brings one in. A keyless
+table's rows are addressed by the row ID provenance reports, and an
+inserted one takes the next ID past every stored row's, as if appended
+to the table, whichever rows were read. Relation
+paths of more than one relation, graph neighborhoods and candidate
+sets are not supported yet, nor are millisecond, microsecond or
+nanosecond timestamps on any engine, since variants are built by the
+in-memory sample builder, which keeps whole seconds. See
+`ServingAssembler.perturb` for the `variants` and `edits` metadata.
 
 #### `Task.preview`
 
@@ -683,6 +745,7 @@ PreparedBatchPlan.batches(
     world_size=1,
     drop_last=None,
     output_format: Literal['inspectable', 'model'] = 'inspectable',
+    provenance: bool = False,
 )
 ```
 

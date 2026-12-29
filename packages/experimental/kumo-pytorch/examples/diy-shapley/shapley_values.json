@@ -1,0 +1,34 @@
+{
+  "by_category": {
+    "books": {
+      "bought": 77,
+      "mean": -0.04,
+      "mean_abs": 0.11
+    },
+    "games": {
+      "bought": 58,
+      "mean": 0.66,
+      "mean_abs": 0.66
+    },
+    "music": {
+      "bought": 74,
+      "mean": 0.0,
+      "mean_abs": 0.07
+    },
+    "segment": {
+      "bought": 100,
+      "mean": -0.01,
+      "mean_abs": 0.07
+    }
+  },
+  "one_user": {
+    "sample_id": "u8-d49",
+    "values": {
+      "purchase 39": -0.07,
+      "purchase 40": 0.11,
+      "purchase 41": 1.53,
+      "purchase 42": 0.09,
+      "segment": -0.13
+    }
+  }
+}

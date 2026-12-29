@@ -56,6 +56,7 @@ from kumo.pytorch.contract.schema import (
     TableSpec,
 )
 from kumo.pytorch.dataset import Dataset, InMemoryRows, Parquet
+from kumo.pytorch.edits import DeleteRows, InsertRow, SetCell, ShiftTime
 from kumo.pytorch.engine import (
     AnchorTask,
     Engine,
@@ -124,6 +125,10 @@ __all__ = [
     "engine_from_name",
     "register_engine",
     "DiskGraphEngine",
+    "DeleteRows",
+    "InsertRow",
+    "SetCell",
+    "ShiftTime",
     "Unsupported",
     "InMemoryEngine",
     "Plan",

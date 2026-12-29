@@ -18,12 +18,16 @@ from typing import Any
 
 @dataclass(frozen=True)
 class ModelSequence:
-    """One event component flattened across anchors and delimited by offsets."""
+    """One event component flattened across anchors and delimited by offsets.
+
+    ``keys`` holds each row's primary key, or row ID for a keyless table.
+    """
 
     offsets: Any
     timestamps: Any
     fields: Mapping[str, Any]
     order: str = "ascending"
+    keys: Any = None
 
 
 @dataclass(frozen=True)

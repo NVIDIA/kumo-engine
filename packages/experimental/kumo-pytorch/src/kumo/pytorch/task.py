@@ -46,6 +46,26 @@ from kumo.pytorch.spec import DataLoaderSpec
 __all__ = ["Task", "TaskBatches"]
 
 
+def _declared_keys(keys: Any, definition: Any) -> Any:
+    """Provenance keys in the table's key type, undoing the string form mixed inputs use."""
+    import pyarrow as pa
+
+    keys = keys.combine_chunks() if isinstance(keys, pa.ChunkedArray) else keys
+    if definition.primary_key is None:
+        dtype = pa.int64()
+    elif definition.columns.get(definition.primary_key) is None:
+        return keys
+    else:
+        dtype = definition.columns[definition.primary_key].to_arrow()
+    if keys.type == dtype:
+        return keys
+    if pa.types.is_string(keys.type) and (
+        pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype)
+    ):
+        return pa.array([bytes.fromhex(key) for key in keys.to_pylist()], type=dtype)
+    return keys.cast(dtype)
+
+
 class TaskBatches(Iterator[Batch]):
     """Batches from one pass over a task, resumable from a saved position.
 
@@ -222,6 +242,7 @@ class Task:
         model_adapter: Any = None,
         output_format: Literal["inspectable", "model", "columnar"] = "inspectable",
         deduplicate_edges: bool = False,
+        provenance: bool = False,
     ) -> TaskBatches:
         """Emit batches over this task's materialized `AnchorTable`.
 
@@ -271,6 +292,12 @@ class Task:
         may repeat across native chunks. ``deduplicate_edges=True`` is available
         only for columnar output: it allocates edge arrays to retain the first
         occurrence of each pair per relation, preserving example isolation.
+
+        ``provenance=True`` adds `Provenance` to ``Batch.metadata["provenance"]``:
+        the source table, key and time of every event behind each event input.
+        It leaves inputs and targets unchanged, and costs nothing when off. It
+        is refused with columnar output, with ``retrieval_group_size > 1`` and
+        with a ``model_adapter``.
         """
 
         if isinstance(self._anchors, RequestAnchors):
@@ -317,6 +344,18 @@ class Task:
             raise ValueError("deduplicate_edges must be a bool")
         if deduplicate_edges and output_format != "columnar":
             raise ValueError("deduplicate_edges requires columnar output")
+        if not isinstance(provenance, bool):
+            raise ValueError("provenance must be a bool")
+        if provenance and output_format == "columnar":
+            raise ValueError("provenance is not available for columnar output")
+        if provenance and retrieval_group_size > 1:
+            raise ValueError("provenance is not available with retrieval_group_size > 1")
+        if provenance and model_adapter is not None:
+            # An adapter encodes inputs itself, so their retained events and
+            # token fields can't be traced.
+            raise ValueError("provenance is not available with a model_adapter")
+        if provenance:
+            config["provenance"] = True
         if output_format == "columnar":
             config["deduplicate_edges"] = deduplicate_edges
             validate = getattr(self._anchors, "validate_columnar", None)
@@ -348,6 +387,7 @@ class Task:
                 drop_last=drop_last,
                 output_format=output_format,
                 deduplicate_edges=deduplicate_edges,
+                provenance=provenance,
             )
 
         return TaskBatches(produce, task_fingerprint=self.fingerprints["task"], config=config)
@@ -364,6 +404,7 @@ class Task:
         world_size: int = 1,
         drop_last: bool | None = None,
         output_format: Literal["inspectable", "model"] = "inspectable",
+        provenance: bool = False,
     ) -> TaskBatches:
         """Batch explicitly supplied Python requests using this task's fitted state.
 
@@ -376,6 +417,7 @@ class Task:
 
         Without shuffling or length bucketing, requests are visited in the order
         supplied (within each rank), subject to padding and ``drop_last``.
+        ``provenance`` is as for `Task.batches`.
         """
 
         self._validate_batch_rank(rank, world_size)
@@ -396,6 +438,10 @@ class Task:
             "drop_last": drop_last,
             "output_format": output_format,
         }
+        if not isinstance(provenance, bool):
+            raise ValueError("provenance must be a bool")
+        if provenance:
+            config["provenance"] = True
 
         def produce() -> Iterator[Batch]:
             return request_batches(
@@ -409,6 +455,7 @@ class Task:
                 world_size=world_size,
                 drop_last=drop_last,
                 output_format=output_format,
+                provenance=provenance,
             )
 
         return TaskBatches(produce, task_fingerprint=self.fingerprints["task"], config=config)
@@ -442,6 +489,7 @@ class Task:
         deduplicate_edges: bool = False,
         retrieval_group_size: int = 1,
         model_adapter: Any = None,
+        provenance: bool = False,
     ) -> Iterator[Batch]:
         anchors = self._anchors
         view = getattr(anchors, "iteration_anchors", None)
@@ -459,6 +507,7 @@ class Task:
                     else {}
                 ),
                 **({"model_adapter": model_adapter} if model_adapter is not None else {}),
+                **({"provenance": True} if provenance else {}),
                 batch_size=batch_size,
                 epoch=epoch,
                 seed=seed,
@@ -497,9 +546,123 @@ class Task:
                 seed=seed,
                 drop_last=drop_last if following is None else False,
                 output_format=output_format,
+                provenance=provenance,
             ):
                 yield _surface_padding(batch)
             current = following
+
+    def source_rows(self, batch: Batch, *, sample: int) -> dict[str, Any]:
+        """The stored source rows behind one sample of a ``provenance=True`` batch.
+
+        Returns an Arrow table per source table with every declared column, one
+        row for each event (excluded events too) and graph node that
+        ``batch.metadata["provenance"]`` names for ``sample``, the index of the
+        sample in the batch. Rows appear once each, in the order provenance
+        first names them; tables follow the same order. Values are read as
+        stored, not as of the sample's time, so a row the engine no longer
+        holds is left out. Columns have the bound contract's types, so a
+        timestamp whose type was inferred comes back in UTC. The task must
+        still be open.
+        """
+
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        provenance = batch.metadata.get("provenance")
+        if provenance is None:
+            raise ValueError("batch has no provenance; build it with provenance=True")
+        if not 0 <= sample < batch.batch_size:
+            raise ValueError(f"sample {sample} is outside a batch of {batch.batch_size}")
+        source = self._assembler._source
+        lookup = getattr(source, "source_rows", None)
+        if not callable(lookup):
+            raise ValueError(f"{type(source).__name__} cannot look up source rows")
+        definitions = {table.name: table for table in self.contract.schema.tables}
+        named: dict[str, list[Any]] = {}
+        sources = [*provenance.events.values()]
+        sources += [
+            rows.append_column("table", pa.repeat(pa.scalar(table, pa.string()), len(rows)))
+            for tables in provenance.nodes.values()
+            for table, rows in tables.items()
+        ]
+        for rows in sources:
+            rows = rows.filter(pc.equal(rows["sample"], sample))
+            for table in pc.unique(rows["table"].drop_null()).to_pylist():
+                keys = rows.filter(pc.equal(rows["table"], table))["key"].drop_null()
+                named.setdefault(table, []).append(_declared_keys(keys, definitions[table]))
+        result = {}
+        for table, parts in named.items():
+            keys = pa.concat_arrays(parts)
+            result[table] = lookup(table, pc.unique(keys))
+        return result
+
+    def perturb(
+        self,
+        request: SampleRequest,
+        variants: Sequence[Sequence[Any]],
+        *,
+        batch_size: int | None = None,
+        provenance: bool = False,
+        seed: int = 0,
+    ) -> list[Batch]:
+        """Inference batches of ``request`` unedited, then once per edit set in ``variants``.
+
+        Reads the rows the request's anchor may read once, through this
+        task's engine, and builds every variant from them as
+        `ServingAssembler.perturb` does: sample 0 is unedited and sample ``k``
+        applies ``variants[k - 1]``. The rows fetched are those the sample's
+        relation paths reach, up to the as-of time and without the contract's
+        window starts, row limits or filters, so an edit can let the next row
+        fill a limit or move an older row into a window. Rows the edits name,
+        and the row an edited relation column of the request's row points
+        at, are read too, whatever their time, so a row after the as-of time
+        still holds its key against an `InsertRow`. Rows after the as-of time
+        are never used, and no edit brings one in. A keyless
+        table's rows are addressed by the row ID provenance reports, and an
+        inserted one takes the next ID past every stored row's, as if appended
+        to the table, whichever rows were read. Relation
+        paths of more than one relation, graph neighborhoods and candidate
+        sets are not supported yet, nor are millisecond, microsecond or
+        nanosecond timestamps on any engine, since variants are built by the
+        in-memory sample builder, which keeps whole seconds. See
+        `ServingAssembler.perturb` for the ``variants`` and ``edits`` metadata.
+        """
+
+        from kumo.pytorch.edits import check_edits, fetch_rows
+        from kumo.pytorch.serving import ServingAssembler
+
+        for table in self.contract.schema.tables:
+            for name, dtype in table.columns.items():
+                if dtype.name == "timestamp" and dtype.unit != "s":
+                    raise ValueError(
+                        f"Task.perturb does not support subsecond timestamps yet: "
+                        f"{table.name}.{name} is declared in {dtype.unit!r} ticks, and "
+                        "variants are rebuilt by the in-memory sample builder, which "
+                        "keeps whole seconds; see the limitations page"
+                    )
+        server = self.__dict__.get("_serving")
+        if server is None:
+            server = self.__dict__["_serving"] = ServingAssembler(self.to_artifact())
+        contract = server.contract
+        checked = check_edits(contract.schema, contract.sample, variants)
+        fetched, row_id_ends = fetch_rows(
+            self._assembler._source, contract.schema, contract.sample, request, checked
+        )
+        rows = {table.name: [] for table in contract.schema.tables}
+        rows.update({name: table for name, (table, _ids) in fetched.items()})
+        tables = server._tables(rows)
+        server._require_entities(tables, [request])
+        ordinals = {name: ids for name, (_table, ids) in fetched.items() if ids is not None}
+        return server._perturb(
+            tables,
+            request,
+            checked,
+            ordinals,
+            row_id_ends,
+            batch_size=batch_size,
+            provenance=provenance,
+            seed=seed,
+        )
 
     def preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> PreviewResult:
         """Raw samples and one encoded batch for up to eight requests."""
@@ -562,6 +725,7 @@ def request_batches(
     world_size: int,
     drop_last: bool | None,
     output_format: Literal["inspectable", "model"] = "inspectable",
+    provenance: bool = False,
 ) -> Iterator[Batch]:
     """Batches over requests built in code, through ``assembler``'s fitted state."""
 
@@ -593,6 +757,7 @@ def request_batches(
         seed=seed,
         drop_last=drop_last,
         output_format=output_format,
+        provenance=provenance,
     ):
         yield _surface_padding(batch)
 

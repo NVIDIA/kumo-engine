@@ -16,6 +16,7 @@ from kumo.pytorch.contract.batch.encodings import (
     ZScore,
 )
 from kumo.pytorch.contract.batch.layouts import Nested, Packed, Padded, Separate, SequenceLayout
+from kumo.pytorch.contract.batch.provenance import Provenance, TokenProvenance
 from kumo.pytorch.contract.batch.representations import Encode, Fields, Graph, Representation
 from kumo.pytorch.contract.batch.sources import (
     CandidateSource,
@@ -82,6 +83,7 @@ __all__ = [
     "Nested",
     "NextTokenTarget",
     "Packed",
+    "Provenance",
     "Padded",
     "Raw",
     "Representation",
@@ -92,6 +94,7 @@ __all__ = [
     "TargetSpec",
     "Text",
     "ThresholdEventLabel",
+    "TokenProvenance",
     "Tokens",
     "UseEncoding",
     "ValueEncoding",

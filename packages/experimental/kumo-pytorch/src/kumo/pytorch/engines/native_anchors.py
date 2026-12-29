@@ -830,6 +830,7 @@ class NativeAnchors:
         padding_anchor=None,
         retrieval_group_size=1,
         model_adapter=None,
+        provenance=False,
     ):
         """One native iterator call per batch; no request objects or re-batching."""
         from dataclasses import replace
@@ -1056,6 +1057,7 @@ class NativeAnchors:
                         model=True,
                         encoding_model=output_format == "model",
                         model_adapter=model_adapter,
+                        provenance=provenance,
                     )
                 )
             yield batch
@@ -1248,6 +1250,7 @@ class NativeAnchors:
         deduplicate_edges: bool = False,
         retrieval_group_size: int = 1,
         model_adapter=None,
+        provenance: bool = False,
     ):
         """Read native anchor batches and retain the existing fitted assembler.
 
@@ -1320,6 +1323,7 @@ class NativeAnchors:
                     seed=seed,
                     drop_last=drop_last if final else False,
                     output_format=output_format,
+                    provenance=provenance,
                 ):
                     yield _surface_padding(batch)
 
@@ -1411,6 +1415,7 @@ class NativeAnchors:
                     padding_anchor=padding_anchor,
                     retrieval_group_size=retrieval_group_size,
                     model_adapter=model_adapter,
+                    provenance=provenance,
                 )
             return
 
