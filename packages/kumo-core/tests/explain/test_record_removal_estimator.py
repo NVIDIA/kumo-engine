@@ -5,6 +5,7 @@
 
 import importlib.util
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -35,6 +36,9 @@ def test_native_removal_accuracy_and_diagnostics_parity(seed, aggr):
     detailed = estimator.estimate(trace, owners, protected, diagnostics=True)
     assert ordinary.diagnostics == {}
     assert detailed.diagnostics
+    reference, _ = capture._first_order(trace, owners, protected, _diagnostics=False)
+    np.testing.assert_allclose(-detailed.diagnostics['first_order'], reference.scores['first_order'],
+                               rtol=1e-12, atol=1e-12)
     np.testing.assert_array_equal(ordinary.scores['raw_change'], detailed.scores['raw_change'])
     assert ordinary.owners == list(owners)
     exact = [fixtures.native_raw(module, fixtures.induced(cut, set(owners[o]))) - original for o in owners]
@@ -50,21 +54,52 @@ def test_affine_native_exact():
 
 
 def test_no_native_forward_or_exact_fallback(monkeypatch):
-    _, _, owners, protected, trace, _ = case()
+    _, _, owners, protected, trace, _ = case(aggr=('sum', 'mean', 'min', 'max'))
     def forbidden(*args, **kwargs):
         raise AssertionError('estimation must not execute a native model')
     monkeypatch.setattr(torch.nn.Module, '__call__', forbidden)
-    assert estimator.estimate(trace, owners, protected).summary['all_finite']
+    with monkeypatch.context() as ordinary:
+        ordinary.setattr(capture, '_propagate', forbidden)
+        assert estimator.estimate(trace, owners, protected).summary['all_finite']
+    # With a single layer, deleting a member can change the maximum, but
+    # no retained member has an incoming displacement to propagate.
+    trace.layers = trace.layers[-1:]
+    expected, _ = capture._first_order(trace, owners, protected, _diagnostics=False)
+    assert expected.scores['first_order'].any()
+    monkeypatch.setattr(estimator, 'max_jet2', forbidden)
+    monkeypatch.setattr(estimator, '_native_reducer', forbidden)
+    # Only the membership shift needs a relation projection on this cut.
+    matmul = torch.Tensor.__matmul__
+    def check_projection(left, right):
+        if left.size(-1) == len(trace.aggr) * trace.head.x.numel():
+            assert left.any()
+        return matmul(left, right)
+    with monkeypatch.context() as ordinary:
+        ordinary.setattr(torch.Tensor, '__matmul__', check_projection)
+        estimator.estimate(trace, owners, protected)
+    actual = estimator.estimate(trace, owners, protected, diagnostics=True)
+    np.testing.assert_allclose(-actual.diagnostics['first_order'], expected.scores['first_order'],
+                               rtol=1e-12, atol=1e-12)
 
 
 def test_subset_is_independent_and_empty_is_valid():
-    _, _, owners, protected, trace, _ = case()
+    module, _, owners, protected, trace, _ = case()
     full = estimator.estimate(trace, owners, protected)
     keys = list(owners)[:2]
     subset = estimator.estimate(trace, {k: owners[k] for k in keys}, protected, complete=False)
     np.testing.assert_allclose(subset.scores['raw_change'], full.scores['raw_change'][:len(keys)], atol=1e-12, rtol=1e-12)
     empty = estimator.estimate(trace, {}, protected, complete=False)
     assert empty.owners == [] and empty.scores['raw_change'].size == 0
+    # Keep the default chunk width stable across the first 64 owners.
+    cut, many, kept = fixtures.random_sample(8, torch.float32, 71, (150, 150), fanout=80)
+    assert len(many) > 64
+    profile = fixtures.profile(8, ('sum', 'mean', 'max'), 'ln_gelu', torch.float32)
+    wide, _ = capture.capture_original(module, cut, profile=profile)
+    with patch.object(estimator, '_propagate2', wraps=estimator._propagate2) as propagate:
+        default = estimator.estimate(wide, many, kept)
+    assert max(call.args[2].size(0) for call in propagate.call_args_list) == 64
+    chunked = estimator.estimate(wide, many, kept, batch_size=64)
+    np.testing.assert_array_equal(default.scores['raw_change'], chunked.scores['raw_change'])
     full_diag = estimator.estimate(trace, owners, protected, diagnostics=True)
     subset_diag = estimator.estimate(trace, {k: owners[k] for k in keys}, protected, complete=False, diagnostics=True)
     assert 'tie_channels_distinct_records' not in subset_diag.diagnostics
@@ -106,6 +141,12 @@ def test_nonfinite_estimate_is_explicit(monkeypatch):
     monkeypatch.setattr(estimator, '_head_gauss2', lambda ht, post, d: torch.full((len(d),), float('nan'), dtype=torch.float64))
     with pytest.raises(FloatingPointError, match='nonfinite'):
         estimator.estimate(trace, owners, protected)
+    monkeypatch.setattr(estimator, '_head_gauss2', lambda ht, post, d: d.new_zeros(len(d)))
+    monkeypatch.setattr(estimator, '_head_jet2', lambda ht, post, u, v: (
+        u.new_full((len(u),), float('inf')), v.new_zeros(len(v)),
+    ))
+    with pytest.raises(FloatingPointError, match='nonfinite first-order'):
+        estimator.estimate(trace, owners, protected)
 
 
 def test_invalid_input_and_architecture_still_refused():
@@ -119,6 +160,15 @@ def test_invalid_input_and_architecture_still_refused():
     broken['x_dict']['a'][0, 0] = float('nan')
     with pytest.raises(capture.UnsupportedArchitecture):
         capture.capture_original(module, broken, profile=profile)
+
+    # Check every relation against one reference, including the final layer.
+    last = module.model.hetero_convs[-1][('c', 'b_id', 'b')].aggr
+    with patch.object(capture, '_aggregate', wraps=capture._aggregate) as reference:
+        capture._check_model(module.model, profile)
+        assert reference.call_count == len(profile.aggr)
+    with last.register_forward_hook(lambda module, inputs, out: out + 1):
+        with pytest.raises(capture.UnsupportedArchitecture, match='b_id.*fused reducers'):
+            capture._check_model(module.model, profile)
 
 
 def test_std_elision_retains_native_floor_and_finite_arithmetic():
@@ -162,6 +212,31 @@ def test_supported_post_blocks_have_identical_diagnostic_modes(post):
     detailed = estimator.estimate(trace, owners, protected, diagnostics=True)
     np.testing.assert_array_equal(default.scores['raw_change'], detailed.scores['raw_change'])
     assert np.isfinite(default.scores['raw_change']).all()
+
+
+@pytest.mark.parametrize('kind', ['max', 'min'])
+def test_compact_extrema_match_expanded_ties_and_empty_pool(kind):
+    # Ties with stationary members, moving winners and a fully deleted pool.
+    pk = torch.arange(3).repeat_interleave(4)
+    hs = torch.tensor([[2., 1.], [2., 2.], [1., 1.], [3., 3.]] * 3)
+    alive = torch.tensor([True, True, True, False] * 2 + [False] * 4)
+    active = torch.tensor([False, True, False, True] + [True] * 8)
+    moving = (active & alive).nonzero(as_tuple=True)[0]
+    u = torch.zeros_like(hs, dtype=torch.float64)
+    u[moving] = torch.tensor([[0., 2.], [1., -1.], [-1., 2.], [3., 4.]], dtype=u.dtype)
+    v = active[:, None].expand_as(u).double()
+    r = u * 0.1
+    sign = 1 if kind == 'max' else -1
+    best = capture._seg(hs[alive], pk[alive], 3, 'amax')
+    winners = alive[:, None] & (hs == best[pk])
+    jets = estimator.max_jet2(sign * u, sign * v, winners, pk, 3)
+    endpoint = (sign * hs.double() - (u + v + r)).float()
+    retained = estimator._native_reducer(kind, endpoint[alive], pk[alive], 3)
+    actual = estimator._compact_extrema(
+        kind, hs, pk, 3, alive, active, moving, u[moving], v[moving], r[moving]
+    )
+    for result, expected in zip(actual, (best, *jets, retained.double()), strict=True):
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('kind', ['max', 'min'])

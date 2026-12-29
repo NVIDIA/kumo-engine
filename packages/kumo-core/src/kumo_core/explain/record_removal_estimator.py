@@ -73,6 +73,28 @@ def max_jet2(du, dv, win, pk, K):
     return umin, vmin
 
 
+def _compact_extrema(kind, hs, pk, K, alive, active, moving, du, dv, dr):
+    """Represent stationary survivors by one zero-jet extremum per pool."""
+    fixed = torch.where((alive & ~active).unsqueeze(1), hs, -math.inf)
+    best = nl._seg(fixed, pk, K, "amax")
+    keys = torch.cat((torch.arange(K), pk[moving]))
+    values = torch.cat((best, hs.index_select(0, moving)))
+    maximum = nl._seg(values, keys, K, "amax")
+    winners = (values == maximum[keys]) & (values != -math.inf)
+    zero = du.new_zeros(best.shape)
+    u, v = (torch.cat((zero, x)) for x in (du, dv))
+    if kind == "min":
+        Tu, Tv = max_jet2(-u, -v, winners, keys, K)
+        values = -values
+    else:
+        Tu, Tv = max_jet2(u, v, winners, keys, K)
+    # Keep the captured dtype at the endpoint and the original addition order.
+    shift = u[K:] + v[K:] + dr
+    values[K:] = values[K:].to(F64) - shift
+    retained = _native_reducer(kind, values, keys, K)
+    return maximum, Tu, Tv, retained.to(F64)
+
+
 def _head_jet2(ht, head_post, U, V):
     """Project seed-row jets through the captured binary head."""
     gu, gv = U, V
@@ -167,11 +189,10 @@ def _propagate2(trace, plan, removed, diag):
     residual = {}  # finite endpoint correction, separate from derivative jets
     for i, lt in enumerate(trace.layers):
         idxmap = {}
-        for s in trace.tables:
+        for s in state:
             m = torch.full((B, lt.h[s].size(0)), -1, dtype=torch.long)
-            if s in state:
-                b, loc = state[s][0], state[s][1]
-                m[b, loc] = torch.arange(len(b))
+            b, loc = state[s][:2]
+            m[b, loc] = torch.arange(len(b))
             idxmap[s] = m
         contrib = defaultdict(list)
         rcontrib = defaultdict(list)
@@ -192,8 +213,10 @@ def _propagate2(trace, plan, removed, diag):
             src, dst = e
             rem_src = removed[:, offsets[s] + src]
             rem_dst = removed[:, offsets[t] + dst]
-            act_src = idxmap[s][:, src] >= 0
-            key_edge = (act_src | rem_src) & ~rem_dst & reach[i][t][dst].unsqueeze(0)
+            changed = rem_src
+            if s in state:
+                changed = changed | (idxmap[s][:, src] >= 0)
+            key_edge = changed & ~rem_dst & reach[i][t][dst].unsqueeze(0)
             kb, ke = key_edge.nonzero(as_tuple=True)
             if kb.numel() == 0:
                 continue
@@ -206,36 +229,62 @@ def _propagate2(trace, plan, removed, diag):
             pb, pu = kb[pk], src[pe]
             rem_m = removed[pb, offsets[s] + pu]
             alive = ~rem_m
-            hv = lt.h[s][pu].to(F64)
-            j = idxmap[s][pb, pu]
-            du = torch.zeros(len(pb), d, dtype=F64)
-            dv = torch.zeros(len(pb), d, dtype=F64)
-            if (j >= 0).any():
-                du[j >= 0] = state[s][2][j[j >= 0]]
-                dv[j >= 0] = state[s][3][j[j >= 0]]
-            dr = torch.zeros_like(du)
-            if (j >= 0).any():
-                dr[j >= 0] = residual[s][j[j >= 0]]
+            native_pool = lt.h[s][pu]
+            hv = native_pool.to(F64)
             rb = []
-            n_rem = torch.zeros(K, dtype=F64).index_add_(0, pk, rem_m.to(F64))
-            sk = ((n_rem > 0) & ~removed[kb, offsets[t] + kv]).unsqueeze(1).to(F64)
-            ones = torch.ones(len(pk), 1, dtype=F64)
-            ub, vb = [], []
             kinds = (
                 ("gather",)
                 if edge in trace.gather
                 else nl.effective_reducers(trace.aggr)
             )
+            simple = all(
+                kind in ("sum", "gather", "mean", "min", "max") for kind in kinds
+            )
+            compact = False
+            if s in state:
+                j = idxmap[s][pb, pu]
+                active = j >= 0
+                if simple and len(pk) >= 4 * K:
+                    moving = (alive & active).nonzero(as_tuple=True)[0]
+                    compact = 2 * (K + len(moving)) <= len(pk)
+                if compact:
+                    # Only surviving, moving members carry nonzero jets. Keep
+                    # their native order for linear sums and extrema ties.
+                    rows = j[moving]
+                    du, dv, dr = (x.index_select(0, rows) for x in (
+                        state[s][2], state[s][3], residual[s]
+                    ))
+                else:
+                    du, dv, dr = (torch.zeros_like(hv) for _ in range(3))
+                    if active.any():
+                        rows = j[active]
+                        du[active] = state[s][2][rows]
+                        dv[active] = state[s][3][rows]
+                        dr[active] = residual[s][rows]
+            else:
+                # Only membership changes. Keep spread arithmetic for native floor checks.
+                du = dv = dr = hv.new_zeros(()).expand_as(hv)
+            membership_only = s not in state and simple
+            if membership_only:
+                sk = 1.0
+            else:
+                n_rem = torch.zeros(K, dtype=F64).index_add_(0, pk, rem_m.to(F64))
+                sk = ((n_rem > 0) & ~removed[kb, offsets[t] + kv]).unsqueeze(1).to(F64)
+            ones = torch.ones(len(pk), 1, dtype=F64)
+            ub, vb = [], []
             spread_cache = {}
-            native_pool = endpoint_pool = endpoint_index = None
+            endpoint_pool = endpoint_index = None
             full_reducer_cache, endpoint_reducer_cache = {}, {}
             linear_sums = None
+            if s not in state:
+                linear_sums = (hv.new_zeros(K, d),) * 3
             for kind in kinds:
+                full = retained = None
                 if kind in ("sum", "gather", "mean") and linear_sums is None:
-                    linear_sums = (
-                        nl._seg(du * alive.unsqueeze(1), pk, K, "sum"),
-                        nl._seg(dv * alive.unsqueeze(1), pk, K, "sum"),
-                        nl._seg(dr * alive.unsqueeze(1), pk, K, "sum"),
+                    keys = pk[moving] if compact else pk
+                    linear_sums = tuple(
+                        nl._seg(x if compact else x * alive.unsqueeze(1), keys, K, "sum")
+                        for x in (du, dv, dr)
                     )
                 if kind in ("sum", "gather"):
                     assert linear_sums is not None
@@ -259,50 +308,77 @@ def _propagate2(trace, plan, removed, diag):
                     dA = (m_all - m_alive) * sk
                 elif kind in ("var", "std"):
                     dA, Tu, Tv, _, _ = nl._spread(
-                        kind, hv, lt.h[s][pu], pk, K, alive, alive, sk, du, dv,
+                        kind, hv, native_pool, pk, K, alive, alive, sk, du, dv,
                         _cache=spread_cache,
                     )
                 elif kind in ("max", "min"):
                     # min(h) = -max(-h): lexicographic max of (u, v) over tied minima.
-                    hs, us, vs = (hv, du, dv) if kind == "max" else (-hv, -du, -dv)
-                    neg = torch.tensor(-math.inf, dtype=F64)
+                    hs = native_pool if kind == "max" else -native_pool
+                    neg = hs.new_tensor(-math.inf)
                     g_all = nl._seg(hs, pk, K, "amax")
-                    g_alive = nl._seg(
-                        torch.where(alive.unsqueeze(1), hs, neg), pk, K, "amax"
-                    )
+                    if compact:
+                        g_alive, Tu, Tv, retained = _compact_extrema(
+                            kind, hs, pk, K, alive, active, moving, du, dv, dr
+                        )
+                    else:
+                        g_alive = nl._seg(
+                            torch.where(alive.unsqueeze(1), hs, neg), pk, K, "amax"
+                        )
+                        if s in state:
+                            us, vs = (du, dv) if kind == "max" else (-du, -dv)
+                            win = alive.unsqueeze(1) & (hs == g_alive[pk])
+                            Tu, Tv = max_jet2(us, vs, win, pk, K)
                     g_alive0 = torch.where(
                         torch.isinf(g_alive), torch.zeros_like(g_alive), g_alive
                     )
+                    # Extrema select existing values. Reuse them for the native
+                    # correction, widening before subtracting the membership shift.
+                    g_all, g_alive0 = g_all.to(F64), g_alive0.to(F64)
                     dA = (g_all - g_alive0) * sk
-                    win = alive.unsqueeze(1) & (hs == g_alive[pk])
-                    Tu, Tv = max_jet2(us, vs, win, pk, K)
+                    full = torch.where(torch.isinf(g_all), torch.zeros_like(g_all), g_all)
+                    if s not in state:
+                        Tu = Tv = torch.zeros_like(dA)
+                        retained = g_alive0 if kind == "max" else -g_alive0
                     if kind == "min":
-                        Tu, Tv, dA = -Tu, -Tv, -dA
+                        Tu, Tv, dA, full = -Tu, -Tv, -dA, -full
                 else:
                     raise nl.UnsupportedArchitecture(f"reducer {kind!r} unsupported")
+                if membership_only:
+                    ub.append(dA)
+                    continue
                 if kind in ("sum", "gather", "mean"):
                     assert linear_sums is not None
                     Tr = linear_sums[2]
                     if kind == "mean":
                         Tr = Tr / c_alive.clamp(min=1)
                 else:
-                    if native_pool is None:
-                        native_pool = lt.h[s][pu]
-                        endpoint_pool = (hv - (du + dv + dr)).to(native_pool.dtype)[alive]
-                        endpoint_index = pk[alive]
-                    full = _native_reducer(
-                        kind, native_pool, pk, K, _cache=full_reducer_cache
-                    ).to(F64)
-                    retained = _native_reducer(
-                        kind, endpoint_pool, endpoint_index, K, _cache=endpoint_reducer_cache
-                    ).to(F64)
+                    if full is None:
+                        full = _native_reducer(
+                            kind, native_pool, pk, K, _cache=full_reducer_cache
+                        ).to(F64)
+                    if retained is None:
+                        if endpoint_pool is None:
+                            endpoint_pool = native_pool
+                            if s in state:
+                                endpoint_pool = (hv - (du + dv + dr)).to(native_pool.dtype)
+                            endpoint_pool = endpoint_pool[alive]
+                            endpoint_index = pk[alive]
+                        retained = _native_reducer(
+                            kind, endpoint_pool, endpoint_index, K, _cache=endpoint_reducer_cache
+                        ).to(F64)
                     Tr = full - retained - (Tu + dA) - Tv
                 rb.append(Tr)
                 ub.append(Tu + dA)
                 vb.append(Tv)
             w = lt.rel_w[edge].to(F64).T
-            contrib[t].append((kb, kv, torch.cat(ub, 1) @ w, torch.cat(vb, 1) @ w))
-            rcontrib[t].append(torch.cat(rb, 1) @ w)
+            projected = torch.cat(ub, 1) @ w
+            if membership_only:
+                second = correction = torch.zeros_like(projected)
+            else:
+                second = torch.cat(vb, 1) @ w
+                correction = torch.cat(rb, 1) @ w
+            contrib[t].append((kb, kv, projected, second))
+            rcontrib[t].append(correction)
         new_state = {}
         new_residual = {}
         for t in trace.tables:
@@ -387,15 +463,21 @@ def estimate(
     nl.parse_post(trace.post)
     nl.parse_post(trace.head_post)
     plan = nl._plan(trace)
-    base, occ = nl._first_order(
-        trace, owner_occurrences, protected_occurrences,
-        batch_size=batch_size, complete=complete,
-        _diagnostics=diagnostics, _prepared_plan=plan,
-    )
-    owners = base.owners
+    if diagnostics:
+        base, occ = nl._first_order(
+            trace, owner_occurrences, protected_occurrences,
+            batch_size=batch_size, complete=complete, _prepared_plan=plan,
+        )
+        owners = base.owners
+        exported = dict(base.diagnostics)
+    else:
+        # _propagate2 already carries and checks the first-order transport.
+        owners, occ = nl._validated_occurrences(
+            trace, owner_occurrences, protected_occurrences, plan, batch_size, complete,
+        )
+        exported = {}
     n = len(owners)
     effects = np.zeros(n)
-    exported = dict(base.diagnostics) if diagnostics else {}
     for name in ("first_order", "second_order", "finite_correction"):
         if diagnostics:
             exported[name] = np.zeros(n)
@@ -409,8 +491,10 @@ def estimate(
             "head_gauss2_effect": torch.zeros(hi-lo, dtype=F64),
         }
         first, second = _propagate2(trace, plan, removed, local)
+        if not torch.isfinite(first).all():
+            raise FloatingPointError("nonfinite first-order removal transport")
         if not all(torch.isfinite(value).all() for value in
-                   (first, second, local["finite_post_correction"], local["head_gauss2_effect"])):
+                   (second, local["finite_post_correction"], local["head_gauss2_effect"])):
             raise FloatingPointError("nonfinite record removal estimate")
         effects[lo:hi] = -local["head_gauss2_effect"].numpy()
         if diagnostics:

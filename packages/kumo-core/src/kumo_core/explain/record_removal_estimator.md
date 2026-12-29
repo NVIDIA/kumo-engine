@@ -66,15 +66,13 @@ A frozen anonymized customer-data research benchmark evaluated 100,000 predictio
 All estimates returned without refusals or exact fallback, including 21,198 predictions with no removable records.
 These results qualify the frozen research implementation, not every supported architecture or the final packaged API.
 
-| Measurement | Optimized exact | Estimator, diagnostics off |
-| --- | ---: | ---: |
-| Mean explanation time | 140.709 ms | 37.394 ms |
-| Mean including input sampling | 142.555 ms | 39.240 ms |
+| Mean explanation time per prediction | Time |
+| --- | ---: |
+| Exact removal | 140.709 ms |
+| Previous estimator | 37.394 ms |
+| Optimized estimator | 26.670 ms |
 
-Both explanation times include the original prediction.
-Exact time includes removal preparation and changed-table re-encoding; estimator time includes capture and estimation.
-The ratio of mean explanation times is 3.76x.
-The paired sweep took 1,300.17 seconds with 16 concurrent single-thread workers, including both methods, startup and audit/capture overhead; this is not standalone serving throughput.
+The optimized estimator was retimed on the original CPU host using the same inputs, 16 single-thread workers and 64-owner chunks. The exact and previous estimator times come from the archived runs. Each timing includes the original prediction and excludes sampling. Exact removal includes omission preparation and re-encoding. Estimator time includes capture and estimation. The optimized estimator was 1.40x faster than the previous estimator and 5.28x faster than exact removal on average. All calibrated removal endpoints matched the previous estimator.
 
 Probability-error p99 was 0.000000116415322 percentage points and maximum error was 0.00424385071 percentage points.
 Top-1 agreement was 99.9987% among nonempty predictions; top-5 sets differed on five predictions.

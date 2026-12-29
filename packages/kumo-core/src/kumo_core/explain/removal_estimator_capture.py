@@ -427,6 +427,7 @@ def _check_model(model, profile):
         )
         for key, layers in model.post_lins[i].layer_dict.items():
             _check_post(list(layers), profile, f"post_lins.{i}.{key}")
+    expected_blocks = None
     for i, convs in enumerate(model.hetero_convs):
         _refuse(
             type(model.root_skips[i]) is not HeteroLinear, "root skips must be learned"
@@ -458,7 +459,9 @@ def _check_model(model, profile):
                     aggr.fused_aggr is None,
                     f"{edge}: expected PyG's fused reducer path",
                 )
-                _check_fused_blocks(aggr, profile.aggr, edge)
+                expected_blocks = _check_fused_blocks(
+                    aggr, profile.aggr, edge, expected_blocks
+                )
             _refuse(conv.lin.bias is None, "relation projections must have biases")
 
 
@@ -699,7 +702,7 @@ def effective_reducers(aggr):
     )
 
 
-def _check_fused_blocks(aggr, declared, edge):
+def _check_fused_blocks(aggr, declared, edge, expected):
     """Native reducer blocks on a small distinguishing input must match ``effective_reducers``.
 
     Groups of two and three members, an empty group and a singleton separate
@@ -711,17 +714,21 @@ def _check_fused_blocks(aggr, declared, edge):
         dtype=F64,
     )
     index = torch.tensor([0, 0, 1, 1, 1, 3])
+    # All relations use the same reducer order. Only the reference is shared.
+    if expected is None:
+        expected = torch.cat(
+            [_aggregate(k, x, index, 4) for k in effective_reducers(declared)], 1
+        )
     with torch.no_grad():
         out = aggr(x, index, dim_size=4)
-    ours = torch.cat(
-        [_aggregate(k, x, index, 4) for k in effective_reducers(declared)], 1
-    )
-    _refuse(
-        out.shape != ours.shape
-        or not torch.allclose(out, ours, rtol=1e-12, atol=1e-12),
-        f"{edge}: the installed PyG fused reducers do not produce the blocks "
-        f"{list(effective_reducers(declared))} for {list(declared)}",
-    )
+    if out.shape != expected.shape or not torch.allclose(
+        out, expected, rtol=1e-12, atol=1e-12
+    ):
+        raise UnsupportedArchitecture(
+            f"{edge}: the installed PyG fused reducers do not produce the blocks "
+            f"{list(effective_reducers(declared))} for {list(declared)}"
+        )
+    return expected
 
 
 def reducer_diag_keys(aggr):
@@ -1605,12 +1612,9 @@ def _protected_occurrences(trace, supplied):
 
 
 
-def _first_order(
-    trace, owner_occurrences, protected_occurrences=(), *,
-    batch_size=64, complete=True, _diagnostics=True, _prepared_plan=None,
+def _validated_occurrences(
+    trace, owner_occurrences, protected_occurrences, plan, batch_size, complete,
 ):
-    """Validate ownership and propagate the finite path's first-order transport."""
-    plan = _plan(trace) if _prepared_plan is None else _prepared_plan
     offsets, total = plan[0], plan[1]
     owners = list(owner_occurrences)
     if batch_size <= 0:
@@ -1643,6 +1647,19 @@ def _first_order(
         raise ValueError(
             f"{len(unlisted_unprotected)} unprotected occurrences belong to no listed owner"
         )
+    return owners, occ
+
+
+def _first_order(
+    trace, owner_occurrences, protected_occurrences=(), *,
+    batch_size=64, complete=True, _diagnostics=True, _prepared_plan=None,
+):
+    """Validate ownership and propagate the finite path's first-order transport."""
+    plan = _plan(trace) if _prepared_plan is None else _prepared_plan
+    owners, occ = _validated_occurrences(
+        trace, owner_occurrences, protected_occurrences, plan, batch_size, complete,
+    )
+    total = plan[1]
     n = len(owners)
     scores = np.zeros(n)
     integer_keys = (*DIAG_INT, *reducer_diag_keys(trace.aggr))

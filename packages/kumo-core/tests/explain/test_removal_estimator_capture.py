@@ -70,7 +70,7 @@ def make_module(width, aggr, post, dtype, seed, meta=META):
     return SimpleNamespace(model=model, head=head, entity_table_name="a")
 
 
-def random_sample(width, dtype, seed, pools=(4, 5)):
+def random_sample(width, dtype, seed, pools=(4, 5), *, fanout=None):
     """A sampled-tree cut mirroring native hop/block ordering, with duplicate owners.
 
     Child at hop h sampled from its parent: child->parent message in block h,
@@ -101,7 +101,11 @@ def random_sample(width, dtype, seed, pools=(4, 5)):
         for pt, p in frontier:
             options = {"a": ("b", "c"), "b": ("c",), "c": ()}[pt]
             for ct in options:
-                for _ in range(int(torch.randint(0, 4, (1,), generator=g))):
+                if fanout is None:
+                    count = int(torch.randint(0, 4, (1,), generator=g))
+                else:
+                    count = fanout if ct == "b" else 2
+                for _ in range(count):
                     pk = int(
                         torch.randint(
                             0, pools[0] if ct == "b" else pools[1], (1,), generator=g
