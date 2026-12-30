@@ -154,10 +154,15 @@ class FeederService(flight.FlightServerBase):
             "health": self._health,
             "renew_lease": self._renew_lease,
             "reset": self._reset,
+            "check": self._check,
             "open_plan": self._open_plan,
+            "close_plan": self._close_plan,
+            "preview_plan": self._preview_plan,
             "materialize": self._materialize,
             "open_task": self._open_task,
             "count": self._count,
+            "preview_task": self._preview_task,
+            "request_batches": self._request_batches,
             "publish": self._publish,
             "fetch": self._fetch,
             "stage_input": self._stage_input,
@@ -352,6 +357,11 @@ class FeederService(flight.FlightServerBase):
             if (candidate / "diskgraph_config.json").is_file():
                 return spec.at(str(candidate))
         if self._store is None:
+            if not snapshot_path.resolve().is_relative_to(data_root):
+                raise ValueError(
+                    f"feeder does not hold snapshot build {build_id!r} under {data_root} "
+                    "and has no artifact store configured"
+                )
             return spec
         return spec.at(self._fetch({"key": index_key(spec.snapshot)}))
 
@@ -377,6 +387,30 @@ class FeederService(flight.FlightServerBase):
                 process.kill()
 
     # -- task face --------------------------------------------------------------------
+    def _check(self, body: Mapping[str, Any]) -> tuple[Any, ...]:
+        from kumo.pytorch.preparation import _check as check_local
+        from kumo.pytorch.runtime.runtime import Runtime
+        from kumo.pytorch.spec import ValidationIssue
+
+        contract = body["contract"]
+        assert isinstance(contract, DataLoaderSpec)
+        spec = body["engine"]
+        assert isinstance(spec, EngineSpec)
+        try:
+            spec = self._local_engine(spec)
+            engine = open_engine(spec)
+        except (ValueError, OSError) as error:
+            return (ValidationIssue("schema", str(error)),)
+        with Runtime.local():
+            _, issues = check_local(
+                contract,
+                open_dataset(body["dataset"]),
+                engine,
+                anchors=body.get("anchors"),
+                inference=bool(body["inference"]),
+            )
+        return issues
+
     def _open_plan(self, body: Mapping[str, Any]) -> dict[str, Any]:
         from kumo.pytorch.runtime.runtime import Runtime
 
@@ -457,12 +491,51 @@ class FeederService(flight.FlightServerBase):
                 raise RuntimeError(f"producers opened different tasks: {first} vs {dict(other)}")  # type: ignore[call-overload]
         return first
 
+    def _close_plan(self, body: Mapping[str, Any]) -> None:
+        session = self._session(body)
+        entry = session.plans.pop(str(body["plan"]), None)
+        if entry is not None:
+            entry[0].close()
+            for task_id in [k for k, task in session.tasks.items() if not task._finalizer.alive]:
+                session.tasks.pop(task_id, None)
+
+    def _preview_plan(self, body: Mapping[str, Any]) -> Any:
+        from kumo.pytorch.anchors import ALL_ANCHORS
+        from kumo.pytorch.runtime.runtime import Runtime
+
+        session = self._session(body)
+        plan, _ = session.plans[str(body["plan"])]
+        requests = tuple(body["requests"])
+        seed = int(body.get("seed", 0))
+        with Runtime.local():
+            task = plan.materialize(requests, fit_split=ALL_ANCHORS)
+            try:
+                return task.preview(requests, seed=seed)
+            finally:
+                task.close()
+
     def _count(self, body: Mapping[str, Any]) -> int:
         value = self._clients[0].call(
             "count", key=f"{body['session']}/{body['key']}", split=body["split"]
         )
         assert isinstance(value, int)
         return value
+
+    def _preview_task(self, body: Mapping[str, Any]) -> Any:
+        return self._clients[0].call(
+            "preview_task",
+            key=f"{body['session']}/{body['key']}",
+            requests=body["requests"],
+            seed=int(body.get("seed", 0)),
+        )
+
+    def _request_batches(self, body: Mapping[str, Any]) -> Any:
+        return self._clients[0].call(
+            "request_batches",
+            key=f"{body['session']}/{body['key']}",
+            requests=body["requests"],
+            arguments=body["arguments"],
+        )
 
     def _close_task(self, body: Mapping[str, Any]) -> None:
         key = f"{body['session']}/{body['key']}"

@@ -267,6 +267,32 @@ class Runtime:
             return ()
         return tuple(in_memory_sources({"": anchors.source}, "anchors.source"))  # type: ignore[dict-item]
 
+    def check_remote(
+        self,
+        engine: Engine,
+        dataset: Dataset | None,
+        contract: DataLoaderSpec,
+        *,
+        anchors: AnchorTable | None = None,
+        inference: bool = False,
+    ) -> tuple[ValidationIssue, ...]:
+        """Delegate validation of a remote snapshot engine to the owner feeder (F6)."""
+        if self._state == "shut down":
+            raise RuntimeError("runtime shut down: checks under it cannot run")
+        self.start()
+        _, topology, _ = self._require_running()
+        owner = topology.owner()
+        issues = self._control(owner).call(
+            "check",
+            contract=contract,
+            engine=engine_spec(engine),
+            dataset=ship_dataset(dataset),
+            anchors=anchors,
+            inference=inference,
+        )
+        assert isinstance(issues, tuple)
+        return issues
+
     def open(
         self, engine: Engine, dataset: Dataset | None, contract: DataLoaderSpec, inference: bool, **options: Any
     ) -> Any:
@@ -564,6 +590,7 @@ def set_runtime(runtime: Runtime | None) -> None:
 class _PreparedPlan:
     """What rank 0 hands the other ranks after opening the plan on the owner feeder (F6)."""
 
+    plan_id: str
     contract: DataLoaderSpec
     snapshot: Artifact
     dataset_fingerprint: str
@@ -599,6 +626,7 @@ class HostedSource:
         self._artifact: Artifact | None = None
         self._locations: dict[str, dict[str, str]] = {}  # feeder id -> owner path -> its copy
         self._tasks: list[_HostedTask] = []
+        self._closed = False
         self._name = f"plan/{uuid.uuid4().hex}"
         self._opening: dict[str, Any] = {
             "contract": contract,
@@ -619,6 +647,7 @@ class HostedSource:
             )
         )
         key = rendezvous.call_key("prepare")
+        self._rendezvous_key = key
         if rendezvous.leader:
             try:
                 owner = topology.owner()
@@ -634,6 +663,7 @@ class HostedSource:
                 resolved_contract = opened.get("contract")
                 assert isinstance(resolved_contract, DataLoaderSpec)
                 prepared = _PreparedPlan(
+                    plan_id=self._plan_id,
                     contract=resolved_contract,
                     snapshot=self._artifact,
                     dataset_fingerprint=str(opened["dataset_fingerprint"]),
@@ -644,6 +674,7 @@ class HostedSource:
             rendezvous.publish(key, prepared, call)
         else:
             prepared = rendezvous.wait(key, call)
+            self._plan_id = prepared.plan_id
             self._artifact = prepared.snapshot
             self._index = prepared.snapshot.path
         self.resolved_contract: DataLoaderSpec = prepared.contract
@@ -671,6 +702,16 @@ class HostedSource:
     def build_model(self, spec: SampleSpec, requests: Sequence[SampleRequest]) -> ModelSourceBatch:
         raise ValueError(f"building samples {_NOT_HOSTED}")
 
+    def host_preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> Any:
+        _, topology, _ = self._runtime._require_running()
+        owner = topology.owner()
+        return self._runtime._control(owner).call(
+            "preview_plan",
+            plan=self._plan_id,
+            requests=tuple(requests),
+            seed=seed,
+        )
+
     def host_materialize(
         self,
         contract: DataLoaderSpec,
@@ -684,19 +725,30 @@ class HostedSource:
     ) -> Task:
         runtime = self._runtime
         rendezvous, topology, active = runtime._require_running()
-        if not isinstance(anchors, AnchorTable):
-            raise ValueError("a hosted plan materializes an AnchorTable, not Python requests")
-        issues = runtime.check_anchors(anchors)
-        if issues:
-            from kumo.pytorch.spec import ValidationError
+        materialized_anchors: AnchorTable | tuple[SampleRequest, ...]
+        if isinstance(anchors, AnchorTable):
+            issues = runtime.check_anchors(anchors)
+            if issues:
+                from kumo.pytorch.spec import ValidationError
 
-            raise ValidationError(issues)
-        call = _fingerprint((contract.fingerprint, anchors, fit_split, inference))
+                raise ValidationError(issues)
+            materialized_anchors = anchors
+        else:
+            materialized_anchors = tuple(anchors)
+        call = _fingerprint(
+            (
+                contract.fingerprint,
+                materialized_anchors,
+                fit_split,
+                None if fitted is None else fitted.fingerprint,
+                inference,
+            )
+        )
         key = rendezvous.call_key("materialize")
         if rendezvous.leader:
             try:
                 handoff = self._materialize(
-                    contract, anchors, fit_split, fitted, inference, encoder_cutoff
+                    contract, materialized_anchors, fit_split, fitted, inference, encoder_cutoff
                 )
             except BaseException as error:
                 rendezvous.fail(key, error)
@@ -717,7 +769,7 @@ class HostedSource:
     def _materialize(
         self,
         contract: DataLoaderSpec,
-        anchors: AnchorTable,
+        anchors: AnchorTable | tuple[SampleRequest, ...],
         fit_split: object,
         fitted: FittedState | None,
         inference: bool,
@@ -786,18 +838,46 @@ class HostedSource:
         return _Handoff(key, recipe, recipes, expected, tuple(info.splits))  # type: ignore[attr-defined]
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         for task in self._tasks:
             task.close()
         self._tasks.clear()
         self._runtime._rejoins.pop(self._name, None)
+        if not self._runtime.running or self._plan_id is None:
+            return
+        rendezvous, _, _ = self._runtime._require_running()
+        name = f"{self._rendezvous_key}/closed"
+        rendezvous.arrive(name)
+        if not rendezvous.leader:
+            return
+        runtime, plan_id = self._runtime, self._plan_id
+
+        def close_when_all_closed() -> None:
+            if not rendezvous.wait_arrivals(name, rendezvous.world, timeout=3600):
+                return
+            if not runtime.running:
+                return
+            try:
+                owner = runtime._latest_topology().owner()
+                runtime._control(owner).call("close_plan", plan=plan_id)
+            except Exception:
+                pass
+
+        if not rendezvous.shared:
+            close_when_all_closed()
+        else:
+            threading.Thread(target=close_when_all_closed, name="close-plan", daemon=True).start()
 
 
 class _HostedAnchors:
     """The task's anchors as the feeders hold them; only counts are answered remotely."""
 
-    def __init__(self, task: _HostedTask, splits: tuple[str, ...]) -> None:
+    def __init__(self, task: _HostedTask, splits: tuple[str, ...], *, is_requests: bool = False) -> None:
         self._task = task
         self._splits = splits
+        self.is_requests = is_requests
         self._counts: dict[SplitSelection, int] = {}
 
     def splits(self) -> tuple[str, ...]:
@@ -951,6 +1031,28 @@ class _HostedTask:
         assert isinstance(value, int)
         return value
 
+    def host_preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> Any:
+        owner = self._runtime._latest_topology().owner()
+        return self._runtime._control(owner).call(
+            "preview_task",
+            key=self._handoff.key,
+            requests=tuple(requests),
+            seed=seed,
+        )
+
+    def host_request_batches(
+        self, requests: Sequence[SampleRequest], arguments: Mapping[str, object]
+    ) -> Iterator[Batch]:
+        owner = self._runtime._latest_topology().owner()
+        batches = self._runtime._control(owner).call(
+            "request_batches",
+            key=self._handoff.key,
+            requests=tuple(requests),
+            arguments=dict(arguments),
+        )
+        assert isinstance(batches, list)
+        return iter(batches)
+
     def host_batches(self, arguments: Mapping[str, object], start: int) -> Iterator[Batch]:
         rank = int(arguments["rank"])  # type: ignore[arg-type]
         count = self.producers
@@ -1053,16 +1155,24 @@ class _NoSource:
         raise ValueError(f"building samples {_NOT_HOSTED}")
 
 
-def _stage_anchors(runtime: Runtime, topology: Topology, anchors: AnchorTable) -> dict[str, AnchorTable]:
+def _stage_anchors(
+    runtime: Runtime, topology: Topology, anchors: AnchorTable | Sequence[SampleRequest]
+) -> dict[str, AnchorTable]:
     """Copy local anchor Parquet to feeders on other hosts; each gets its own path (F27).
 
-    Empty when every feeder shares this host. Files go inline over the control face, keyed
-    by their digest, so a feeder that already holds them keeps its copy.
+    Empty when every feeder shares this host or when the anchor path lives on the feeders
+    rather than on this trainer (F6). Files go inline over the control face, keyed by
+    their digest, so a feeder that already holds them keeps its copy.
     """
+    if not isinstance(anchors, AnchorTable):
+        return {}
     source = anchors.source
     if not isinstance(source, Parquet) or "://" in source.path or all(f.host == here() for f in topology.feeders):
         return {}
-    paths = _local_parquet_files(source.path)
+    try:
+        paths = _local_parquet_files(source.path)
+    except FileNotFoundError:
+        return {}
     files = {Path(path).name: Path(path).read_bytes() for path in paths}
     digest = hashlib.sha256(b"".join(files[name] for name in sorted(files))).hexdigest()[:24]
     single = len(paths) == 1 and not Path(source.path).is_dir()
@@ -1098,7 +1208,11 @@ def _rebuild_task(contract: DataLoaderSpec, handoff: _Handoff, hosted: _HostedTa
     return Task(
         contract=contract,
         assembler=assembler,
-        anchors=_HostedAnchors(hosted, handoff.splits),  # type: ignore[arg-type]
+        anchors=_HostedAnchors(
+            hosted,
+            handoff.splits,
+            is_requests=not isinstance(handoff.recipe.anchors, AnchorTable),
+        ),  # type: ignore[arg-type]
         dataset_fingerprint=handoff.fingerprints["dataset"],
         anchors_fingerprint=handoff.fingerprints["anchors"],
         fit=state._fit,

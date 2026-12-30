@@ -205,6 +205,16 @@ class HostedBatches(Protocol):
         """A length-capped pass, dealt globally, from position ``start``."""
         ...
 
+    def host_request_batches(
+        self, requests: Sequence[SampleRequest], arguments: Mapping[str, object]
+    ) -> Iterator[Batch]:
+        """Batches for explicitly supplied Python requests, built on the feeders."""
+        ...
+
+    def host_preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> Any:
+        """Raw samples and one encoded batch for up to eight requests, built on the feeders."""
+        ...
+
 
 @runtime_checkable
 class TaskHost(Protocol):

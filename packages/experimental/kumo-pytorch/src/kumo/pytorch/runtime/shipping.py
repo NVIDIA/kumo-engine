@@ -21,6 +21,7 @@ from typing import Any
 from kumo.pytorch.anchors import AnchorTable
 from kumo.pytorch.artifact import FittedState
 from kumo.pytorch.assembly import restore_fitted_state
+from kumo.pytorch.contract.sample import SampleRequest
 from kumo.pytorch.dataset import Dataset, InMemoryRows, Parquet, TableSource
 from kumo.pytorch.engine import Engine, engine_from_name
 from kumo.pytorch.spec import DataLoaderSpec, ValidationIssue, _known_types
@@ -65,7 +66,7 @@ class TaskRecipe:
 
     contract: DataLoaderSpec
     engine: EngineSpec
-    anchors: AnchorTable
+    anchors: AnchorTable | tuple[SampleRequest, ...]
     state: ShippedState
     inference: bool
     plan_inference: bool
@@ -76,11 +77,12 @@ class TaskRecipe:
         if engine.snapshot is not None and engine.snapshot in paths:
             engine = engine.at(paths[engine.snapshot])
         anchors = self.anchors
-        source = anchors.source
-        if isinstance(source, Parquet) and source.path in paths:
-            from dataclasses import replace
+        if isinstance(anchors, AnchorTable):
+            source = anchors.source
+            if isinstance(source, Parquet) and source.path in paths:
+                from dataclasses import replace
 
-            anchors = replace(anchors, source=replace(source, path=paths[source.path]))
+                anchors = replace(anchors, source=replace(source, path=paths[source.path]))
         from dataclasses import replace as _replace
 
         return _replace(self, engine=engine, anchors=anchors)
@@ -155,10 +157,38 @@ def open_dataset(tables: Mapping[str, Mapping[str, object]] | None) -> Dataset |
     )
 
 
+def _portable_col_stat_ref(entry: Any) -> Any:
+    if not isinstance(entry, str):
+        return entry
+    marker = "/col_stats/"
+    if marker in entry:
+        return entry.rsplit(marker, 1)[1]
+    return entry
+
+
+def _portable_fit(fit: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip feeder-local absolute cache roots from informational FitRecord col_stats entries."""
+    result: dict[str, Any] = {}
+    for half, record in fit.items():
+        if not isinstance(record, Mapping):
+            result[half] = record
+            continue
+        copied = dict(record)
+        stats = copied.get("statistics")
+        if isinstance(stats, Mapping) and "col_stats" in stats:
+            copied_stats = dict(stats)
+            files = copied_stats["col_stats"]
+            if isinstance(files, (list, tuple)):
+                copied_stats["col_stats"] = [_portable_col_stat_ref(item) for item in files]
+            copied["statistics"] = copied_stats
+        result[half] = copied
+    return result
+
+
 def ship_state(state: FittedState) -> ShippedState:
     return ShippedState(
         values=state.to_dict(),
-        fit=dict(state._fit),
+        fit=_portable_fit(state._fit),
         has_targets=state.has_targets,
         input_fingerprint=state.input_fingerprint,
         contract_fingerprint=state.contract_fingerprint,

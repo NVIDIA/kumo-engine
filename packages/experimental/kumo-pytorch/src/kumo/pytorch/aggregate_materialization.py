@@ -531,7 +531,18 @@ class _ValuesSource:
             for r in requests
         )
 
+    def _has_materialized(self, spec, requests):
+        required = (
+            *(self.values.features[name] for name in spec.entity_values if name in self.values.features),
+            *(column for name, column in self.values.targets.items() if name in spec.targets),
+        )
+        return bool(required) and all(
+            all(column in request.metadata for column in required) for request in requests
+        )
+
     def build(self, spec, requests):
+        if not self._has_materialized(spec, requests):
+            return self.source.build(spec, requests)
         computed = self.source.build(self._online(spec), self._raw_requests(requests))
         result = []
         for request, built in zip(requests, computed, strict=True):
@@ -568,6 +579,8 @@ class _ModelValuesSource(_ValuesSource):
         import pyarrow as pa
 
         builder = getattr(self.source, "build_model_ordered", self.source.build_model)
+        if not self._has_materialized(spec, requests):
+            return builder(spec, requests, **kwargs)
         built = builder(self._online(spec), self._raw_requests(requests), **kwargs)
         features = {
             name: pa.array(

@@ -403,6 +403,18 @@ def main(argv: Sequence[str] | None = None) -> None:
                     value = host.close_prefix(body["prefix"])
                 elif action.type == "count":
                     value = host.task(body["key"]).count(body["split"])
+                elif action.type == "preview_task":
+                    with host.task_lock(body["key"]):
+                        value = host.task(body["key"]).preview(
+                            body["requests"], seed=int(body.get("seed", 0))
+                        )
+                elif action.type == "request_batches":
+                    with host.task_lock(body["key"]):
+                        value = list(
+                            host.task(body["key"]).request_batches(
+                                body["requests"], **body["arguments"]
+                            )
+                        )
                 elif action.type == "stats":
                     value = {"built": host.built, "pid": os.getpid()}
                 elif action.type == "fence":
