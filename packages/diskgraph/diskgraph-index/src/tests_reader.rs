@@ -330,3 +330,179 @@ fn shard_reader_slices_match_offsets() {
         assert!(reader.edges_for_node(offsets.len() as u64 - 1).is_err());
     }
 }
+
+#[test]
+fn feature_span_and_topology_span_match_mmap_views_across_v4_and_v5() {
+    use crate::io_uring_io::{IoConfig, IoMode, IoUringBatchReader, ReadReq};
+
+    let layouts = Arc::new(vec![RelationLayout {
+        relation_id: 0,
+        dst_bits: 8,
+        dest_sort_key_bits: None,
+        entry_bytes: 1,
+        dst_mask: 255,
+        dest_sort_key_mask: None,
+    }]);
+
+    // 1) v4 non-split shard: feature_span is None; topology_span + relation_segment_from_raw match mmap.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (buf, _, _) = offsets_file(&[0, 5, 9], 2);
+        std::fs::write(dir.path().join(OFFSETS_FILENAME), buf).unwrap();
+        // Node 0: count=2, node_data_len=0, edges=[10, 11] -> 5 bytes; Node 1: count=0, node_data_len=1, feat=[99] -> 4 bytes.
+        std::fs::write(
+            dir.path().join(EDGES_FILENAME),
+            [2, 0, 0, 10, 11, 0, 1, 0, 99],
+        )
+        .unwrap();
+        for walk_io in [IoMode::IoUring, IoMode::DirectIoUring] {
+            let reader = ShardReader::open_with_io_config(
+                dir.path(),
+                layouts.clone(),
+                true,
+                IoConfig {
+                    feature_io: IoMode::DirectIoUring,
+                    walk_io,
+                    qd: 16,
+                },
+            )
+            .unwrap();
+            assert_eq!(reader.feature_span(0).unwrap(), None);
+            assert_eq!(reader.feature_span(1).unwrap(), None);
+            assert!(reader.feature_span(2).is_err());
+
+            let (off0, len0) = reader.topology_span(0).unwrap().unwrap();
+            let (off1, len1) = reader.topology_span(1).unwrap().unwrap();
+            assert_eq!((off0, len0), (0, 5));
+            assert_eq!((off1, len1), (5, 4));
+
+            let fd = reader.edges_raw_fd().unwrap();
+            let mut batch = IoUringBatchReader::new(16);
+            let reqs = [
+                ReadReq {
+                    fd,
+                    offset: off0,
+                    len: len0,
+                    user_idx: 0,
+                },
+                ReadReq {
+                    fd,
+                    offset: off1,
+                    len: len1,
+                    user_idx: 1,
+                },
+            ];
+            let slices = batch.read_batch(&reqs, reader.is_edges_direct_io()).unwrap();
+            let seg0 = reader.relation_segment_from_raw(slices.get(0), 0).unwrap().unwrap();
+            assert_eq!((seg0.count, seg0.data), (2, &[10, 11][..]));
+            let seg1 = reader.relation_segment_from_raw(slices.get(1), 0).unwrap().unwrap();
+            assert_eq!((seg1.count, seg1.data), (0, &[][..]));
+        }
+    }
+
+    // 2) v5 split shard across chunk boundaries (129 nodes) and delta widths 2..=4.
+    for width in 2..=4u8 {
+        let n = 129u64;
+        let dir = tempfile::tempdir().unwrap();
+        let mut header = OffsetFileHeader::new(n, n + 1);
+        header.version = SPLIT_LAYOUT_VERSION;
+        header.node_data_len_bytes = 0;
+        header.delta_bytes = width;
+
+        let mut edge_blob = Vec::new();
+        let mut feat_blob = Vec::new();
+        let mut edge_positions = vec![0u64];
+        let mut feat_positions = vec![0u64];
+        for i in 0..n {
+            if i % 5 != 0 {
+                let cnt = ((i % 7) + 1) as u8;
+                edge_blob.push(cnt);
+                for e in 0..cnt {
+                    edge_blob.push((i as u8).wrapping_add(e));
+                }
+            }
+            edge_positions.push(edge_blob.len() as u64);
+
+            // Include 0-byte rows, cross-4K rows, and unaligned EOF tail.
+            let row_len = match i {
+                7 => 0,
+                64 => 4311,
+                128 => 313,
+                _ => ((i * 37) % 193 + 11) as usize,
+            };
+            for b in 0..row_len {
+                feat_blob.push(((i as usize * 17 + b * 31) & 0xFF) as u8);
+            }
+            feat_positions.push(feat_blob.len() as u64);
+        }
+
+        let mut offsets_bytes = bincode::serialize(&header).unwrap();
+        let mut feat_offsets_bytes = Vec::new();
+        for chunk in edge_positions.chunks(DELTA_CHUNK) {
+            delta_encode_offsets_into(chunk, &mut offsets_bytes, width).unwrap();
+        }
+        for chunk in feat_positions.chunks(DELTA_CHUNK) {
+            delta_encode_offsets_into(chunk, &mut feat_offsets_bytes, width).unwrap();
+        }
+        std::fs::write(dir.path().join(OFFSETS_FILENAME), offsets_bytes).unwrap();
+        std::fs::write(dir.path().join(FEATURE_OFFSETS_FILENAME), feat_offsets_bytes).unwrap();
+        std::fs::write(dir.path().join(EDGES_FILENAME), &edge_blob).unwrap();
+        std::fs::write(dir.path().join(FEATURES_FILENAME), &feat_blob).unwrap();
+
+        for mode in [IoMode::IoUring, IoMode::DirectIoUring] {
+            let reader = ShardReader::open_with_io_config(
+                dir.path(),
+                layouts.clone(),
+                true,
+                IoConfig {
+                    feature_io: mode,
+                    walk_io: mode,
+                    qd: 32,
+                },
+            )
+            .unwrap();
+            let feat_fd = reader.features_raw_fd().unwrap();
+            let edge_fd = reader.edges_raw_fd().unwrap();
+            let mut feat_reqs = Vec::new();
+            let mut edge_reqs = Vec::new();
+            for i in 0..n {
+                let (fo, fl) = reader.feature_span(i).unwrap().unwrap();
+                feat_reqs.push(ReadReq {
+                    fd: feat_fd,
+                    offset: fo,
+                    len: fl,
+                    user_idx: i as usize,
+                });
+                let (eo, el) = reader.topology_span(i).unwrap().unwrap();
+                edge_reqs.push(ReadReq {
+                    fd: edge_fd,
+                    offset: eo,
+                    len: el,
+                    user_idx: i as usize,
+                });
+            }
+            let mut uring = IoUringBatchReader::new(32);
+            let feat_slices = uring
+                .read_batch(&feat_reqs, reader.is_features_direct_io())
+                .unwrap();
+            for i in 0..n {
+                assert_eq!(
+                    feat_slices.get(i as usize),
+                    reader.features_for_node(i).unwrap().unwrap()
+                );
+            }
+            let edge_slices = uring
+                .read_batch(&edge_reqs, reader.is_edges_direct_io())
+                .unwrap();
+            for i in 0..n {
+                let mmap_seg = reader.relation_segment_for_node(i, 0).unwrap().unwrap();
+                let uring_seg = reader
+                    .relation_segment_from_raw(edge_slices.get(i as usize), 0)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(uring_seg.count, mmap_seg.count);
+                assert_eq!(uring_seg.data, mmap_seg.data);
+            }
+        }
+    }
+}
