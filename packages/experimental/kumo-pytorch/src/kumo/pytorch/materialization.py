@@ -11,7 +11,7 @@ import json
 import tempfile
 import time
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -25,10 +25,10 @@ from kumo.pytorch.dataset import (
     Parquet,
     _can_coerce_to_int64,
     _float_integer_hint,
-    _local_parquet_files,
     _MissingParquetColumns,
 )
 from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED
+from kumo.pytorch.parquet_sources import open_parquet_file, parquet_objects
 
 _MANIFEST = "index_manifest.json"
 _MANIFEST_VERSION = 3
@@ -63,13 +63,25 @@ class _DiskGraphIndex:
             raise ValueError(f"{root} is missing DiskGraph index_metadata.json")
         return cls(str(root), manifest)
 
-    def validate_binding(self, schema: DataSchema, dataset: Dataset) -> None:
+    def validate_binding(
+        self,
+        schema: DataSchema,
+        dataset: Dataset,
+        *,
+        forbidden_edge_tables: Collection[str] = (),
+    ) -> None:
         expected_schema = _fingerprint(_schema_payload(schema))
         expected_dataset = _fingerprint(_dataset_payload(dataset))
         if self.manifest.get("schema_fingerprint") != expected_schema:
             raise ValueError("DiskGraph index was materialized from a different schema")
         if self.manifest.get("dataset_fingerprint") != expected_dataset:
             raise ValueError("DiskGraph index was materialized from a different dataset")
+        stored_edge_tables = set(self.manifest.get("edge_tables", ()))
+        if conflict := sorted(stored_edge_tables & set(forbidden_edge_tables)):
+            raise ValueError(
+                f"DiskGraph index lowered edge table(s) {conflict} required as node table(s) "
+                "by this contract"
+            )
 
 
 def ensure_diskgraph_index(
@@ -82,10 +94,12 @@ def ensure_diskgraph_index(
     dataset_name: str = "default",
     column_stats: tuple[Sequence[StatRequest], Sequence[int | None]] | None = None,
     index_build_id: str | None = None,
+    edge_tables: Collection[str] = (),
+    forbidden_edge_tables: Collection[str] = (),
 ) -> _DiskGraphIndex:
     """Reuse or build the base index while opening a DiskGraph engine.
 
-    Accepts local Parquet with optional column renames and PK/FK relations
+    Accepts local and S3 Parquet with optional column renames and PK/FK relations
     with exactly one primary-key side.
     A matching index is reused. An incompatible or incomplete index is never
     overwritten.
@@ -106,18 +120,25 @@ def ensure_diskgraph_index(
             metadata = json.loads((output / "index_metadata.json").read_text())
             if metadata.get("index_build_id") != index_build_id:
                 raise ValueError("index build ID mismatch")
-        artifact.validate_binding(schema, dataset)
+        artifact.validate_binding(
+            schema,
+            dataset,
+            forbidden_edge_tables=forbidden_edge_tables,
+        )
         _warn_dropped_rows(output)
         return artifact
     output.parent.mkdir(parents=True, exist_ok=True)
 
     diskgraph = _import_diskgraph()
     physical_snapshot = _dataset_payload(dataset)
+    lowered = tuple(sorted(set(edge_tables)))
     config, relation_mapping, source_types = _compile_diskgraph_config(
         schema,
         dataset,
         num_shards=num_shards,
         dataset_name=dataset_name,
+        physical_snapshot=physical_snapshot,
+        edge_tables=lowered,
     )
     config_json = json.dumps(config, sort_keys=True, separators=(",", ":"))
     stats_options = {}
@@ -169,19 +190,80 @@ def ensure_diskgraph_index(
             "config_fingerprint": hashlib.sha256(config_json.encode()).hexdigest(),
             "relation_mapping": relation_mapping,
             "column_types": {
-                table.name: {name: asdict(dtype) for name, dtype in table.columns.items()}
+                table.name: {name: dtype.to_dict() for name, dtype in table.columns.items()}
                 for table in sorted(schema.tables, key=lambda value: value.name)
             },
             "source_types": source_types,
             "num_shards": num_shards,
             "ingest_seconds": elapsed,
         }
+        if lowered:
+            manifest["edge_tables"] = list(lowered)
+        s3_objects = {
+            name: snapshot["files"]
+            for name, snapshot in physical_snapshot.items()
+            if snapshot["path"].startswith("s3://")
+        }
+        if s3_objects:
+            manifest["s3_objects"] = s3_objects
         (build / _MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         if output.exists():
             raise FileExistsError(f"DiskGraph index appeared during ingest: {output}")
         build.rename(output)
     _warn_dropped_rows(output)
     return _DiskGraphIndex(str(output), manifest)
+
+
+def structural_edge_tables(
+    schema: DataSchema,
+) -> dict[str, tuple[tuple[RelationSpec, str, str], tuple[RelationSpec, str, str]]]:
+    """Keyless tables participating in exactly two distinct-column FK relations to keyed tables."""
+    tables = {table.name: table for table in schema.tables}
+    incident: dict[str, list[RelationSpec]] = {table.name: [] for table in schema.tables}
+    for relation in schema.relations:
+        if relation.left_table in incident:
+            incident[relation.left_table].append(relation)
+        if relation.right_table in incident and relation.right_table != relation.left_table:
+            incident[relation.right_table].append(relation)
+        elif relation.right_table == relation.left_table and relation.left_table in incident:
+            incident[relation.left_table].append(relation)
+
+    candidates: dict[
+        str, tuple[tuple[RelationSpec, str, str], tuple[RelationSpec, str, str]]
+    ] = {}
+    for table in schema.tables:
+        if table.primary_key is not None:
+            continue
+        rels = incident[table.name]
+        if len(rels) != 2:
+            continue
+        parsed: list[tuple[str, str, RelationSpec, str]] = []
+        valid = True
+        for relation in rels:
+            if relation.left_table not in tables or relation.right_table not in tables:
+                valid = False
+                break
+            try:
+                fkey_table, fkey_column, pk_table, _ = _foreign_key(relation, tables)
+            except ValueError:
+                valid = False
+                break
+            if (
+                fkey_table != table.name
+                or pk_table == table.name
+                or tables[pk_table].primary_key is None
+            ):
+                valid = False
+                break
+            parsed.append((fkey_column, relation.name, relation, pk_table))
+        if not valid:
+            continue
+        parsed.sort(key=lambda item: (item[0], item[1]))
+        (src_col, _, src_rel, src_ref), (dst_col, _, dst_rel, dst_ref) = parsed
+        if src_col == dst_col:
+            continue
+        candidates[table.name] = ((src_rel, src_col, src_ref), (dst_rel, dst_col, dst_ref))
+    return candidates
 
 
 def _warn_dropped_rows(root: Path) -> None:
@@ -228,14 +310,19 @@ def _compile_diskgraph_config(
     *,
     num_shards: int,
     dataset_name: str,
+    physical_snapshot: Mapping[str, Any] | None = None,
+    edge_tables: Collection[str] = (),
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     try:
         import pyarrow as pa
-        import pyarrow.parquet as pq
     except ImportError as error:  # pragma: no cover - installed with DiskGraph
         raise ImportError("DiskGraph materialization requires pyarrow") from error
 
     tables = {table.name: table for table in schema.tables}
+    lowered_set = set(edge_tables)
+    structural = structural_edge_tables(schema) if lowered_set else {}
+    if invalid := sorted(lowered_set - set(structural)):
+        raise ValueError(f"table(s) {invalid} do not qualify for DiskGraph edge_table lowering")
     configs: dict[str, dict[str, Any]] = {}
     source_types: dict[str, Any] = {}
     for table in sorted(schema.tables, key=lambda value: value.name):
@@ -245,15 +332,17 @@ def _compile_diskgraph_config(
             raise TypeError(
                 f"DiskGraph materialization requires Parquet for table {table.name!r}, got {kind!r}"
             )
-        if "://" in source.path:
-            raise DISKGRAPH_UNSUPPORTED["DG-REMOTE-PARQUET"].error(
-                f"local Parquet paths are required; got {source.path!r}"
-            )
-        paths = _local_parquet_files(source.path)
+        files = (
+            physical_snapshot[table.name]["files"]
+            if physical_snapshot is not None
+            else _source_files(source)
+        )
         schemas = {}
-        for path in paths:
+        for item in files:
+            path = item["path"]
             try:
-                schemas[path] = pq.read_schema(path)
+                with open_parquet_file(item) as parquet:
+                    schemas[path] = parquet.schema_arrow
             except Exception as error:
                 raise ValueError(
                     f"table {table.name!r}: cannot read Parquet schema from {path}: {error}"
@@ -273,11 +362,11 @@ def _compile_diskgraph_config(
             for name, declared in table.columns.items():
                 actual = physical.field(binding[name]).type
                 try:
-                    resolved = DType.from_arrow(actual)
+                    resolved = DType.from_arrow(actual, shape=declared.shape)
                 except (ValueError, TypeError) as error:
                     raise DISKGRAPH_UNSUPPORTED["DG-NESTED-COLUMN"].error(
                         f"bind {table.name}.{name} in {path!r}: "
-                        f"unsupported physical type {actual}; "
+                        f"unsupported physical type {actual} ({error}); "
                         f"provide a column matching {declared!r}"
                     ) from error
                 if declared.temporal and pa.types.is_integer(actual):
@@ -302,11 +391,15 @@ def _compile_diskgraph_config(
                 {
                     "name": name,
                     **({"source_name": binding[name]} if binding[name] != name else {}),
-                    **_diskgraph_dtype(pa, dtype.to_arrow()),
+                    **_feature_dtype(pa, dtype),
                 }
                 for name, dtype in sorted(table.columns.items())
             ],
-            "source": {"type": "parquet", "paths": paths},
+            "source": (
+                {"type": "object_store_parquet", "objects": files, "auth_profile": "ambient"}
+                if source.path.startswith("s3://")
+                else {"type": "parquet", "paths": [item["path"] for item in files]}
+            ),
             "fkeys": [],
         }
         if table.primary_key is not None:
@@ -315,8 +408,47 @@ def _compile_diskgraph_config(
         if clock is not None:
             configs[table.name]["create_time"] = clock
 
-    relation_mapping = {}
+    relation_mapping: dict[str, dict[str, Any]] = {}
+    lowered_relations: set[str] = set()
+    for table_name in sorted(lowered_set):
+        (src_rel, src_col, src_ref), (dst_rel, dst_col, dst_ref) = structural[table_name]
+        edge_spec: dict[str, Any] = {
+            "src_fk": {"edge_column": src_col, "ref_table": src_ref},
+            "dst_fk": {"edge_column": dst_col, "ref_table": dst_ref},
+        }
+        edge_dir = _time_direction(tables[table_name])
+        if edge_dir is not None:
+            edge_spec["forward"] = edge_dir
+            edge_spec["reverse"] = edge_dir
+        else:
+            if (fwd_dir := _time_direction(tables[dst_ref])) is not None:
+                edge_spec["forward"] = fwd_dir
+            if (rev_dir := _time_direction(tables[src_ref])) is not None:
+                edge_spec["reverse"] = rev_dir
+        configs[table_name]["edge_table"] = edge_spec
+
+        fwd_phys = f"edge_{table_name}_src_to_dst"
+        rev_phys = f"edge_{table_name}_dst_to_src"
+        for rel, col, role, peer_ref, enter_phys, exit_phys in (
+            (src_rel, src_col, "src", dst_ref, fwd_phys, rev_phys),
+            (dst_rel, dst_col, "dst", src_ref, rev_phys, fwd_phys),
+        ):
+            lowered_relations.add(rel.name)
+            left_is_edge = rel.left_table == table_name
+            relation_mapping[rel.name] = {
+                "left_table": rel.left_table,
+                "right_table": rel.right_table,
+                "forward": exit_phys if left_is_edge else enter_phys,
+                "reverse": enter_phys if left_is_edge else exit_phys,
+                "edge_table": table_name,
+                "edge_role": role,
+                "edge_column": col,
+                "peer_table": peer_ref,
+            }
+
     for relation in sorted(schema.relations, key=lambda value: value.name):
+        if relation.name in lowered_relations:
+            continue
         fkey_table, fkey_column, pk_table, logical_forward_is_physical = _foreign_key(
             relation, tables
         )
@@ -404,6 +536,19 @@ def _time_direction(table: Any) -> dict[str, Any] | None:
     }
 
 
+def _feature_dtype(pa: Any, declared: DType) -> dict[str, Any]:
+    dtype = declared.to_arrow()
+    if declared.shape:
+        # The equal-width signed rowpack codec preserves the bits of unsigned elements.
+        native = declared.name.removeprefix("u")
+        return {
+            "ingested_dtype": f"{native}_array",
+            "fixed_len": dtype.list_size,
+            "semantic_type": "tensor",
+        }
+    return _diskgraph_dtype(pa, dtype)
+
+
 def _diskgraph_dtype(pa: Any, dtype: Any) -> dict[str, Any]:
     simple = (
         (pa.int8(), "int8"),
@@ -447,7 +592,7 @@ def _schema_payload(schema: DataSchema) -> dict[str, Any]:
             {
                 "name": table.name,
                 "primary_key": table.primary_key,
-                "columns": {name: asdict(dtype) for name, dtype in sorted(table.columns.items())},
+                "columns": {name: dtype.to_dict() for name, dtype in sorted(table.columns.items())},
                 "time_column": table_clock(table),
             }
             for table in sorted(schema.tables, key=lambda value: value.name)
@@ -458,22 +603,20 @@ def _schema_payload(schema: DataSchema) -> dict[str, Any]:
     }
 
 
+def _source_files(source: Parquet) -> list[dict[str, Any]]:
+    if "://" in source.path and not source.path.startswith("s3://"):
+        raise DISKGRAPH_UNSUPPORTED["DG-REMOTE-PARQUET"].error(
+            "DiskGraph Parquet sources require a local path or s3:// URI"
+        )
+    return parquet_objects(source.path)
+
+
 def _dataset_payload(dataset: Dataset) -> dict[str, Any]:
     payload = {}
     for name, source in sorted(dataset.tables.items()):
         if not isinstance(source, Parquet):
             raise TypeError("DiskGraph index provenance only supports Parquet datasets")
-        payload[name] = {
-            **source.to_dict(),
-            "files": [
-                {
-                    "path": path,
-                    "size": Path(path).stat().st_size,
-                    "mtime_ns": Path(path).stat().st_mtime_ns,
-                }
-                for path in _local_parquet_files(source.path)
-            ],
-        }
+        payload[name] = {**source.to_dict(), "files": _source_files(source)}
     return payload
 
 

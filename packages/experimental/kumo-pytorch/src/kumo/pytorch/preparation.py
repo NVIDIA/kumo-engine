@@ -50,7 +50,13 @@ from kumo.pytorch.column_stats import (
     token_length_columns,
 )
 from kumo.pytorch.contract.batch.encodings import Text
-from kumo.pytorch.contract.sample import Aggregate, Compare, SampleRequest
+from kumo.pytorch.contract.sample import (
+    Aggregate,
+    Compare,
+    DrawRows,
+    SampleRequest,
+    sample_value_types,
+)
 from kumo.pytorch.dataset import Dataset, Parquet, TableSource
 from kumo.pytorch.encoding import FittedEncoder
 from kumo.pytorch.engine import (
@@ -59,6 +65,7 @@ from kumo.pytorch.engine import (
     Engine,
     ExistingIndexEngine,
     SampleSource,
+    TaskHost,
 )
 from kumo.pytorch.spec import (
     DataLoaderSpec,
@@ -166,6 +173,7 @@ def _check(
     except ValidationError as error:
         issues.extend(error.issues)
     if inference:
+        issues.extend(_future_draw_issues(contract))
         try:
             contract.validate()
         except ValidationError as error:
@@ -180,6 +188,18 @@ def _check(
         if anchor_preflight is not None:
             issues.extend(anchor_preflight(anchors))
     return contract, tuple(issues)
+
+
+def _future_draw_issues(contract: DataLoaderSpec) -> tuple[ValidationIssue, ...]:
+    return tuple(
+        ValidationIssue(
+            f"sample.candidate_sets.{name}.draw",
+            "drawing candidates from future rows is training-only",
+            "supply candidates or draw from historical rows for inference",
+        )
+        for name, candidates in contract.sample.candidate_sets.items()
+        if isinstance(candidates.draw, DrawRows) and candidates.draw.future
+    )
 
 
 def _inference_view(contract: DataLoaderSpec) -> DataLoaderSpec:
@@ -213,11 +233,16 @@ class Plan:
         source: SampleSource,
         *,
         inference: bool = False,
+        runtime: Any = None,
     ) -> None:
+        from kumo.pytorch.runtime.runtime import Runtime
+
         self.contract = contract
         self.dataset = dataset
         self.engine = engine
         self.inference = inference
+        #: The runtime `prepare` captured; iteration never looks it up again.
+        self.runtime = runtime if runtime is not None else Runtime.local()
         self._source: SampleSource | None = source
         self._tasks: weakref.WeakSet[Task] = weakref.WeakSet()
         self._dataset_fingerprint = (
@@ -225,6 +250,11 @@ class Plan:
             if isinstance(source, ArtifactIdentitySource) and source.artifact_identity
             else _fingerprint(dataset)
         )
+
+    @property
+    def remote_snapshot(self) -> Any:
+        """Remote snapshot artifact resolved on the owner feeder, or ``None`` locally."""
+        return getattr(self._source, "remote_snapshot", None)
 
     def materialize(
         self,
@@ -281,6 +311,8 @@ class Plan:
                 f"its targets were not checked against engine {self.engine.name!r}; to "
                 "train, prepare the contract without inference=True"
             )
+        if inference and (draw_issues := _future_draw_issues(self.contract)):
+            raise ValidationError(draw_issues)
         if inference and fitted is None:
             raise ValueError(
                 "inference never fits: pass fitted= with the training task's state, "
@@ -290,21 +322,53 @@ class Plan:
             raise ValueError("fit_split has nothing to fit in inference")
         cutoff = encoder_cutoff if encoder_cutoff is LATEST_ANCHOR else cutoff_nanos(encoder_cutoff)
         source = self._require_open()
+        if isinstance(source, TaskHost):
+            if isinstance(anchors, AnchorTable):
+                from pathlib import Path
+
+                anchor_preflight = getattr(self.engine, "check_anchors", None)
+                check_local_anchors = anchor_preflight is not None and not (
+                    isinstance(anchors.source, Parquet)
+                    and "://" not in anchors.source.path
+                    and not Path(anchors.source.path).expanduser().exists()
+                )
+                issues = (
+                    *self.runtime.check_anchors(anchors),
+                    *anchor_issues(self.contract, anchors),
+                    *_source_issues(self.engine, {"": anchors.source}, "anchors.source"),
+                    *(anchor_preflight(anchors) if check_local_anchors else ()),
+                )
+                if issues:
+                    raise ValidationError(issues)
+            if values is not None:
+                raise ValueError("values= is not available on a hosted plan")
+            hosted = source.host_materialize(
+                self.contract,
+                anchors,
+                fit_split=fit_split,
+                fitted=fitted,
+                inference=inference,
+                plan_inference=self.inference,
+                encoder_cutoff=encoder_cutoff,
+            )
+            self._tasks.add(hosted)
+            return hosted
         logical_anchors = anchors  # Scalar materialization uses a temporary Parquet path.
         directory = None
-        if (
-            values is None
-            and isinstance(anchors, AnchorTable)
-            and isinstance(anchors.source, Parquet)
-        ):
-            import pyarrow.parquet as pq
+        if isinstance(anchors, AnchorTable) and isinstance(anchors.source, Parquet):
+            if anchors.source.path.startswith("s3://"):
+                if issues := _source_issues(self.engine, {"": anchors.source}, "anchors.source"):
+                    raise ValidationError(issues)
+            elif values is None:
+                # Persisted scalar caches and their statistics are local task artifacts.
+                import pyarrow.parquet as pq
 
-            from kumo.pytorch.aggregate_materialization import _META, MaterializedValues
-            from kumo.pytorch.materialization import _local_parquet_files
+                from kumo.pytorch.aggregate_materialization import _META, MaterializedValues
+                from kumo.pytorch.dataset import _local_parquet_files
 
-            files = _local_parquet_files(anchors.source.path)
-            if _META in (pq.read_schema(files[0]).metadata or {}):
-                values = MaterializedValues.open(anchors.source.path)
+                files = _local_parquet_files(anchors.source.path)
+                if _META in (pq.read_schema(files[0]).metadata or {}):
+                    values = MaterializedValues.open(anchors.source.path)
         if (
             values is None
             and isinstance(anchors, AnchorTable)
@@ -317,6 +381,14 @@ class Plan:
                     isinstance(target, (Aggregate, Compare))
                     for target in self.contract.sample.targets.values()
                 )
+            )
+            # The enriched scalar table does not carry caller-supplied candidate
+            # lists or shaped values. The native iterator gathers those arrays
+            # from the indexed root table and evaluates aggregates in the batch.
+            and not anchors.candidates
+            and not any(
+                dtype.shape
+                for dtype in sample_value_types(self.contract.schema, self.contract.sample).values()
             )
         ):
             from pathlib import Path
@@ -353,6 +425,7 @@ class Plan:
             )
             if issues:
                 raise ValidationError(issues)
+        if isinstance(anchors, AnchorTable):
             declares_splits = anchors.split is not None
             materializer = getattr(source, "materialize_anchors", None)
             if materializer is not None:
@@ -368,6 +441,13 @@ class Plan:
 
                 task_anchors = ParquetAnchors(anchors)
             snapshot = getattr(task_anchors, "snapshot_digest", None)
+            if snapshot is not None and isinstance(logical_anchors.source, Parquet):
+                # The digest names the content; where the file sits is not identity (F27).
+                logical_anchors = replace(
+                    logical_anchors, source=replace(logical_anchors.source, path="<by-digest>")
+                )
+            if source_fingerprint := getattr(values, "source_fingerprint", None):
+                snapshot = (source_fingerprint, snapshot)
             anchors_fingerprint = _fingerprint(
                 (logical_anchors, snapshot) if snapshot is not None else logical_anchors
             )
@@ -688,16 +768,48 @@ def prepare(
     not the targets can score the contract. Its tasks are inference tasks.
     """
 
+    from kumo.pytorch.runtime.runtime import current_runtime
+
+    runtime = current_runtime()
+    if not runtime.is_local and dataset is None:
+        if engine is None:
+            raise TypeError("engine is required")
+        existing_index = isinstance(engine, ExistingIndexEngine)
+        binding_issues: list[ValidationIssue] = []
+        if not existing_index:
+            binding_issues.append(ValidationIssue("dataset", "this engine requires a Dataset"))
+        elif not getattr(engine, "has_existing_index", True):
+            binding_issues.append(
+                ValidationIssue(
+                    "schema", "dataset is required unless the engine binds an existing index"
+                )
+            )
+        issues = (
+            *runtime.check(contract, dataset),
+            *_entity_key_issues(contract),
+            *binding_issues,
+        )
+        if issues:
+            raise ValidationError(issues)
+        source = runtime.open(engine, dataset, contract, inference)
+        contract = getattr(source, "resolved_contract", contract)
+        logger.info("prepare: runtime %r", runtime)
+        return Plan(contract, dataset, engine, source, inference=inference, runtime=runtime)
+
     contract, issues = _check(contract, dataset, engine, inference=inference)
+    issues = (*runtime.check(contract, dataset), *issues)
     if issues:
         raise ValidationError(issues)
+    options: dict[str, Any] = {}
     if getattr(engine, "encoder_cutoffs", ()) and not inference:
         encoders = table_column_encoders(contract).values()
-        requests = [item for encoder in encoders for item in encoder.requests]
-        source = engine.open(dataset, contract.schema, column_stats=requests)
-    else:
-        source = engine.open(dataset, contract.schema)
-    return Plan(contract, dataset, engine, source, inference=inference)
+        options["column_stats"] = [item for encoder in encoders for item in encoder.requests]
+    if hasattr(engine, "edge_table_options"):
+        options.update(engine.edge_table_options(contract))
+    source = runtime.open(engine, dataset, contract, inference, **options)
+    contract = getattr(source, "resolved_contract", contract)
+    logger.info("prepare: runtime %r", runtime)
+    return Plan(contract, dataset, engine, source, inference=inference, runtime=runtime)
 
 
 @overload

@@ -561,7 +561,8 @@ def test_native_drop_last_and_cache_survive_batch_size_change(history_data, tmp_
                 diskgraph.DiskgraphConfigError, match="one sample exceeds Batching.max_tokens"
             ):
                 list(task.batches(output_format="model"))
-            with pytest.raises(ValueError, match="world_size"):
+            # dealt across ranks (global dealing), the same sample is refused the same way
+            with pytest.raises(ValueError, match="one sample exceeds Batching.max_tokens"):
                 list(task.batches(output_format="model", world_size=2))
 
 

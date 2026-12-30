@@ -215,6 +215,15 @@ impl ShardReader {
         Ok(self.edge_view(node_idx, false)?.relation_segments()?)
     }
 
+    /// Borrow one relation's packed edges without decoding feature offsets or allocating siblings.
+    pub fn relation_segment_for_node(
+        &self,
+        node_idx: u64,
+        relation_id: u16,
+    ) -> Result<Option<RelationSegment<'_>>> {
+        Ok(self.edge_view(node_idx, false)?.relation_segment(relation_id)?)
+    }
+
     /// Look up the complete record for callers that consume both parts.
     pub fn edges_for_node(&self, node_idx: u64) -> Result<EdgeListView<'_>> {
         self.edge_view(node_idx, true)

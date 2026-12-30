@@ -146,6 +146,11 @@ pub struct IngestStats {
     pub pk_duplicate_drops: HashMap<String, u64>,
     pub pk_null_timestamp_drops: HashMap<String, u64>,
     pub edge_null_timestamp_drops: HashMap<String, u64>,
+    /// Per-relation count of `EdgeTableSpec` edges whose encoded sort-key
+    /// timestamp was clamped upward from `edge.at` to `endpoint.create_time`
+    /// (`edge.at < endpoint.create_time`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub edge_endpoint_clock_clamped: HashMap<String, u64>,
     pub pk_duplicate_total: u64,
     pub pk_duplicate_samples: HashMap<String, Vec<String>>,
     pub dropped_rows_counts: HashMap<String, u64>,

@@ -13,7 +13,7 @@ from typing import Any, TypeAlias
 
 import torch
 
-from kumo.pytorch.contract.batch._common import _mapping, _move
+from kumo.pytorch.contract.batch._common import _mapping, _move, _pin
 from kumo.pytorch.contract.batch.encodings import Raw, ScalarEncoding, Text, UseEncoding, ZScore
 from kumo.pytorch.contract.batch.layouts import Nested, Packed, Padded, Separate, SequenceLayout
 from kumo.pytorch.contract.batch.representations import Fields, Graph, Representation
@@ -371,6 +371,12 @@ class Batch:
             inputs=_move(self.inputs, device, non_blocking),
             targets=_move(self.targets, device, non_blocking),
             metadata=_move(self.metadata, device, non_blocking),
+        )
+
+    def pin_memory(self) -> Batch:
+        """Every nested CPU tensor copied to page-locked memory, for non-blocking GPU copies."""
+        return Batch(
+            inputs=_pin(self.inputs), targets=_pin(self.targets), metadata=_pin(self.metadata)
         )
 
     @property

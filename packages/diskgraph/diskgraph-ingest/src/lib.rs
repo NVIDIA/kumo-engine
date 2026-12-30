@@ -30,6 +30,7 @@ pub mod stage_extension;
 pub mod stats;
 pub mod stats_publish;
 pub mod success_marker;
+mod tensor_columns;
 #[cfg(test)]
 mod tests_unit;
 pub mod ts_grouping;
@@ -1415,6 +1416,7 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
     let mut stats = stats;
     stats.num_shards = Some(ctx.num_shards);
     warn_non_null_key_parse_failures(&stats.key_failures_by_context);
+    warn_edge_endpoint_clock_clamps(&stats.edge_endpoint_clock_clamped);
     stats.ts_groupings = ts_groupings;
     stats.sample_weight_indexes = sample_weight_indexes;
     stats.binary_label_indexes = binary_label_indexes;
@@ -1432,9 +1434,11 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
     let total_pk_drops: u64 = ctx.pk_duplicate_drops.values().sum();
     let total_null_ts_drops: u64 = ctx.pk_null_timestamp_drops.values().sum::<u64>()
         + ctx.edge_null_timestamp_drops.values().sum::<u64>();
+    let total_endpoint_clock_clamps: u64 = ctx.edge_endpoint_clock_clamped.values().sum();
     tracing::info!(
         total_pk_duplicates_dropped = total_pk_drops,
         total_null_timestamps_dropped = total_null_ts_drops,
+        total_edge_endpoint_clock_clamped = total_endpoint_clock_clamps,
         "Ingestion data quality summary"
     );
 
@@ -2222,6 +2226,8 @@ mod tests_repopulate_helpers {
             pk_duplicate_drops: HashMap::new(),
             pk_null_timestamp_drops: HashMap::new(),
             edge_null_timestamp_drops: HashMap::new(),
+            edge_endpoint_clock_clamped: HashMap::new(),
+            raw_ts_bounds: HashMap::new(),
             pk_duplicate_samples: HashMap::new(),
             dropped_rows_counts: HashMap::new(),
             oversized_rows_counts: HashMap::new(),
@@ -3142,6 +3148,10 @@ struct IngestContext {
     pk_duplicate_drops: HashMap<String, u64>,
     pk_null_timestamp_drops: HashMap<String, u64>,
     edge_null_timestamp_drops: HashMap<String, u64>,
+    edge_endpoint_clock_clamped: HashMap<String, u64>,
+    /// Observed `(min_ts, max_ts)` in index clock ticks for raw-timestamp sort-key
+    /// streams (covered `EdgeTableSpec` relations and their endpoint node clocks).
+    raw_ts_bounds: HashMap<String, (i64, i64)>,
     pk_duplicate_samples: HashMap<String, Vec<String>>,
     dropped_rows_counts: HashMap<String, u64>,
     oversized_rows_counts: HashMap<String, u64>,
@@ -3237,6 +3247,8 @@ struct EncodeState {
     encode_memory_high_water_bytes: u64,
     logical_source_rows: u64,
     logical_source_rows_by_table: HashMap<String, u64>,
+    #[serde(default)]
+    raw_ts_bounds: HashMap<String, (i64, i64)>,
 }
 
 /// In-memory counters produced after Encode and required to make a later
@@ -3252,6 +3264,8 @@ struct ResumeStatsState {
     pk_duplicate_drops: HashMap<String, u64>,
     pk_null_timestamp_drops: HashMap<String, u64>,
     edge_null_timestamp_drops: HashMap<String, u64>,
+    #[serde(default)]
+    edge_endpoint_clock_clamped: HashMap<String, u64>,
     pk_duplicate_samples: HashMap<String, Vec<String>>,
     key_parse_failures: u64,
     key_lookup_failures: u64,
@@ -3283,9 +3297,44 @@ enum SortKeyComponentSource {
     EdgeTable { shards: Vec<SortKeyComponentStore> },
 }
 
+/// Sentinel value in raw 64-bit timestamp temp files denoting a NULL timestamp.
+const RAW_TIMESTAMP_NULL: i64 = i64::MIN;
+
+fn node_clock_key(table_name: &str) -> String {
+    format!("__node_clock_{table_name}")
+}
+
+/// Map from raw-timestamp stream key to observed `(min_ts, max_ts)` bounds.
+type RawTsBoundsMap = HashMap<String, (i64, i64)>;
+/// Map from relation name to its optional shared `SortKeyLookup`.
+type SortKeyLookupMap = HashMap<String, Option<std::sync::Arc<SortKeyLookup>>>;
+
+fn merge_raw_ts_bounds(dst: &mut RawTsBoundsMap, src: RawTsBoundsMap) {
+    for (key, (min_ts, max_ts)) in src {
+        dst.entry(key)
+            .and_modify(|(cur_min, cur_max)| {
+                *cur_min = (*cur_min).min(min_ts);
+                *cur_max = (*cur_max).max(max_ts);
+            })
+            .or_insert((min_ts, max_ts));
+    }
+}
+
+struct CoveredDestClockLookup {
+    edge_shards: Vec<SortKeyComponentStore>,
+    dest_shards: std::sync::Arc<Vec<SortKeyComponentStore>>,
+    encoding: TimestampEncodingSpec,
+}
+
+enum ResolvedSortKey {
+    Key { key: u64, clamped: bool },
+    DropNullClock,
+}
+
 struct SortKeyLookup {
     weight_bits: u8,
     timestamp: Option<SortKeyComponentSource>,
+    covered_clock: Option<CoveredDestClockLookup>,
     weight: Option<SortKeyComponentSource>,
 }
 
@@ -3397,10 +3446,61 @@ impl SortKeyLookup {
         }
     }
 
+    fn resolve_sort_key(
+        &self,
+        dest_shard: usize,
+        dest_local: u64,
+        edge_shard: usize,
+        edge_row: u64,
+    ) -> Result<ResolvedSortKey> {
+        if let Some(cov) = &self.covered_clock {
+            let edge_ts = cov
+                .edge_shards
+                .get(edge_shard)
+                .ok_or_else(|| anyhow!("sort key edge shard missing"))?
+                .get(edge_row)? as i64;
+            let dest_ts = cov
+                .dest_shards
+                .get(dest_shard)
+                .ok_or_else(|| anyhow!("sort key dest clock shard missing"))?
+                .get(dest_local)? as i64;
+            if dest_ts == RAW_TIMESTAMP_NULL || edge_ts == RAW_TIMESTAMP_NULL {
+                return Ok(ResolvedSortKey::DropNullClock);
+            }
+            let (effective_ts, clamped) = if edge_ts < dest_ts {
+                (dest_ts, true)
+            } else {
+                (edge_ts, false)
+            };
+            let ts_val = encode_timestamp_value(Some(effective_ts), &cov.encoding);
+            let weight_val = if let Some(weight) = &self.weight {
+                weight.get_value(dest_shard, dest_local, edge_shard, edge_row)?
+            } else {
+                0
+            };
+            let key = if self.weight_bits > 0 {
+                (ts_val << self.weight_bits) | weight_val
+            } else {
+                ts_val
+            };
+            return Ok(ResolvedSortKey::Key { key, clamped });
+        }
+        let key = self.sort_key(dest_shard, dest_local, edge_shard, edge_row)?;
+        Ok(ResolvedSortKey::Key {
+            key,
+            clamped: false,
+        })
+    }
+
     fn total_bytes(&self) -> u64 {
         let mut total = 0u64;
         if let Some(ts) = &self.timestamp {
             total = total.saturating_add(ts.total_bytes());
+        }
+        if let Some(cov) = &self.covered_clock {
+            for shard in &cov.edge_shards {
+                total = total.saturating_add(shard.total_bytes());
+            }
         }
         if let Some(weight) = &self.weight {
             total = total.saturating_add(weight.total_bytes());
@@ -3412,6 +3512,11 @@ impl SortKeyLookup {
         let mut total = 0u64;
         if let Some(ts) = &self.timestamp {
             total = total.saturating_add(ts.edge_bytes());
+        }
+        if let Some(cov) = &self.covered_clock {
+            for shard in &cov.edge_shards {
+                total = total.saturating_add(shard.edge_bytes());
+            }
         }
         if let Some(weight) = &self.weight {
             total = total.saturating_add(weight.edge_bytes());
@@ -3453,6 +3558,7 @@ struct TempNodeFileResult {
     node_data_dropped: u64,
     oversized_rows: u64,
     oversized_dropped: u64,
+    raw_ts_bounds: HashMap<String, (i64, i64)>,
 }
 
 /// How a table stores rows over `MAX_NODE_DATA_LEN`, and how many it saw.
@@ -3557,6 +3663,7 @@ impl SourceBatch {
 }
 
 struct SourceValidationState {
+    tensor_columns: Vec<ColumnSpec>,
     table: TableSpec,
     synthetic_columns: HashSet<String>,
     schema_validated: std::sync::Mutex<bool>,
@@ -3570,6 +3677,12 @@ struct SourceValidationState {
 impl SourceValidationState {
     fn new(table: &TableSpec, synthetic_columns: HashSet<String>) -> Arc<Self> {
         Arc::new(Self {
+            tensor_columns: table
+                .columns
+                .iter()
+                .filter(|col| col.semantic_type == Some(graph_config::SemanticType::Tensor))
+                .cloned()
+                .collect(),
             table: table.clone(),
             synthetic_columns,
             schema_validated: std::sync::Mutex::new(false),
@@ -3581,7 +3694,7 @@ impl SourceValidationState {
         })
     }
 
-    fn observe(&self, batch: &RecordBatch) -> Result<()> {
+    fn observe(&self, batch: &mut RecordBatch) -> Result<()> {
         {
             let mut validated = self
                 .schema_validated
@@ -3597,6 +3710,9 @@ impl SourceValidationState {
             }
         }
         validate_source_batch_values(&self.table, batch, &self.synthetic_columns)?;
+        if !self.tensor_columns.is_empty() {
+            tensor_columns::prepare(&self.table.name, &self.tensor_columns, batch)?;
+        }
         self.rows_seen
             .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
         let batch_bytes = batch
@@ -3673,13 +3789,13 @@ impl Iterator for EncodeBatchIter {
             self.active_retention = None;
             if let Some((reader, permit, first_batch)) = &mut self.active_parquet {
                 if let Some(SourceBatch {
-                    batch,
+                    mut batch,
                     _retention,
                     observed,
                 }) = first_batch.take()
                 {
                     if !observed {
-                        if let Err(error) = self.validation.observe(&batch) {
+                        if let Err(error) = self.validation.observe(&mut batch) {
                             return Some(Err(error));
                         }
                     }
@@ -3687,8 +3803,8 @@ impl Iterator for EncodeBatchIter {
                     return Some(Ok(batch));
                 }
                 match reader.next() {
-                    Some(Ok(batch)) => {
-                        if let Err(error) = self.validation.observe(&batch) {
+                    Some(Ok(mut batch)) => {
+                        if let Err(error) = self.validation.observe(&mut batch) {
                             return Some(Err(error));
                         }
                         self.active_retention = Some(SourceBatchRetention::ResidentParquet {
@@ -3706,12 +3822,12 @@ impl Iterator for EncodeBatchIter {
             }?;
             match work {
                 SourceWork::Batch(SourceBatch {
-                    batch,
+                    mut batch,
                     _retention,
                     observed,
                 }) => {
                     if !observed {
-                        if let Err(error) = self.validation.observe(&batch) {
+                        if let Err(error) = self.validation.observe(&mut batch) {
                             return Some(Err(error));
                         }
                     }
@@ -6167,8 +6283,8 @@ impl TableSourceStream {
         loop {
             if let Some((reader, permit, _)) = &mut self.active_context_reader {
                 match reader.next() {
-                    Some(Ok(batch)) => {
-                        if let Err(error) = self.validation.observe(&batch) {
+                    Some(Ok(mut batch)) => {
+                        if let Err(error) = self.validation.observe(&mut batch) {
                             return Some(Err(error));
                         }
                         return Some(Ok(
@@ -6181,8 +6297,8 @@ impl TableSourceStream {
             }
             if !matches!(&self.inner, TableSourceStreamInner::Parquet(_)) {
                 return self.next_batch().map(|result| {
-                    result.and_then(|batch| {
-                        self.validation.observe(&batch.batch)?;
+                    result.and_then(|mut batch| {
+                        self.validation.observe(&mut batch.batch)?;
                         Ok(batch.observed())
                     })
                 });
@@ -6849,6 +6965,9 @@ struct RelationDef {
     dst_table: String,
     sort_key: Option<RelationSortKeyConfig>,
     reverse_of: Option<String>,
+    /// True when this is an `EdgeTableSpec` relation whose timestamp sort key
+    /// encodes `max(edge.at, dst.create_time)` with NULL `dst.create_time` dropped.
+    sort_key_covers_dest_clock: bool,
 }
 
 #[derive(Clone)]
@@ -6907,6 +7026,7 @@ fn time_spec_to_encoding(spec: &TimeSpec, clock: TimeUnit) -> TimestampEncodingS
         Some(8) => TimestampEncodingKind::Int8,
         Some(16) => TimestampEncodingKind::Int16,
         Some(32) | None => TimestampEncodingKind::Int32, // default to 32-bit
+        Some(64) => TimestampEncodingKind::Int64,
         Some(other) => {
             tracing::warn!("unsupported timestamp bitwidth {other}, using 32-bit");
             TimestampEncodingKind::Int32
@@ -6974,6 +7094,7 @@ struct SortKeyWeightConfig {
 enum SortKeyComponentKind {
     Timestamp,
     Weight,
+    RawTimestamp,
 }
 
 #[derive(Clone)]
@@ -6984,8 +7105,15 @@ struct SortKeyComponentSpec {
 }
 
 #[derive(Clone)]
+struct CoveredDestClockInfo {
+    dest_table: String,
+    encoding: TimestampEncodingSpec,
+}
+
+#[derive(Clone)]
 struct RelationSortKeyInfo {
     timestamp: Option<SortKeyComponentInfo>,
+    covered_clock: Option<CoveredDestClockInfo>,
     weight: Option<SortKeyComponentInfo>,
 }
 
@@ -6999,6 +7127,11 @@ enum SortKeyComponentEncoder {
     Timestamp {
         column_idx: usize,
         encoding: TimestampEncodingSpec,
+    },
+    RawTimestamp {
+        column_idx: usize,
+        min_ts: Option<i64>,
+        max_ts: Option<i64>,
     },
     Weight {
         expr: WeightExprRuntime,
@@ -7030,6 +7163,112 @@ fn timestamp_width_bits(kind: &TimestampEncodingKind) -> u8 {
         TimestampEncodingKind::Int32 => 32,
         TimestampEncodingKind::Int64 => 64,
     }
+}
+
+/// True iff `encoding` passes `IndexedTimeRange::matching`'s monotone/non-overflow guard.
+fn encoding_passes_indexed_time_range_guard(encoding: &TimestampEncodingSpec) -> bool {
+    if encoding.step < 1 {
+        return false;
+    }
+    let bits = timestamp_width_bits(&encoding.kind);
+    for delta in [-(1i128 << (bits - 1)) + 1, (1i128 << (bits - 1)) - 1] {
+        let scaled = delta * i128::from(encoding.step);
+        if i64::try_from(scaled).is_err() {
+            return false;
+        }
+        if i64::try_from(scaled + i128::from(encoding.anchor)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True iff `value` encodes strictly inside the non-sentinel domain of `encoding`.
+pub(crate) fn timestamp_fits_unclipped(value: i64, encoding: &TimestampEncodingSpec) -> bool {
+    if encoding.step < 1 {
+        return false;
+    }
+    let bits = timestamp_width_bits(&encoding.kind);
+    let step = i128::from(encoding.step);
+    let diff = i128::from(value) - i128::from(encoding.anchor);
+    let delta = diff.div_euclid(step) + i128::from(diff.rem_euclid(step) > 0);
+    let floor_sentinel = -(1i128 << (bits - 1));
+    let ceil_sentinel = (1i128 << (bits - 1)) - 1;
+    delta > floor_sentinel && delta < ceil_sentinel
+}
+
+/// Extend `encoding` (shifting `anchor` and/or widening `kind` within `64 - weight_bits`)
+/// so `[min_ts, max_ts]` fits strictly without clipping at floor or ceiling sentinels.
+/// Returns `true` if `encoding` was modified.
+pub(crate) fn extend_timestamp_encoding_for_bounds(
+    encoding: &mut TimestampEncodingSpec,
+    weight_bits: u8,
+    min_ts: i64,
+    max_ts: i64,
+) -> bool {
+    if min_ts > max_ts {
+        return false;
+    }
+    if timestamp_fits_unclipped(min_ts, encoding)
+        && timestamp_fits_unclipped(max_ts, encoding)
+        && encoding_passes_indexed_time_range_guard(encoding)
+    {
+        return false;
+    }
+    let current_bits = timestamp_width_bits(&encoding.kind);
+    let max_bits = 64u8.saturating_sub(weight_bits);
+    let candidates = [
+        TimestampEncodingKind::Int8,
+        TimestampEncodingKind::Int16,
+        TimestampEncodingKind::Int32,
+        TimestampEncodingKind::Int64,
+    ];
+    let midpoint = (i128::from(min_ts) + ((i128::from(max_ts) - i128::from(min_ts)) / 2)) as i64;
+    for kind in candidates {
+        let bits = timestamp_width_bits(&kind);
+        if bits < current_bits || bits > max_bits {
+            continue;
+        }
+        if kind == TimestampEncodingKind::Int64 {
+            let cand = TimestampEncodingSpec {
+                kind: TimestampEncodingKind::Int64,
+                anchor: 0,
+                step: 1,
+            };
+            if timestamp_fits_unclipped(min_ts, &cand) && timestamp_fits_unclipped(max_ts, &cand) {
+                *encoding = cand;
+                return true;
+            }
+            continue;
+        }
+        // First try keeping existing anchor & step at this width.
+        let keep_anchor = TimestampEncodingSpec {
+            kind,
+            anchor: encoding.anchor,
+            step: encoding.step.max(1),
+        };
+        if timestamp_fits_unclipped(min_ts, &keep_anchor)
+            && timestamp_fits_unclipped(max_ts, &keep_anchor)
+            && encoding_passes_indexed_time_range_guard(&keep_anchor)
+        {
+            *encoding = keep_anchor;
+            return true;
+        }
+        // Next try centering anchor at the midpoint of [min_ts, max_ts].
+        let centered = TimestampEncodingSpec {
+            kind,
+            anchor: midpoint,
+            step: encoding.step.max(1),
+        };
+        if timestamp_fits_unclipped(min_ts, &centered)
+            && timestamp_fits_unclipped(max_ts, &centered)
+            && encoding_passes_indexed_time_range_guard(&centered)
+        {
+            *encoding = centered;
+            return true;
+        }
+    }
+    false
 }
 
 fn weight_width_bits(kind: &WeightEncodingKind) -> u8 {
@@ -7342,6 +7581,25 @@ fn build_sort_key_batchers_for_node_table(
     num_shards: usize,
 ) -> Result<Vec<SortKeyComponentBatcher>> {
     let mut batchers = Vec::new();
+    let needs_raw_node_clock = relation_defs
+        .iter()
+        .any(|rel| rel.sort_key_covers_dest_clock && rel.dst_table == table.name);
+    if needs_raw_node_clock {
+        if let Some(ct) = table.create_time.as_deref() {
+            let idx = column_index(table, ct)?;
+            batchers.push(SortKeyComponentBatcher::new(
+                std::sync::Arc::<str>::from(node_clock_key(&table.name)),
+                SortKeyComponentKind::RawTimestamp,
+                8,
+                SortKeyComponentEncoder::RawTimestamp {
+                    column_idx: idx,
+                    min_ts: None,
+                    max_ts: None,
+                },
+                num_shards,
+            ));
+        }
+    }
     for rel in relation_defs {
         let cfg = match &rel.sort_key {
             Some(cfg) => cfg,
@@ -7397,17 +7655,31 @@ fn build_sort_key_batchers_for_edge_table(
         if let Some(ts) = &cfg.timestamp {
             if ts.table == table.name {
                 let idx = column_index(table, &ts.column)?;
-                let width_bytes = timestamp_width_bits(&ts.encoding.kind) / 8;
-                batchers.push(SortKeyComponentBatcher::new(
-                    std::sync::Arc::<str>::from(rel.name.clone()),
-                    SortKeyComponentKind::Timestamp,
-                    width_bytes,
-                    SortKeyComponentEncoder::Timestamp {
-                        column_idx: idx,
-                        encoding: ts.encoding.clone(),
-                    },
-                    num_shards,
-                ));
+                if rel.sort_key_covers_dest_clock {
+                    batchers.push(SortKeyComponentBatcher::new(
+                        std::sync::Arc::<str>::from(rel.name.clone()),
+                        SortKeyComponentKind::RawTimestamp,
+                        8,
+                        SortKeyComponentEncoder::RawTimestamp {
+                            column_idx: idx,
+                            min_ts: None,
+                            max_ts: None,
+                        },
+                        num_shards,
+                    ));
+                } else {
+                    let width_bytes = timestamp_width_bits(&ts.encoding.kind) / 8;
+                    batchers.push(SortKeyComponentBatcher::new(
+                        std::sync::Arc::<str>::from(rel.name.clone()),
+                        SortKeyComponentKind::Timestamp,
+                        width_bytes,
+                        SortKeyComponentEncoder::Timestamp {
+                            column_idx: idx,
+                            encoding: ts.encoding.clone(),
+                        },
+                        num_shards,
+                    ));
+                }
             }
         }
         if let Some(weight) = &cfg.weight {
@@ -7689,6 +7961,7 @@ impl IngestContext {
                     } else {
                         None
                     },
+                    sort_key_covers_dest_clock: false,
                 });
                 // Reverse relation: skipped entirely when bidirectional=false.
                 if fkey.bidirectional {
@@ -7698,6 +7971,7 @@ impl IngestContext {
                         dst_table: table.name.clone(),
                         sort_key: src_sort,
                         reverse_of: Some(base.clone()),
+                        sort_key_covers_dest_clock: false,
                     });
                 }
                 relationships.push(RelationshipRuntime {
@@ -7716,23 +7990,49 @@ impl IngestContext {
                 // Use forward/reverse from EdgeTableSpec directly
                 let fwd_name = format!("{base}_src_to_dst");
                 let rev_name = format!("{base}_dst_to_src");
+                let fwd_sort_key = edge
+                    .forward
+                    .as_ref()
+                    .and_then(|spec| build_relation_sort_key_config(spec, source.timestamp_unit));
+                let rev_sort_key = edge
+                    .reverse
+                    .as_ref()
+                    .and_then(|spec| build_relation_sort_key_config(spec, source.timestamp_unit));
+                let dst_has_clock = source
+                    .tables
+                    .iter()
+                    .find(|t| t.name == edge.dst_fk.ref_table)
+                    .is_some_and(|t| t.create_time.is_some());
+                let src_has_clock = source
+                    .tables
+                    .iter()
+                    .find(|t| t.name == edge.src_fk.ref_table)
+                    .is_some_and(|t| t.create_time.is_some());
+                let fwd_covers_dest_clock = dst_has_clock
+                    && fwd_sort_key
+                        .as_ref()
+                        .and_then(|cfg| cfg.timestamp.as_ref())
+                        .is_some_and(|ts| ts.table == table.name);
+                let rev_covers_dest_clock = src_has_clock
+                    && rev_sort_key
+                        .as_ref()
+                        .and_then(|cfg| cfg.timestamp.as_ref())
+                        .is_some_and(|ts| ts.table == table.name);
                 let src_rel = RelationDef {
                     name: fwd_name.clone(),
                     src_table: edge.src_fk.ref_table.clone(),
                     dst_table: edge.dst_fk.ref_table.clone(),
-                    sort_key: edge.forward.as_ref().and_then(|spec| {
-                        build_relation_sort_key_config(spec, source.timestamp_unit)
-                    }),
+                    sort_key: fwd_sort_key,
                     reverse_of: Some(rev_name.clone()),
+                    sort_key_covers_dest_clock: fwd_covers_dest_clock,
                 };
                 let dst_rel = RelationDef {
                     name: rev_name,
                     src_table: edge.dst_fk.ref_table.clone(),
                     dst_table: edge.src_fk.ref_table.clone(),
-                    sort_key: edge.reverse.as_ref().and_then(|spec| {
-                        build_relation_sort_key_config(spec, source.timestamp_unit)
-                    }),
+                    sort_key: rev_sort_key,
                     reverse_of: Some(fwd_name),
+                    sort_key_covers_dest_clock: rev_covers_dest_clock,
                 };
                 relation_defs.push(src_rel);
                 relation_defs.push(dst_rel);
@@ -7769,6 +8069,8 @@ impl IngestContext {
             pk_duplicate_drops: HashMap::new(),
             pk_null_timestamp_drops: HashMap::new(),
             edge_null_timestamp_drops: HashMap::new(),
+            edge_endpoint_clock_clamped: HashMap::new(),
+            raw_ts_bounds: HashMap::new(),
             pk_duplicate_samples: HashMap::new(),
             dropped_rows_counts: HashMap::new(),
             oversized_rows_counts: HashMap::new(),
@@ -7993,7 +8295,7 @@ impl IngestContext {
                         Arc::clone(&validation),
                         |batches| {
                             let mut key_failures = KeyFailureState::default();
-                            let dropped = Self::build_temp_edge_batches(
+                            let (dropped, bounds) = Self::build_temp_edge_batches(
                                 encode_table,
                                 batches,
                                 num_shards,
@@ -8007,12 +8309,13 @@ impl IngestContext {
                                 &fk_edge_targets,
                                 clock,
                             )?;
-                            Ok((dropped, key_failures))
+                            Ok((dropped, bounds, key_failures))
                         },
                     )?;
                     let mut dropped = 0u64;
-                    for (worker_dropped, key_failures) in results {
+                    for (worker_dropped, bounds, key_failures) in results {
                         dropped = dropped.saturating_add(worker_dropped);
+                        merge_raw_ts_bounds(&mut self.raw_ts_bounds, bounds);
                         self.merge_key_failures(key_failures);
                     }
                     if dropped > 0 {
@@ -8290,6 +8593,7 @@ impl IngestContext {
                         oversized_rows = oversized_rows.saturating_add(node.oversized_rows);
                         oversized_dropped =
                             oversized_dropped.saturating_add(node.oversized_dropped);
+                        merge_raw_ts_bounds(&mut self.raw_ts_bounds, node.raw_ts_bounds);
                         self.merge_key_failures(key_failures);
                         if let Some(mut file_stats) = file_stats {
                             if let Some(stats) = &mut merged_stats {
@@ -8443,8 +8747,62 @@ impl IngestContext {
         // High-water tracks the source working set only; category-map memory is
         // bounded by the per-column unique cap and not metered here.
         self.encode_memory_high_water_bytes = source_budget.high_water_bytes();
+        self.adjust_covered_edge_sort_key_encodings();
         self.persist_encode_state()?;
         Ok(())
+    }
+
+    /// Extend covered `EdgeTableSpec` timestamp encodings so clamped values
+    /// `max(edge.at, endpoint.create_time)` never silently clip at the edge
+    /// table's encoding ceiling (or floor) sentinel.
+    fn adjust_covered_edge_sort_key_encodings(&mut self) {
+        for rel in &mut self.relation_defs {
+            if !rel.sort_key_covers_dest_clock {
+                continue;
+            }
+            let Some(cfg) = rel.sort_key.as_mut() else {
+                continue;
+            };
+            let Some(ts) = cfg.timestamp.as_mut() else {
+                continue;
+            };
+            let edge_bounds = self.raw_ts_bounds.get(&rel.name).copied();
+            let dest_bounds = self
+                .raw_ts_bounds
+                .get(&node_clock_key(&rel.dst_table))
+                .copied();
+            let (eff_min, eff_max) = match (edge_bounds, dest_bounds) {
+                (Some((emin, emax)), Some((dmin, dmax))) => (emin.max(dmin), emax.max(dmax)),
+                (Some((emin, emax)), None) => (emin, emax),
+                (None, Some((dmin, dmax))) => (dmin, dmax),
+                (None, None) => continue,
+            };
+            let weight_bits = cfg
+                .weight
+                .as_ref()
+                .map(|w| weight_width_bits(&w.encoding.dtype))
+                .unwrap_or(0);
+            let prev_kind = ts.encoding.kind;
+            let prev_anchor = ts.encoding.anchor;
+            if extend_timestamp_encoding_for_bounds(
+                &mut ts.encoding,
+                weight_bits,
+                eff_min,
+                eff_max,
+            ) {
+                cfg.width_bits = timestamp_width_bits(&ts.encoding.kind) + weight_bits;
+                tracing::info!(
+                    relation = %rel.name,
+                    prev_kind = ?prev_kind,
+                    new_kind = ?ts.encoding.kind,
+                    prev_anchor,
+                    new_anchor = ts.encoding.anchor,
+                    eff_min,
+                    eff_max,
+                    "extended EdgeTableSpec timestamp sort-key encoding to cover endpoint create_time bounds"
+                );
+            }
+        }
     }
 
     fn persist_encode_state(&self) -> Result<()> {
@@ -8489,6 +8847,7 @@ impl IngestContext {
             encode_memory_high_water_bytes: self.encode_memory_high_water_bytes,
             logical_source_rows: self.logical_source_rows,
             logical_source_rows_by_table: self.logical_source_rows_by_table.clone(),
+            raw_ts_bounds: self.raw_ts_bounds.clone(),
         };
         self.target
             .write_bytes(ENCODE_STATE_PATH, serde_json::to_vec_pretty(&state)?)
@@ -8549,6 +8908,8 @@ impl IngestContext {
         self.encode_memory_high_water_bytes = state.encode_memory_high_water_bytes;
         self.logical_source_rows = state.logical_source_rows;
         self.logical_source_rows_by_table = state.logical_source_rows_by_table;
+        self.raw_ts_bounds = state.raw_ts_bounds;
+        self.adjust_covered_edge_sort_key_encodings();
         Ok(())
     }
 
@@ -8562,6 +8923,7 @@ impl IngestContext {
             pk_duplicate_drops: self.pk_duplicate_drops.clone(),
             pk_null_timestamp_drops: self.pk_null_timestamp_drops.clone(),
             edge_null_timestamp_drops: self.edge_null_timestamp_drops.clone(),
+            edge_endpoint_clock_clamped: self.edge_endpoint_clock_clamped.clone(),
             pk_duplicate_samples: self.pk_duplicate_samples.clone(),
             key_parse_failures: self.key_parse_failures,
             key_lookup_failures: self.key_lookup_failures,
@@ -8596,6 +8958,7 @@ impl IngestContext {
         self.pk_duplicate_drops = state.pk_duplicate_drops;
         self.pk_null_timestamp_drops = state.pk_null_timestamp_drops;
         self.edge_null_timestamp_drops = state.edge_null_timestamp_drops;
+        self.edge_endpoint_clock_clamped = state.edge_endpoint_clock_clamped;
         self.pk_duplicate_samples = state.pk_duplicate_samples;
         self.key_parse_failures = state.key_parse_failures;
         self.key_lookup_failures = state.key_lookup_failures;
@@ -8909,10 +9272,17 @@ impl IngestContext {
                 }
             }
         }
+        let mut covered_dest_tables = HashSet::new();
         for rel in &self.relation_defs {
             if let Some(cfg) = &rel.sort_key {
+                let ts_kind = if rel.sort_key_covers_dest_clock {
+                    covered_dest_tables.insert(rel.dst_table.clone());
+                    SortKeyComponentKind::RawTimestamp
+                } else {
+                    SortKeyComponentKind::Timestamp
+                };
                 let kinds = [
-                    (SortKeyComponentKind::Timestamp, cfg.timestamp.is_some()),
+                    (ts_kind, cfg.timestamp.is_some()),
                     (SortKeyComponentKind::Weight, cfg.weight.is_some()),
                 ];
                 for (kind, enabled) in kinds {
@@ -8924,6 +9294,14 @@ impl IngestContext {
                         ensure_sort_key_file(&self.target, &path)?;
                     }
                 }
+            }
+        }
+        for table_name in covered_dest_tables {
+            let key = node_clock_key(&table_name);
+            for shard in 0..self.num_shards {
+                let path =
+                    temp_sort_key_component_path(&key, SortKeyComponentKind::RawTimestamp, shard);
+                ensure_sort_key_file(&self.target, &path)?;
             }
         }
         Ok(())
@@ -9177,11 +9555,18 @@ impl IngestContext {
         {
             fold_key_drops(key_failures, parse_context, Some(lookup_context), *drops);
         }
+        let mut raw_ts_bounds = HashMap::new();
+        for sk in &sort_key_batchers {
+            if let Some((key, min_ts, max_ts)) = sk.raw_ts_bounds() {
+                raw_ts_bounds.insert(key, (min_ts, max_ts));
+            }
+        }
         Ok(TempNodeFileResult {
             total_rows,
             node_data_dropped,
             oversized_rows: oversized.stored,
             oversized_dropped: oversized.dropped,
+            raw_ts_bounds,
         })
     }
 
@@ -9599,7 +9984,7 @@ impl IngestContext {
         relation_defs: &[RelationDef],
         fk_edge_targets: &HashMap<String, FkEdgeTarget>,
         clock: TimeUnit,
-    ) -> Result<u64>
+    ) -> Result<(u64, RawTsBoundsMap)>
     where
         I: IntoIterator<Item = Result<arrow_array::RecordBatch>>,
     {
@@ -9743,7 +10128,13 @@ impl IngestContext {
         {
             fold_key_drops(key_failures, parse_context, Some(lookup_context), counts);
         }
-        Ok(edge_dropped)
+        let mut raw_ts_bounds = HashMap::new();
+        for sk in &sort_key_batchers {
+            if let Some((key, min_ts, max_ts)) = sk.raw_ts_bounds() {
+                raw_ts_bounds.insert(key, (min_ts, max_ts));
+            }
+        }
+        Ok((edge_dropped, raw_ts_bounds))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10838,13 +11229,22 @@ impl IngestContext {
             let sort_bits = rel.sort_key.as_ref().map(|cfg| cfg.width_bits);
             rel_sort_bits.insert(rel.name.clone(), sort_bits);
             if let Some(cfg) = &rel.sort_key {
-                let timestamp = cfg.timestamp.as_ref().map(|ts| SortKeyComponentInfo {
-                    spec: SortKeyComponentSpec {
-                        kind: SortKeyComponentKind::Timestamp,
-                        table: ts.table.clone(),
-                        width_bits: timestamp_width_bits(&ts.encoding.kind),
-                    },
-                });
+                let (timestamp, covered_clock) = if rel.sort_key_covers_dest_clock {
+                    let cov = cfg.timestamp.as_ref().map(|ts| CoveredDestClockInfo {
+                        dest_table: rel.dst_table.clone(),
+                        encoding: ts.encoding.clone(),
+                    });
+                    (None, cov)
+                } else {
+                    let ts = cfg.timestamp.as_ref().map(|ts| SortKeyComponentInfo {
+                        spec: SortKeyComponentSpec {
+                            kind: SortKeyComponentKind::Timestamp,
+                            table: ts.table.clone(),
+                            width_bits: timestamp_width_bits(&ts.encoding.kind),
+                        },
+                    });
+                    (ts, None)
+                };
                 let weight = cfg.weight.as_ref().map(|w| SortKeyComponentInfo {
                     spec: SortKeyComponentSpec {
                         kind: SortKeyComponentKind::Weight,
@@ -10852,7 +11252,14 @@ impl IngestContext {
                         width_bits: weight_width_bits(&w.encoding.dtype),
                     },
                 });
-                rel_sort_keys.insert(rel.name.clone(), RelationSortKeyInfo { timestamp, weight });
+                rel_sort_keys.insert(
+                    rel.name.clone(),
+                    RelationSortKeyInfo {
+                        timestamp,
+                        covered_clock,
+                        weight,
+                    },
+                );
             }
         }
         let mut max_ids = HashMap::new();
@@ -10867,11 +11274,11 @@ impl IngestContext {
                 edge_tables.insert(table.name.clone());
             }
         }
-        let rel_sort_lookups =
+        let (rel_sort_lookups, shared_dest_clock_bytes) =
             self.build_sort_key_lookups_parallel(&root, &edge_tables, &rel_sort_keys)?;
-        let mut sort_key_total_bytes = 0u64;
+        let mut sort_key_total_bytes = shared_dest_clock_bytes;
         let mut sort_key_edge_bytes = 0u64;
-        let mut sort_key_dest_bytes = 0u64;
+        let mut sort_key_dest_bytes = shared_dest_clock_bytes;
         for lookup in rel_sort_lookups
             .values()
             .filter_map(|lookup| lookup.as_ref())
@@ -11015,7 +11422,32 @@ impl IngestContext {
         root: &Path,
         edge_tables: &HashSet<String>,
         rel_sort_keys: &HashMap<String, RelationSortKeyInfo>,
-    ) -> Result<HashMap<String, Option<std::sync::Arc<SortKeyLookup>>>> {
+    ) -> Result<(SortKeyLookupMap, u64)> {
+        // Load each unique endpoint node table's raw i64 create_time shards once
+        // and share them across all covered EdgeTableSpec relations targeting it.
+        let mut dest_clock_tables: HashMap<String, std::sync::Arc<Vec<SortKeyComponentStore>>> =
+            HashMap::new();
+        let mut shared_dest_clock_bytes = 0u64;
+        for info in rel_sort_keys.values() {
+            if let Some(cov) = &info.covered_clock {
+                if !dest_clock_tables.contains_key(&cov.dest_table) {
+                    let shards = load_sort_key_component_shards(
+                        root,
+                        &node_clock_key(&cov.dest_table),
+                        SortKeyComponentKind::RawTimestamp,
+                        self.num_shards,
+                        8,
+                        false,
+                    )?;
+                    for shard in &shards {
+                        shared_dest_clock_bytes =
+                            shared_dest_clock_bytes.saturating_add(shard.total_bytes());
+                    }
+                    dest_clock_tables.insert(cov.dest_table.clone(), std::sync::Arc::new(shards));
+                }
+            }
+        }
+        let dest_clock_tables = std::sync::Arc::new(dest_clock_tables);
         let edge_tables = std::sync::Arc::new(edge_tables.clone());
         let rel_sort_keys = std::sync::Arc::new(rel_sort_keys.clone());
         let (tx, rx) =
@@ -11026,6 +11458,7 @@ impl IngestContext {
             let root = root.to_path_buf();
             let edge_tables = std::sync::Arc::clone(&edge_tables);
             let rel_sort_keys = std::sync::Arc::clone(&rel_sort_keys);
+            let dest_clock_tables = std::sync::Arc::clone(&dest_clock_tables);
             let tx = tx.clone();
             let num_shards = self.num_shards;
             tasks.push(WorkItem {
@@ -11035,6 +11468,7 @@ impl IngestContext {
                         &root,
                         edge_tables.as_ref(),
                         rel_sort_keys.as_ref(),
+                        dest_clock_tables.as_ref(),
                         &rel_name,
                         num_shards,
                     )?;
@@ -11059,7 +11493,7 @@ impl IngestContext {
                 Err(err) => return Err(err),
             }
         }
-        Ok(lookups)
+        Ok((lookups, shared_dest_clock_bytes))
     }
 
     fn build_edges_mapped(&mut self, edge_ctx: &EdgeBuildContext) -> Result<()> {
@@ -11068,6 +11502,7 @@ impl IngestContext {
         self.edge_dst_nonzero_counts.clear();
         self.pk_duplicate_drops.clear();
         self.edge_null_timestamp_drops.clear();
+        self.edge_endpoint_clock_clamped.clear();
 
         let pool = self.make_pool::<EdgeMapScratch>(self.edges_map_threads);
         {
@@ -11076,6 +11511,7 @@ impl IngestContext {
                 relation: String,
                 key_failures: KeyFailureState,
                 edge_counts: HashMap<String, u64>,
+                edge_endpoint_clock_clamped: HashMap<String, u64>,
                 pk_duplicate_drops: u64,
                 null_timestamp_drops: u64,
                 /// Forward relation name → bitvec tracking unique dst node IDs.
@@ -11588,6 +12024,8 @@ impl IngestContext {
                             let mut pending = 0u64;
                             let mut forward_count = 0u64;
                             let mut reverse_count = 0u64;
+                            let mut forward_clamped = 0u64;
+                            let mut reverse_clamped = 0u64;
                             let mut null_timestamp_drops = 0u64;
                             let forward_path = root.join(temp_edge_path(&forward_name, shard));
                             let mut row_idx = 0u64;
@@ -11596,6 +12034,8 @@ impl IngestContext {
                                 edge_scratch.key_buf.clear();
                                 let key_buf = &mut edge_scratch.key_buf;
                                 let result = read_temp_rows(&forward_path, |row| {
+                                    let cur_row_idx = row_idx;
+                                    row_idx = row_idx.saturating_add(1);
                                     pending = pending.saturating_add(1);
                                     if pending >= PROGRESS_ROW_BATCH {
                                         if let Some(cb) = &progress {
@@ -11629,7 +12069,6 @@ impl IngestContext {
                                             &context,
                                             sample_key(&src_key),
                                         );
-                                        row_idx = row_idx.saturating_add(1);
                                         return Ok(());
                                     }
                                     let src_shard =
@@ -11688,33 +12127,61 @@ impl IngestContext {
                                         .copied()
                                         .unwrap_or(0)
                                         .saturating_add(dst_local);
-                                    let forward_sort_key = match &forward_lookup {
-                                        Some(lookup) => {
-                                            lookup.sort_key(dst_shard, dst_local, shard, row_idx)?
+                                    let mut dropped_for_null_clock = false;
+                                    match &forward_lookup {
+                                        Some(lookup) => match lookup.resolve_sort_key(
+                                            dst_shard,
+                                            dst_local,
+                                            shard,
+                                            cur_row_idx,
+                                        )? {
+                                            ResolvedSortKey::Key { key, clamped } => {
+                                                if clamped {
+                                                    forward_clamped =
+                                                        forward_clamped.saturating_add(1);
+                                                }
+                                                forward_batcher.push(shard, src_id, dst_id, key)?;
+                                                forward_count = forward_count.saturating_add(1);
+                                            }
+                                            ResolvedSortKey::DropNullClock => {
+                                                dropped_for_null_clock = true;
+                                            }
+                                        },
+                                        None => {
+                                            forward_batcher.push(shard, src_id, dst_id, 0)?;
+                                            forward_count = forward_count.saturating_add(1);
                                         }
-                                        None => 0,
-                                    };
-                                    let reverse_sort_key = match &reverse_lookup {
-                                        Some(lookup) => {
-                                            lookup.sort_key(src_shard, src_local, shard, row_idx)?
+                                    }
+                                    match &reverse_lookup {
+                                        Some(lookup) => match lookup.resolve_sort_key(
+                                            src_shard,
+                                            src_local,
+                                            shard,
+                                            cur_row_idx,
+                                        )? {
+                                            ResolvedSortKey::Key { key, clamped } => {
+                                                if clamped {
+                                                    reverse_clamped =
+                                                        reverse_clamped.saturating_add(1);
+                                                }
+                                                reverse_batcher.push(
+                                                    dst_shard, dst_id, src_id, key,
+                                                )?;
+                                                reverse_count = reverse_count.saturating_add(1);
+                                            }
+                                            ResolvedSortKey::DropNullClock => {
+                                                dropped_for_null_clock = true;
+                                            }
+                                        },
+                                        None => {
+                                            reverse_batcher.push(dst_shard, dst_id, src_id, 0)?;
+                                            reverse_count = reverse_count.saturating_add(1);
                                         }
-                                        None => 0,
-                                    };
-                                    forward_batcher.push(
-                                        shard,
-                                        src_id,
-                                        dst_id,
-                                        forward_sort_key,
-                                    )?;
-                                    reverse_batcher.push(
-                                        dst_shard,
-                                        dst_id,
-                                        src_id,
-                                        reverse_sort_key,
-                                    )?;
-                                    forward_count = forward_count.saturating_add(1);
-                                    reverse_count = reverse_count.saturating_add(1);
-                                    row_idx = row_idx.saturating_add(1);
+                                    }
+                                    if dropped_for_null_clock {
+                                        null_timestamp_drops =
+                                            null_timestamp_drops.saturating_add(1);
+                                    }
                                     Ok(())
                                 });
                                 result?;
@@ -11733,6 +12200,16 @@ impl IngestContext {
                                         status: None,
                                     });
                                 }
+                            }
+                            if forward_clamped > 0 {
+                                result
+                                    .edge_endpoint_clock_clamped
+                                    .insert(forward_name.clone(), forward_clamped);
+                            }
+                            if reverse_clamped > 0 {
+                                result
+                                    .edge_endpoint_clock_clamped
+                                    .insert(reverse_name.clone(), reverse_clamped);
                             }
                             result.edge_counts.insert(forward_name, forward_count);
                             result.edge_counts.insert(reverse_name, reverse_count);
@@ -11778,6 +12255,10 @@ impl IngestContext {
                     self.merge_key_failures(result.key_failures);
                     for (rel, count) in result.edge_counts {
                         let entry = self.edge_counts.entry(rel).or_insert(0);
+                        *entry = entry.saturating_add(count);
+                    }
+                    for (rel, count) in result.edge_endpoint_clock_clamped {
+                        let entry = self.edge_endpoint_clock_clamped.entry(rel).or_insert(0);
                         *entry = entry.saturating_add(count);
                     }
                     for (rel, bitmap) in result.dst_degree_bits {
@@ -12675,6 +13156,7 @@ impl IngestContext {
             pk_duplicate_drops: self.pk_duplicate_drops.clone(),
             pk_null_timestamp_drops: self.pk_null_timestamp_drops.clone(),
             edge_null_timestamp_drops: self.edge_null_timestamp_drops.clone(),
+            edge_endpoint_clock_clamped: self.edge_endpoint_clock_clamped.clone(),
             pk_duplicate_total,
             pk_duplicate_samples: self.pk_duplicate_samples.clone(),
             dropped_rows_counts,
@@ -13925,6 +14407,7 @@ fn sort_key_component_name(kind: SortKeyComponentKind) -> &'static str {
     match kind {
         SortKeyComponentKind::Timestamp => "timestamp",
         SortKeyComponentKind::Weight => "weight",
+        SortKeyComponentKind::RawTimestamp => "raw_timestamp",
     }
 }
 
@@ -14251,6 +14734,7 @@ fn build_sort_key_lookup(
     root: &Path,
     edge_tables: &HashSet<String>,
     rel_sort_keys: &HashMap<String, RelationSortKeyInfo>,
+    dest_clock_tables: &HashMap<String, std::sync::Arc<Vec<SortKeyComponentStore>>>,
     rel_name: &str,
     num_shards: usize,
 ) -> Result<Option<SortKeyLookup>> {
@@ -14259,8 +14743,26 @@ fn build_sort_key_lookup(
         None => return Ok(None),
     };
     let mut timestamp = None;
+    let mut covered_clock = None;
     let mut weight = None;
-    if let Some(ts) = &info.timestamp {
+    if let Some(cov) = &info.covered_clock {
+        let edge_shards = load_sort_key_component_shards(
+            root,
+            rel_name,
+            SortKeyComponentKind::RawTimestamp,
+            num_shards,
+            8,
+            true,
+        )?;
+        let dest_shards = dest_clock_tables
+            .get(&cov.dest_table)
+            .ok_or_else(|| anyhow!("missing node clock shards for {}", cov.dest_table))?;
+        covered_clock = Some(CoveredDestClockLookup {
+            edge_shards,
+            dest_shards: std::sync::Arc::clone(dest_shards),
+            encoding: cov.encoding.clone(),
+        });
+    } else if let Some(ts) = &info.timestamp {
         let width_bytes = (ts.spec.width_bits / 8) as usize;
         let sequential = edge_tables.contains(&ts.spec.table);
         let shards = load_sort_key_component_shards(
@@ -14299,6 +14801,7 @@ fn build_sort_key_lookup(
     Ok(Some(SortKeyLookup {
         weight_bits: info.weight.as_ref().map(|w| w.spec.width_bits).unwrap_or(0),
         timestamp,
+        covered_clock,
         weight,
     }))
 }
@@ -15591,6 +16094,30 @@ impl SortKeyComponentBatcher {
                 };
                 encode_timestamp_value(ts_value, encoding)
             }
+            SortKeyComponentEncoder::RawTimestamp {
+                column_idx,
+                min_ts,
+                max_ts,
+            } => {
+                let clock = access.clock();
+                let ts_value = if let Some(secs) = access.get_timestamp(*column_idx).ok().flatten()
+                {
+                    Some(secs)
+                } else {
+                    access
+                        .get_date(*column_idx)
+                        .ok()
+                        .flatten()
+                        .map(|days| convert_trunc(i64::from(days), TimeUnit::Days, clock))
+                };
+                if let Some(ts) = ts_value {
+                    if ts != RAW_TIMESTAMP_NULL {
+                        *min_ts = Some(min_ts.map_or(ts, |cur| cur.min(ts)));
+                        *max_ts = Some(max_ts.map_or(ts, |cur| cur.max(ts)));
+                    }
+                }
+                ts_value.unwrap_or(RAW_TIMESTAMP_NULL) as u64
+            }
             SortKeyComponentEncoder::Weight { expr, encoding } => {
                 let weight = eval_weight_expr(expr, access)?;
                 encode_weight_value(weight, encoding)
@@ -15606,6 +16133,17 @@ impl SortKeyComponentBatcher {
             *row_count = row_count.saturating_add(1);
         }
         Ok(())
+    }
+
+    fn raw_ts_bounds(&self) -> Option<(String, i64, i64)> {
+        match &self.encoder {
+            SortKeyComponentEncoder::RawTimestamp {
+                min_ts: Some(min_ts),
+                max_ts: Some(max_ts),
+                ..
+            } => Some((self.rel.to_string(), *min_ts, *max_ts)),
+            _ => None,
+        }
     }
 
     fn buffered_bytes(&self, shard: usize) -> usize {
@@ -17726,6 +18264,24 @@ fn warn_non_null_key_parse_failures(by_context: &HashMap<String, KeyFailureCount
             "{context}: dropped {} non-null foreign key values that are not valid keys \
              (wrong type, unparsable, or longer than {MAX_VAR_KEY_LEN} bytes)",
             counts.non_null_parse_failures
+        );
+    }
+}
+
+fn warn_edge_endpoint_clock_clamps(clamped: &HashMap<String, u64>) {
+    let mut entries: Vec<(&String, u64)> = clamped
+        .iter()
+        .filter(|&(_, &count)| count > 0)
+        .map(|(rel, &count)| (rel, count))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (relation, count) in entries {
+        tracing::warn!(
+            relation = %relation,
+            clamped_edges = count,
+            "EdgeTableSpec sort-key clock clamped {count} edge(s) on `{relation}` \
+             where edge.at < endpoint.create_time (clamped to endpoint.create_time; \
+             these rows would have been dropped under strict validation)"
         );
     }
 }

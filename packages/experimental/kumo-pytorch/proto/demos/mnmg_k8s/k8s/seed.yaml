@@ -1,0 +1,19 @@
+# Commits the base index to the store, as the job that ingested it would have; feeders
+# fetch it from there by build ID. Rendered with envsubst ('${IMAGE} ${STORE}').
+apiVersion: v1
+kind: Pod
+metadata:
+  name: arch04-seed-index
+  namespace: arch04-proto
+spec:
+  restartPolicy: Never
+  serviceAccountName: arch04-feeder
+  nodeSelector: {arch04-proto/role: feeder}
+  tolerations:
+    - {key: dedicated, operator: Equal, value: arch04-proto, effect: NoSchedule}
+  containers:
+    - name: seed
+      image: ${IMAGE}
+      env:
+        - {name: AWS_REGION, value: us-west-2}
+      command: [python, proto/stage2.py, seed, --root, /opt/kumo-demo/hm, --size, s, --store, "${STORE}"]

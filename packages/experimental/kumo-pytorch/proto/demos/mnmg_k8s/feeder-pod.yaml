@@ -1,0 +1,25 @@
+# The feeder pod template (runtime.yaml's pod_template): platform detail only. The k8s
+# launcher adds the command, labels (job id, slot, incarnation), data volume and requests.
+apiVersion: v1
+kind: Pod
+metadata:
+  namespace: arch04-proto
+  labels:
+    app.kubernetes.io/part-of: arch04-mnmg
+spec:
+  serviceAccountName: arch04-feeder        # IRSA: the store bucket only
+  nodeSelector:
+    arch04-proto/role: feeder
+  tolerations:
+    - {key: dedicated, operator: Equal, value: arch04-proto, effect: NoSchedule}
+  affinity:
+    podAntiAffinity:                       # spread: one feeder per node
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels: {app.kubernetes.io/name: kumo-feeder}
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: feeder
+      image: ${IMAGE}
+      env:
+        - {name: AWS_REGION, value: us-west-2}

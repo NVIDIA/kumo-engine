@@ -85,7 +85,7 @@ type PythonHistoryGroup = (Py<PyAny>, Vec<usize>, Vec<Py<PyAny>>);
 /// Construct DiskGraph-owned Python records while retaining Arrow buffer owners.
 fn runtime_batch_to_python<'py>(
     py: Python<'py>,
-    batch: &RuntimeBatch,
+    sampling: SamplingBatch,
 ) -> PyResult<Bound<'py, PyAny>> {
     let types = py.import("diskgraph.runtime_batch")?;
     let dict = PyDict::new(py);
@@ -110,7 +110,7 @@ fn runtime_batch_to_python<'py>(
         lp_pos_local,
         lp_exclude_counts,
         lp_exclude_rhs_global,
-    } = &batch.sampling.task;
+    } = &sampling.task;
     task.set_item("input_ids", py_u32_array(py, input_ids.clone())?)?;
     task.set_item(
         "tt_stage_node_ids",
@@ -175,14 +175,14 @@ fn runtime_batch_to_python<'py>(
 
     // graphs ----
     let graphs = PyDict::new(py);
-    for (channel_name, channel) in &batch.sampling.graphs {
+    for (channel_name, channel) in sampling.graphs {
         graphs.set_item(channel_name, graph_channel_to_python(py, channel)?)?;
     }
     dict.set_item("graphs", graphs)?;
 
     // raw_features ----
     let raw_features = PyDict::new(py);
-    for (ns, bank) in &batch.sampling.raw_features {
+    for (ns, bank) in &sampling.raw_features {
         raw_features.set_item(ns, raw_feature_bank_to_python(py, ns, bank)?)?;
     }
     dict.set_item("raw_features", raw_features)?;
@@ -192,7 +192,7 @@ fn runtime_batch_to_python<'py>(
 
 fn graph_channel_to_python<'py>(
     py: Python<'py>,
-    channel: &GraphChannel,
+    channel: GraphChannel,
 ) -> PyResult<Bound<'py, PyAny>> {
     let types = py.import("diskgraph.runtime_batch")?;
     let edge_type_class = types.getattr("RuntimeEdgeType")?;
@@ -237,6 +237,25 @@ fn graph_channel_to_python<'py>(
         edge_index_dict.append(edge_class.call((), Some(&entry))?)?;
     }
     ch.set_item("edge_index_dict", edge_index_dict)?;
+    if !channel.walk_edges.0.is_empty() {
+        let groups = PyList::empty(py);
+        for ((walk, source, destination), edges) in channel.walk_edges.0 {
+            let entry = PyDict::new(py);
+            entry.set_item("type", "walk_edges")?;
+            entry.set_item("walk", walk)?;
+            entry.set_item("source_type", source)?;
+            entry.set_item("destination_type", destination)?;
+            let batch = edges.into_record_batch().map_err(crate::map_engine_err)?;
+            entry.set_item("batch", batch.to_pyarrow(py)?)?;
+            groups.append(entry)?;
+        }
+        ch.set_item("walk_edges", groups)?;
+    }
+
+    if channel.walk_pushes > 0 || channel.walk_decoded_entries > 0 {
+        ch.set_item("walk_pushes", channel.walk_pushes)?;
+        ch.set_item("walk_decoded_entries", channel.walk_decoded_entries)?;
+    }
 
     // num_sampled_nodes_dict — per-type per-hop counts: {name: [hop0, hop1, ...]}.
     let num_sampled_nodes = PyDict::new(py);
@@ -1003,9 +1022,9 @@ impl RuntimeIndex {
     }
 }
 impl RuntimeBatchIterator {
-    fn batch_to_python(&self, py: Python<'_>, mut batch: RuntimeBatch) -> PyResult<Py<PyAny>> {
-        let output = runtime_batch_to_python(py, &batch)?;
-        if let Some(history) = batch.history.take() {
+    fn batch_to_python(&self, py: Python<'_>, batch: RuntimeBatch) -> PyResult<Py<PyAny>> {
+        let output = runtime_batch_to_python(py, batch.sampling)?;
+        if let Some(history) = batch.history {
             output.setattr("history", history.into_runtime_python(py)?)?;
             let merged = PyDict::new(py);
             for (name, bounds, order) in batch.history_merges {
