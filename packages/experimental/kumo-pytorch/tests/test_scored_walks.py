@@ -302,7 +302,7 @@ def test_next_hop_expands_a_walk_destination_already_seen(tmp_path):
         check(next(task.batches(output_format="model")))
 
 
-def _copurchase_fixture(*, temporal_products: bool):
+def _copurchase_fixture(*, temporal_products: bool, backdated_edge: bool = True):
     integer = api.DType("int64")
     real = api.DType("float64")
     clock = api.DType("timestamp", unit="s", timezone="UTC")
@@ -329,7 +329,7 @@ def _copurchase_fixture(*, temporal_products: bool):
             api.RelationSpec("cp_dst", "copurchase", "dst_id", "products", "product_id"),
         ),
     )
-    prod_times = {1: 5, 2: 5, 3: 8, 4: 12, 5: 25, 6: 6, 7: 5}
+    prod_times = {1: 5, 2: 5, 3: 8, 4: 12, 5: 25 if backdated_edge else 15, 6: 6, 7: 5}
     products = [
         {
             "product_id": pid,
@@ -449,9 +449,12 @@ def _extract_walk_and_degree_signature(batches):
     return out
 
 
-@pytest.mark.parametrize("temporal_products", [False, True])
+@pytest.mark.parametrize(
+    ("temporal_products", "backdated_edge"),
+    [(False, False), (True, False), (True, True)],
+)
 def test_edge_table_lowering_is_bit_exact_with_two_step_link_table(
-    tmp_path, monkeypatch, temporal_products
+    tmp_path, monkeypatch, temporal_products, backdated_edge
 ):
     import json
     from types import SimpleNamespace
@@ -459,7 +462,9 @@ def test_edge_table_lowering_is_bit_exact_with_two_step_link_table(
     scratch_root = tmp_path / "scratch"
     monkeypatch.setenv("KUMO_SCRATCH_DIR", str(scratch_root))
 
-    schema, rows, requests = _copurchase_fixture(temporal_products=temporal_products)
+    schema, rows, requests = _copurchase_fixture(
+        temporal_products=temporal_products, backdated_edge=backdated_edge
+    )
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     dataset, anchors = write_parquet(schema, rows, requests, data_dir)
@@ -499,12 +504,26 @@ def test_edge_table_lowering_is_bit_exact_with_two_step_link_table(
             "edge_copurchase_dst_to_src",
         }
 
-    assert sig_one == sig_two
-    if temporal_products:
+    # WalkSample hits are always bit-exact between 1-step lowered and 2-step link table.
+    assert {sid: val[2] for sid, val in sig_one.items()} == {
+        sid: val[2] for sid, val in sig_two.items()
+    }
+    if not (temporal_products and backdated_edge):
+        assert sig_one == sig_two
+    else:
+        # When edge (2 -> 5, at=18) has dst product 5 created_at=25 > at=18, Option B clamps
+        # its sort key to max(18, 25) = 25. Walk hits match 2-step bit-for-bit everywhere, and
+        # non-backdated cutoffs match on 1-hop degree too; at t=18 (s5) and t=19 (s3), product
+        # 2's 1-hop src_deg excludes the future destination (0 vs 1 on the raw link table).
+        for sid in sig_one:
+            if sid not in ("s3", "s5"):
+                assert sig_one[sid] == sig_two[sid]
+        assert sig_one["s5"][0] == (0, 2)
+        assert sig_one["s3"][1][2] == (20.0, 0, 2)
         # At t=19 (s3), link (2 -> 5, at=18) is within cutoff, but product 5 was created at t=25.
         assert all(pid != 5 for _, pid, _ in sig_one["s3"][2])
         assert any(pid == 5 for _, pid, _ in sig_one["s4"][2])
-    else:
+    if not temporal_products:
         assert any(pid == 5 for _, pid, _ in sig_one["s3"][2])
 
     # Verify from_snapshot round-trip on the lowered index AND rejection of payload contracts.
@@ -517,7 +536,7 @@ def test_edge_table_lowering_is_bit_exact_with_two_step_link_table(
         sig_snap = _extract_walk_and_degree_signature(
             list(task_snap.batches(output_format="model"))
         )
-    assert sig_snap == sig_two
+    assert sig_snap == sig_one
 
     payload_contract = api.DataLoaderSpec(
         schema,

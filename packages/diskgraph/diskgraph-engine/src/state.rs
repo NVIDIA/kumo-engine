@@ -25,6 +25,9 @@ pub struct SamplingStats {
     /// Physical packed adjacency entries unpacked by walk kernels.
     #[serde(default)]
     pub walk_decoded_entries: u64,
+    /// Per-destination feature-row clock reads issued by `walk_visible(dest)` during walk traversal.
+    #[serde(default)]
+    pub walk_dest_clock_reads: u64,
 }
 
 impl SamplingStats {
@@ -36,6 +39,7 @@ impl SamplingStats {
             total_edges: 0,
             walk_pushes: 0,
             walk_decoded_entries: 0,
+            walk_dest_clock_reads: 0,
         }
     }
 
@@ -50,6 +54,7 @@ impl SamplingStats {
         self.total_edges = 0;
         self.walk_pushes = 0;
         self.walk_decoded_entries = 0;
+        self.walk_dest_clock_reads = 0;
     }
 
     pub fn resize(&mut self, num_types: usize, num_rels: usize, num_hops: usize) {

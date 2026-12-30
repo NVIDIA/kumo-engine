@@ -3185,131 +3185,139 @@ fn walk_path_on_v5_split_shard_never_touches_feature_offsets() {
     assert_eq!(hits, vec![2, 1]);
 }
 
-#[test]
-fn walk_two_step_link_table_and_one_step_edge_table_are_bit_exact() {
-    use diskgraph_core::sortkey::SortKeyEncoder;
-    use diskgraph_core::time::TimeUnit::Nanoseconds;
+fn write_multi_rel_shard_for_walk_test(
+    dir: &std::path::Path,
+    relations_per_node: &[Vec<Vec<(u8, u64)>>],
+    key_bits_per_rel: &[Option<u8>],
+    node_data: &[&[u8]],
+    split: bool,
+) -> ShardReader {
     use diskgraph_index::layout::{
         DELTA_CHUNK, FEATURES_FILENAME, FEATURE_OFFSETS_FILENAME, SPLIT_LAYOUT_VERSION,
     };
+
+    let layouts: Vec<RelationLayout> = key_bits_per_rel
+        .iter()
+        .enumerate()
+        .map(|(rel_id, &kb)| {
+            let entry_bytes = 1 + kb.map_or(0, |b| b as usize / 8);
+            RelationLayout {
+                relation_id: rel_id as u16,
+                dst_bits: 8,
+                dest_sort_key_bits: kb,
+                entry_bytes,
+                dst_mask: 0xFF,
+                dest_sort_key_mask: kb.map(|b| u64::MAX >> (64 - b)),
+            }
+        })
+        .collect();
+
+    assert_eq!(relations_per_node.len(), node_data.len());
+    let mut edges_file = File::create(dir.join(EDGES_FILENAME)).unwrap();
+    let mut features_file = split.then(|| File::create(dir.join(FEATURES_FILENAME)).unwrap());
+    let mut edge_offsets = vec![0u64];
+    let mut feature_offsets = vec![0u64];
+
+    for (node_rels, row_bytes) in relations_per_node.iter().zip(node_data) {
+        assert_eq!(node_rels.len(), layouts.len());
+        let mut blob = Vec::new();
+        for entries in node_rels {
+            assert!(entries.len() < 128);
+            blob.push(entries.len() as u8);
+        }
+        if !split {
+            blob.extend_from_slice(&(row_bytes.len() as u16).to_le_bytes());
+        }
+        for (entries, layout) in node_rels.iter().zip(&layouts) {
+            for &(dst, sort_key) in entries {
+                let packed = (dst as u128) | ((sort_key as u128) << 8);
+                blob.extend_from_slice(&packed.to_le_bytes()[..layout.entry_bytes]);
+            }
+        }
+        if let Some(f) = features_file.as_mut() {
+            f.write_all(row_bytes).unwrap();
+            feature_offsets.push(feature_offsets.last().unwrap() + row_bytes.len() as u64);
+        } else {
+            blob.extend_from_slice(row_bytes);
+        }
+        edges_file.write_all(&blob).unwrap();
+        edge_offsets.push(edge_offsets.last().unwrap() + blob.len() as u64);
+    }
+    edges_file.flush().unwrap();
+    if let Some(mut f) = features_file {
+        f.flush().unwrap();
+    }
+
+    let num_nodes = relations_per_node.len() as u64;
+    let mut header = OffsetFileHeader::new(num_nodes, num_nodes + 1);
+    if split {
+        header.version = SPLIT_LAYOUT_VERSION;
+        header.node_data_len_bytes = 0;
+    }
+    let encode_chunks = |positions: &[u64], out: &mut Vec<u8>| {
+        for chunk in positions.chunks(DELTA_CHUNK) {
+            out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            out.extend_from_slice(&chunk[0].to_le_bytes());
+            for w in chunk.windows(2) {
+                out.extend_from_slice(&((w[1] - w[0]) as u16).to_le_bytes());
+            }
+        }
+    };
+    let mut topo_bytes = bincode::serialize(&header).unwrap();
+    encode_chunks(&edge_offsets, &mut topo_bytes);
+    std::fs::write(dir.join(OFFSETS_FILENAME), topo_bytes).unwrap();
+    if split {
+        let mut feat_bytes = Vec::new();
+        encode_chunks(&feature_offsets, &mut feat_bytes);
+        std::fs::write(dir.join(FEATURE_OFFSETS_FILENAME), feat_bytes).unwrap();
+    }
+    ShardReader::open(dir, Arc::new(layouts), true).unwrap()
+}
+
+fn make_ts_rows_for_walk_test(
+    col_name: &str,
+    times: &[i64],
+) -> (diskgraph_rowpack::RowPackContext, Vec<Vec<u8>>) {
     use diskgraph_rowpack::{
         IngestedType, RowPackConfig, RowPackContextBuilder, RowPackEncoder, RowPackScratch,
         ValueRef,
     };
 
-    fn write_multi_rel_shard(
-        dir: &std::path::Path,
-        relations_per_node: &[Vec<Vec<(u8, u64)>>],
-        key_bits_per_rel: &[Option<u8>],
-        node_data: &[&[u8]],
-        split: bool,
-    ) -> ShardReader {
-        let layouts: Vec<RelationLayout> = key_bits_per_rel
-            .iter()
-            .enumerate()
-            .map(|(rel_id, &kb)| {
-                let entry_bytes = 1 + kb.map_or(0, |b| b as usize / 8);
-                RelationLayout {
-                    relation_id: rel_id as u16,
-                    dst_bits: 8,
-                    dest_sort_key_bits: kb,
-                    entry_bytes,
-                    dst_mask: 0xFF,
-                    dest_sort_key_mask: kb.map(|b| u64::MAX >> (64 - b)),
-                }
-            })
-            .collect();
-
-        assert_eq!(relations_per_node.len(), node_data.len());
-        let mut edges_file = File::create(dir.join(EDGES_FILENAME)).unwrap();
-        let mut features_file =
-            split.then(|| File::create(dir.join(FEATURES_FILENAME)).unwrap());
-        let mut edge_offsets = vec![0u64];
-        let mut feature_offsets = vec![0u64];
-
-        for (node_rels, row_bytes) in relations_per_node.iter().zip(node_data) {
-            assert_eq!(node_rels.len(), layouts.len());
-            let mut blob = Vec::new();
-            for entries in node_rels {
-                assert!(entries.len() < 128);
-                blob.push(entries.len() as u8);
-            }
-            if !split {
-                blob.extend_from_slice(&(row_bytes.len() as u16).to_le_bytes());
-            }
-            for (entries, layout) in node_rels.iter().zip(&layouts) {
-                for &(dst, sort_key) in entries {
-                    let packed = (dst as u128) | ((sort_key as u128) << 8);
-                    blob.extend_from_slice(&packed.to_le_bytes()[..layout.entry_bytes]);
-                }
-            }
-            if let Some(f) = features_file.as_mut() {
-                f.write_all(row_bytes).unwrap();
-                feature_offsets.push(feature_offsets.last().unwrap() + row_bytes.len() as u64);
-            } else {
-                blob.extend_from_slice(row_bytes);
-            }
-            edges_file.write_all(&blob).unwrap();
-            edge_offsets.push(edge_offsets.last().unwrap() + blob.len() as u64);
-        }
-        edges_file.flush().unwrap();
-        if let Some(mut f) = features_file {
-            f.flush().unwrap();
-        }
-
-        let num_nodes = relations_per_node.len() as u64;
-        let mut header = OffsetFileHeader::new(num_nodes, num_nodes + 1);
-        if split {
-            header.version = SPLIT_LAYOUT_VERSION;
-            header.node_data_len_bytes = 0;
-        }
-        let encode_chunks = |positions: &[u64], out: &mut Vec<u8>| {
-            for chunk in positions.chunks(DELTA_CHUNK) {
-                out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-                out.extend_from_slice(&chunk[0].to_le_bytes());
-                for w in chunk.windows(2) {
-                    out.extend_from_slice(&((w[1] - w[0]) as u16).to_le_bytes());
-                }
-            }
-        };
-        let mut topo_bytes = bincode::serialize(&header).unwrap();
-        encode_chunks(&edge_offsets, &mut topo_bytes);
-        std::fs::write(dir.join(OFFSETS_FILENAME), topo_bytes).unwrap();
-        if split {
-            let mut feat_bytes = Vec::new();
-            encode_chunks(&feature_offsets, &mut feat_bytes);
-            std::fs::write(dir.join(FEATURE_OFFSETS_FILENAME), feat_bytes).unwrap();
-        }
-        ShardReader::open(dir, Arc::new(layouts), true).unwrap()
+    let cols = vec![RowPackColumn {
+        name: col_name.into(),
+        logical_type: IngestedType::Timestamp,
+        fixed_len: None,
+        precision: None,
+        scale: None,
+    }];
+    let mut builder = RowPackContextBuilder::new(cols, RowPackConfig::default());
+    for &t in times {
+        builder.observe_row(&[ValueRef::Timestamp(t)]).unwrap();
     }
+    let ctx = builder.finish().unwrap();
+    let encoder = RowPackEncoder::new(ctx.clone()).unwrap();
+    let mut scratch = RowPackScratch::new(&ctx);
+    let rows: Vec<Vec<u8>> = times
+        .iter()
+        .map(|&t| {
+            let mut buf = Vec::new();
+            encoder
+                .encode_row_into(&[ValueRef::Timestamp(t)], &mut buf, &mut scratch)
+                .unwrap();
+            buf
+        })
+        .collect();
+    (ctx, rows)
+}
 
-    let make_ts_rows = |col_name: &str, times: &[i64]| {
-        let cols = vec![RowPackColumn {
-            name: col_name.into(),
-            logical_type: IngestedType::Timestamp,
-            fixed_len: None,
-            precision: None,
-            scale: None,
-        }];
-        let mut builder = RowPackContextBuilder::new(cols, RowPackConfig::default());
-        for &t in times {
-            builder.observe_row(&[ValueRef::Timestamp(t)]).unwrap();
-        }
-        let ctx = builder.finish().unwrap();
-        let encoder = RowPackEncoder::new(ctx.clone()).unwrap();
-        let mut scratch = RowPackScratch::new(&ctx);
-        let rows: Vec<Vec<u8>> = times
-            .iter()
-            .map(|&t| {
-                let mut buf = Vec::new();
-                encoder
-                    .encode_row_into(&[ValueRef::Timestamp(t)], &mut buf, &mut scratch)
-                    .unwrap();
-                buf
-            })
-            .collect();
-        (ctx, rows)
-    };
+#[test]
+fn walk_two_step_link_table_and_one_step_edge_table_are_bit_exact() {
+    use diskgraph_core::sortkey::SortKeyEncoder;
+    use diskgraph_core::time::TimeUnit::Nanoseconds;
+    use diskgraph_index::layout::FEATURE_OFFSETS_FILENAME;
+
+    let write_multi_rel_shard = write_multi_rel_shard_for_walk_test;
+    let make_ts_rows = make_ts_rows_for_walk_test;
 
     // 64 products (first 6 active, including node 4 created at t=25 > edge at t=18 to test
     // destination creation-time gating); 7 copurchase link rows (including parallel edges,
@@ -3473,9 +3481,18 @@ fn walk_two_step_link_table_and_one_step_edge_table_are_bit_exact() {
             // Product local rel 0 = edge_copurchase_src_to_dst, local rel 1 = edge_copurchase_dst_to_src
             let mut prod_one_step = vec![vec![Vec::new(), Vec::new()]; 64];
             for &(src, dst, at) in &link_rows {
-                let ek = edge_enc.encode_upper(at);
-                prod_one_step[src][0].push((dst as u8, ek));
-                prod_one_step[dst][1].push((src as u8, ek));
+                let fwd_ts = if temporal_products {
+                    at.max(prod_times[dst])
+                } else {
+                    at
+                };
+                let rev_ts = if temporal_products {
+                    at.max(prod_times[src])
+                } else {
+                    at
+                };
+                prod_one_step[src][0].push((dst as u8, edge_enc.encode_upper(fwd_ts)));
+                prod_one_step[dst][1].push((src as u8, edge_enc.encode_upper(rev_ts)));
             }
             for node_rels in &mut prod_one_step {
                 for rel in node_rels {
@@ -3571,6 +3588,8 @@ fn walk_two_step_link_table_and_one_step_edge_table_are_bit_exact() {
             );
             engine_one_step.walk_sort_keys =
                 vec![Some(edge_key_meta.clone()), Some(edge_key_meta.clone())];
+            engine_one_step.node_create_time_cols =
+                vec![temporal_products.then(|| "created_at".into())];
 
             let mut clocks = HashMap::from([("copurchase".to_string(), "at".to_string())]);
             if temporal_products {
@@ -3650,4 +3669,337 @@ fn walk_two_step_link_table_and_one_step_edge_table_are_bit_exact() {
             }
         }
     }
+}
+
+#[test]
+fn one_step_edge_table_covered_dest_clock_skips_dest_feature_reads_and_matches_two_step() {
+    use diskgraph_core::sampling::{LayerSpec, WalkSpec};
+    use diskgraph_core::sortkey::SortKeyEncoder;
+    use diskgraph_core::time::TimeUnit::Nanoseconds;
+    use diskgraph_index::layout::{RelationLayout, FEATURE_OFFSETS_FILENAME};
+    use diskgraph_index::reader::ShardReader;
+    use diskgraph_rowpack::RowPackDecoder;
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    let write_multi_rel_shard = write_multi_rel_shard_for_walk_test;
+    let make_ts_rows = make_ts_rows_for_walk_test;
+
+    // 6 products:
+    //   0: created_at = 10
+    //   1: created_at = 200  (backdated src for link 1 -> 0 at 100)
+    //   2: created_at = 200  (backdated dst for link 0 -> 2 at 100)
+    //   3: created_at = 50   (clean)
+    //   4: created_at = 20   (clean)
+    //   5: created_at = 300  (skewed)
+    let mut prod_times = vec![10i64; 64];
+    prod_times[0] = 10;
+    prod_times[1] = 200;
+    prod_times[2] = 200;
+    prod_times[3] = 50;
+    prod_times[4] = 20;
+    prod_times[5] = 300;
+
+    let link_rows: Vec<(usize, usize, i64)> = vec![
+        (0, 2, 100), // skewed forward: effective_ts = max(100, 200) = 200
+        (1, 0, 100), // skewed reverse: effective_ts = max(100, 200) = 200
+        (0, 3, 120), // clean both ways
+        (3, 4, 130), // clean both ways
+        (3, 5, 110), // skewed forward: effective_ts = max(110, 300) = 300
+    ];
+
+    let mut edge_key_meta = temporal_sortkey_meta();
+    {
+        let ts = edge_key_meta.timestamp.as_mut().unwrap();
+        ts.table = "copurchase".into();
+        ts.column = "at".into();
+        ts.encoding.step = 1;
+    }
+    let mut prod_key_meta = temporal_sortkey_meta();
+    {
+        let ts = prod_key_meta.timestamp.as_mut().unwrap();
+        ts.table = "Product".into();
+        ts.column = "created_at".into();
+        ts.encoding.step = 1;
+    }
+    let edge_enc = SortKeyEncoder::new(&edge_key_meta);
+    let prod_enc = SortKeyEncoder::new(&prod_key_meta);
+
+    let (prod_ctx, prod_rows) = make_ts_rows("created_at", &prod_times);
+    let link_times: Vec<i64> = link_rows.iter().map(|r| r.2).collect();
+    let (link_ctx, link_row_bytes) = make_ts_rows("at", &link_times);
+    let prod_row_slices: Vec<&[u8]> = prod_rows.iter().map(Vec::as_slice).collect();
+    let link_row_slices: Vec<&[u8]> = link_row_bytes.iter().map(Vec::as_slice).collect();
+
+    // 1) 2-step link-table baseline engine.
+    let mut prod_two_step = vec![vec![Vec::new(), Vec::new()]; 64];
+    let mut cp_two_step = vec![vec![Vec::new(), Vec::new()]; link_rows.len()];
+    for (link_id, &(src, dst, at)) in link_rows.iter().enumerate() {
+        let ek = edge_enc.encode_upper(at);
+        prod_two_step[src][0].push((link_id as u8, ek));
+        prod_two_step[dst][1].push((link_id as u8, ek));
+        cp_two_step[link_id][0].push((src as u8, prod_enc.encode_upper(prod_times[src])));
+        cp_two_step[link_id][1].push((dst as u8, prod_enc.encode_upper(prod_times[dst])));
+    }
+    for node_rels in &mut prod_two_step {
+        for rel in node_rels {
+            rel.sort_by_key(|&(_, k)| k);
+        }
+    }
+    let dir_p2 = TempDir::new().unwrap();
+    let dir_c2 = TempDir::new().unwrap();
+    let reader_p2 = write_multi_rel_shard(
+        dir_p2.path(),
+        &prod_two_step,
+        &[Some(16), Some(16)],
+        &prod_row_slices,
+        true,
+    );
+    let reader_c2 = write_multi_rel_shard(
+        dir_c2.path(),
+        &cp_two_step,
+        &[Some(16), Some(16)],
+        &link_row_slices,
+        true,
+    );
+    let mut engine_two_step = DiskGraphEngine::new(
+        [
+            (
+                "Product".into(),
+                vec![ShardHandle {
+                    reader: Arc::new(reader_p2),
+                    min_id: 0,
+                    max_id: 63,
+                }],
+            ),
+            (
+                "copurchase".into(),
+                vec![ShardHandle {
+                    reader: Arc::new(reader_c2),
+                    min_id: 0,
+                    max_id: (link_rows.len() - 1) as u64,
+                }],
+            ),
+        ]
+        .into(),
+        [
+            (0, ("cp_src_rev".into(), "Product".into(), "copurchase".into())),
+            (1, ("cp_dst_rev".into(), "Product".into(), "copurchase".into())),
+            (2, ("cp_src".into(), "copurchase".into(), "Product".into())),
+            (3, ("cp_dst".into(), "copurchase".into(), "Product".into())),
+        ]
+        .into(),
+        HashMap::from([
+            (0, SortKeyDecoder::new(&edge_key_meta)),
+            (1, SortKeyDecoder::new(&edge_key_meta)),
+            (2, SortKeyDecoder::new(&prod_key_meta)),
+            (3, SortKeyDecoder::new(&prod_key_meta)),
+        ]),
+        HashMap::from([
+            (
+                "copurchase".into(),
+                RowPackDecoder::new(link_ctx).unwrap().with_clock(Nanoseconds),
+            ),
+            (
+                "Product".into(),
+                RowPackDecoder::new(prod_ctx.clone())
+                    .unwrap()
+                    .with_clock(Nanoseconds),
+            ),
+        ]),
+        None,
+        Nanoseconds,
+        Some(17),
+        Some(1),
+    );
+    engine_two_step.walk_sort_keys = vec![
+        Some(edge_key_meta.clone()),
+        Some(edge_key_meta.clone()),
+        Some(prod_key_meta.clone()),
+        Some(prod_key_meta.clone()),
+    ];
+
+    // 2) 1-step covered EdgeTableSpec engine: encodes per-direction max(edge.at, dest.create_time).
+    let mut prod_one_step = vec![vec![Vec::new(), Vec::new()]; 64];
+    for &(src, dst, at) in &link_rows {
+        let fwd_ts = at.max(prod_times[dst]);
+        let rev_ts = at.max(prod_times[src]);
+        prod_one_step[src][0].push((dst as u8, edge_enc.encode_upper(fwd_ts)));
+        prod_one_step[dst][1].push((src as u8, edge_enc.encode_upper(rev_ts)));
+    }
+    for node_rels in &mut prod_one_step {
+        for rel in node_rels {
+            rel.sort_by_key(|&(_, k)| k);
+        }
+    }
+    let dir_p1 = TempDir::new().unwrap();
+    let _ = write_multi_rel_shard(
+        dir_p1.path(),
+        &prod_one_step,
+        &[Some(16), Some(16)],
+        &prod_row_slices,
+        true,
+    );
+    let one_step_layouts = Arc::new(vec![
+        RelationLayout {
+            relation_id: 0,
+            dst_bits: 8,
+            dest_sort_key_bits: Some(16),
+            entry_bytes: 3,
+            dst_mask: 0xFF,
+            dest_sort_key_mask: Some(0xFFFF),
+        },
+        RelationLayout {
+            relation_id: 1,
+            dst_bits: 8,
+            dest_sort_key_bits: Some(16),
+            entry_bytes: 3,
+            dst_mask: 0xFF,
+            dest_sort_key_mask: Some(0xFFFF),
+        },
+    ]);
+    let reader_p1 = ShardReader::open(dir_p1.path(), one_step_layouts, true).unwrap();
+    let mut engine_one_step = DiskGraphEngine::new(
+        [(
+            "Product".into(),
+            vec![ShardHandle {
+                reader: Arc::new(reader_p1),
+                min_id: 0,
+                max_id: 63,
+            }],
+        )]
+        .into(),
+        [
+            (
+                0,
+                (
+                    "edge_copurchase_src_to_dst".into(),
+                    "Product".into(),
+                    "Product".into(),
+                ),
+            ),
+            (
+                1,
+                (
+                    "edge_copurchase_dst_to_src".into(),
+                    "Product".into(),
+                    "Product".into(),
+                ),
+            ),
+        ]
+        .into(),
+        [
+            (0, SortKeyDecoder::new(&edge_key_meta)),
+            (1, SortKeyDecoder::new(&edge_key_meta)),
+        ]
+        .into(),
+        HashMap::from([(
+            "Product".into(),
+            RowPackDecoder::new(prod_ctx).unwrap().with_clock(Nanoseconds),
+        )]),
+        Some([(0, 1), (1, 0)].into()),
+        Nanoseconds,
+        Some(17),
+        Some(1),
+    );
+    engine_one_step.walk_sort_keys =
+        vec![Some(edge_key_meta.clone()), Some(edge_key_meta.clone())];
+    engine_one_step.node_create_time_cols = vec![Some("created_at".into())];
+
+    let seeds = vec![0, 0, 0];
+    let cutoffs = vec![150, 250, 350];
+
+    let run = |engine: &DiskGraphEngine,
+               paths: Vec<Vec<String>>,
+               product_clock: &str| {
+        let mut req = make_sampling_request(vec![], vec![]);
+        req.seed_nodes = [("Product".into(), seeds.clone())].into();
+        req.seed_timestamps = Some([("Product".into(), cutoffs.clone())].into());
+        req.flags.fused_feature_fetching = false;
+        req.plan.layers = vec![LayerSpec {
+            walks: vec![WalkSpec {
+                name: "cp".into(),
+                paths,
+                keep: [("Product".into(), 8)].into(),
+                restart: 0.35,
+                budget: 256,
+                clocks: HashMap::from([
+                    ("copurchase".to_string(), "at".to_string()),
+                    ("Product".to_string(), product_clock.to_string()),
+                ]),
+            }],
+            default_fanout: None,
+            fanouts: HashMap::new(),
+        }];
+        let mut state = SamplingState::new();
+        let mut output = InMemoryOutput::new();
+        engine.sample(&req, &mut state, &mut output).unwrap();
+        let prod_type_id = engine.node_type_to_id["Product"];
+        let nodes = &state.type_states[&prod_type_id].nodes;
+        let mut records = Vec::new();
+        if let Some((_, edges)) = output.walk_edges.0.first() {
+            for i in 0..edges.destination.len() {
+                let dst_row = nodes[edges.destination[i] as usize];
+                records.push((
+                    dst_row.seed_index,
+                    edges.rank[i],
+                    dst_row.global_id,
+                    edges.score[i].to_bits(),
+                ));
+            }
+        }
+        records.sort();
+        (records, state.stats.walk_dest_clock_reads)
+    };
+
+    let (hits_two, _) = run(
+        &engine_two_step,
+        vec![
+            vec!["cp_src_rev".into(), "cp_dst".into()],
+            vec!["cp_dst_rev".into(), "cp_src".into()],
+        ],
+        "created_at",
+    );
+    let one_paths = vec![
+        vec!["edge_copurchase_src_to_dst".into()],
+        vec!["edge_copurchase_dst_to_src".into()],
+    ];
+
+    // A) Covered fast path: bit-exact parity, 0 walk_visible(dest) reads, and zero
+    //    walk_clock_cache allocation!
+    let (hits_covered, reads_covered) = run(&engine_one_step, one_paths.clone(), "created_at");
+    assert!(!hits_covered.is_empty());
+    assert_eq!(hits_covered, hits_two);
+    assert_eq!(
+        reads_covered, 0,
+        "covered edge sort-key fast path must perform 0 walk_visible(dest) reads"
+    );
+    assert!(
+        engine_one_step.walk_clock_cache.read().is_empty(),
+        "covered fast path must not allocate walk_clock_cache entries"
+    );
+    // anchor=150 (seed 0): P3/P4 visible, P1/P2/P5 hidden
+    assert!(hits_covered.iter().any(|&(s, _, id, _)| s == 0 && id == 3));
+    assert!(!hits_covered.iter().any(|&(s, _, id, _)| s == 0 && id == 1));
+    assert!(!hits_covered.iter().any(|&(s, _, id, _)| s == 0 && id == 2));
+    assert!(!hits_covered.iter().any(|&(s, _, id, _)| s == 0 && id == 5));
+    // anchor=250 (seed 1): P1 & P2 visible, P5 hidden
+    assert!(hits_covered.iter().any(|&(s, _, id, _)| s == 1 && id == 1));
+    assert!(hits_covered.iter().any(|&(s, _, id, _)| s == 1 && id == 2));
+    assert!(!hits_covered.iter().any(|&(s, _, id, _)| s == 1 && id == 5));
+    // anchor=350 (seed 2): P5 visible
+    assert!(hits_covered.iter().any(|&(s, _, id, _)| s == 2 && id == 5));
+
+    // B) Mismatched walk clock column name must NOT skip walk_visible(dest):
+    engine_one_step.walk_clock_cache.write().clear();
+    engine_one_step.node_create_time_cols = vec![Some("other_col".into())];
+    let (hits_mismatch, reads_mismatch) = run(&engine_one_step, one_paths, "created_at");
+    assert_eq!(hits_mismatch, hits_two);
+    assert!(
+        reads_mismatch > 0,
+        "mismatched node create_time column must fall back to walk_visible(dest)"
+    );
+
+    // Unused import guard for FEATURE_OFFSETS_FILENAME (kept consistent with sibling test).
+    let _ = FEATURE_OFFSETS_FILENAME;
 }

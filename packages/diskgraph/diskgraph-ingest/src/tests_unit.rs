@@ -988,3 +988,152 @@ fn indexed_time_range_accepts_production_encoded_in_window_rows() {
         }
     }
 }
+
+#[test]
+fn extend_timestamp_encoding_covers_endpoint_bounds_without_clipping() {
+    use crate::{
+        encode_timestamp_value, extend_timestamp_encoding_for_bounds, TimestampEncodingKind,
+        TimestampEncodingSpec,
+    };
+    use diskgraph_core::indexed_time_range::IndexedTimeRange;
+    use diskgraph_core::metadata::{
+        EdgeSortKeyMetadata, EdgeSortKeyTimestampEncoding, EdgeSortKeyTimestampKind,
+        EdgeSortKeyTimestampMetadata,
+    };
+
+    // Case 1: Int8 with anchor=0, step=1 has ceiling 127. When edge.at <= 100
+    // but dst.create_time = 200, shifting the anchor keeps Int8 unclipped.
+    let mut enc = TimestampEncodingSpec {
+        kind: TimestampEncodingKind::Int8,
+        anchor: 0,
+        step: 1,
+    };
+    assert!(extend_timestamp_encoding_for_bounds(&mut enc, 0, 0, 200));
+    assert_eq!(enc.kind, TimestampEncodingKind::Int8);
+    assert_ne!(
+        encode_timestamp_value(Some(150), &enc),
+        encode_timestamp_value(Some(200), &enc),
+        "shifted Int8 must distinguish 150 from 200 without clipping"
+    );
+
+    // Case 2: dst.create_time = 500 exceeds Int8 span (255 buckets), so encoding
+    // widens to Int16 and preserves distinction between anchor=300 and dst.create_time=500.
+    let mut enc_wide = TimestampEncodingSpec {
+        kind: TimestampEncodingKind::Int8,
+        anchor: 0,
+        step: 1,
+    };
+    assert!(extend_timestamp_encoding_for_bounds(
+        &mut enc_wide,
+        0,
+        0,
+        500
+    ));
+    assert_eq!(enc_wide.kind, TimestampEncodingKind::Int16);
+    let meta = EdgeSortKeyMetadata {
+        width_bits: 16,
+        timestamp: Some(EdgeSortKeyTimestampMetadata {
+            table: "Click".into(),
+            column: "at".into(),
+            encoding: EdgeSortKeyTimestampEncoding {
+                kind: EdgeSortKeyTimestampKind::Int16,
+                anchor: enc_wide.anchor,
+                step: enc_wide.step,
+            },
+        }),
+        weight: None,
+    };
+    let filter = IndexedTimeRange::matching(Some(&meta), "Click", "at").unwrap();
+    let clamped_key = encode_timestamp_value(Some(500), &enc_wide);
+    assert!(
+        !filter.may_overlap(clamped_key, None, Some(300)),
+        "clamped key for 500 must be hidden at anchor=300"
+    );
+    assert!(
+        filter.may_overlap(clamped_key, None, Some(550)),
+        "clamped key for 500 must be visible at anchor=550"
+    );
+
+    // Case 3: With 32-bit weight, total width stays <= 64 bits (widens up to Int32).
+    let mut enc_weighted = TimestampEncodingSpec {
+        kind: TimestampEncodingKind::Int16,
+        anchor: 0,
+        step: 1,
+    };
+    assert!(extend_timestamp_encoding_for_bounds(
+        &mut enc_weighted,
+        32,
+        0,
+        1_000_000
+    ));
+    assert_eq!(enc_weighted.kind, TimestampEncodingKind::Int32);
+}
+
+#[test]
+fn covered_dest_clock_lookup_clamps_and_drops_null_clocks() {
+    use super::{
+        encode_timestamp_value, CoveredDestClockLookup, ResolvedSortKey, SortKeyComponentStore,
+        SortKeyLookup, TimestampEncodingKind, TimestampEncodingSpec, RAW_TIMESTAMP_NULL,
+    };
+    use memmap2::MmapOptions;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    let make_raw_ts_store = |values: &[i64], is_edge: bool| -> SortKeyComponentStore {
+        let mut f = NamedTempFile::new().unwrap();
+        for &v in values {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
+        f.flush().unwrap();
+        let mmap = unsafe { MmapOptions::new().map(f.as_file()).unwrap() };
+        SortKeyComponentStore {
+            width_bytes: 8,
+            data: mmap,
+            is_edge,
+        }
+    };
+
+    let enc = TimestampEncodingSpec {
+        kind: TimestampEncodingKind::Int16,
+        anchor: 0,
+        step: 1,
+    };
+    // Edge rows: 0 -> clean (edge 200 >= dest 100), 1 -> skewed (edge 100 < dest 200),
+    //            2 -> null dest clock, 3 -> null edge clock.
+    let edge_store = make_raw_ts_store(&[200, 100, 100, RAW_TIMESTAMP_NULL], true);
+    let dest_store = make_raw_ts_store(&[100, 200, RAW_TIMESTAMP_NULL, 100], false);
+
+    let lookup = SortKeyLookup {
+        weight_bits: 0,
+        timestamp: None,
+        covered_clock: Some(CoveredDestClockLookup {
+            edge_shards: vec![edge_store],
+            dest_shards: Arc::new(vec![dest_store]),
+            encoding: enc.clone(),
+        }),
+        weight: None,
+    };
+
+    match lookup.resolve_sort_key(0, 0, 0, 0).unwrap() {
+        ResolvedSortKey::Key { key, clamped } => {
+            assert!(!clamped);
+            assert_eq!(key, encode_timestamp_value(Some(200), &enc));
+        }
+        ResolvedSortKey::DropNullClock => panic!("expected clean key"),
+    }
+    match lookup.resolve_sort_key(0, 1, 0, 1).unwrap() {
+        ResolvedSortKey::Key { key, clamped } => {
+            assert!(clamped);
+            assert_eq!(key, encode_timestamp_value(Some(200), &enc));
+        }
+        ResolvedSortKey::DropNullClock => panic!("expected clamped key"),
+    }
+    assert!(matches!(
+        lookup.resolve_sort_key(0, 2, 0, 2).unwrap(),
+        ResolvedSortKey::DropNullClock
+    ));
+    assert!(matches!(
+        lookup.resolve_sort_key(0, 3, 0, 3).unwrap(),
+        ResolvedSortKey::DropNullClock
+    ));
+}

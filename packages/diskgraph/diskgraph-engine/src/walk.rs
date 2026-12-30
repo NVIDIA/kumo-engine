@@ -19,6 +19,7 @@ struct WalkResult {
     hits: Vec<(Node, f32, u32)>,
     pushes: u64,
     decoded: u64,
+    dest_clock_reads: u64,
 }
 
 type Node = (usize, u64);
@@ -29,6 +30,7 @@ struct Step {
     edge_time_range: Option<IndexedTimeRange>,
     dest_time_range: Option<IndexedTimeRange>,
     edge_clock_required: bool,
+    sort_key_covers_dest_clock: bool,
 }
 
 pub(super) struct CompiledWalk {
@@ -106,30 +108,6 @@ impl CompiledWalk {
                 has_edge_clock = true;
             }
         }
-        let mut clock_caches = HashMap::with_capacity(clocks.len());
-        if !clocks.is_empty() {
-            let mut guard = engine.walk_clock_cache.write();
-            for (&id, &col_idx) in &clocks {
-                let cache = guard
-                    .entry((id, col_idx))
-                    .or_insert_with(|| {
-                        let shards = engine.readers[id]
-                            .iter()
-                            .map(|shard| {
-                                let count = shard.reader.header().nodes as usize;
-                                if count <= MAX_CACHED_CLOCK_NODES_PER_SHARD {
-                                    (0..count).map(|_| AtomicI64::new(WALK_CLOCK_UNSET)).collect()
-                                } else {
-                                    Vec::new()
-                                }
-                            })
-                            .collect();
-                        Arc::new(shards)
-                    })
-                    .clone();
-                clock_caches.insert(id, cache);
-            }
-        }
         let mut paths = HashMap::<usize, Vec<Vec<Step>>>::new();
         for path in &spec.paths {
             if !(1..=2).contains(&path.len()) {
@@ -174,6 +152,15 @@ impl CompiledWalk {
                             None
                         }
                     });
+                let sort_key_covers_dest_clock = edge_time_range.is_some()
+                    && match spec.clocks.get(table) {
+                        None => true,
+                        Some(clock) => engine
+                            .node_create_time_cols
+                            .get(destination)
+                            .and_then(Option::as_deref)
+                            .is_some_and(|ct| ct == clock),
+                    };
                 let local_rel = engine.local_to_merged_rel[src]
                     .iter()
                     .position(|&v| usize::from(v) == id)
@@ -186,9 +173,55 @@ impl CompiledWalk {
                     edge_time_range,
                     dest_time_range,
                     edge_clock_required,
+                    sort_key_covers_dest_clock,
                 });
             }
             paths.entry(origin).or_default().push(steps);
+        }
+        // Only allocate per-node clock caches for tables that may invoke
+        // `walk_visible(dest)` during traversal. Tables checked solely for
+        // `start` in `walk_hits` read their single origin row directly.
+        let mut clock_caches = HashMap::new();
+        if !clocks.is_empty() {
+            let mut needs_cache: Vec<(usize, usize)> = Vec::new();
+            for path_list in paths.values() {
+                for steps in path_list {
+                    for step in steps {
+                        if !step.sort_key_covers_dest_clock {
+                            if let Some(&col_idx) = clocks.get(&step.destination) {
+                                if !needs_cache.iter().any(|&(id, _)| id == step.destination) {
+                                    needs_cache.push((step.destination, col_idx));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !needs_cache.is_empty() {
+                let mut guard = engine.walk_clock_cache.write();
+                for (id, col_idx) in needs_cache {
+                    let cache = guard
+                        .entry((id, col_idx))
+                        .or_insert_with(|| {
+                            let shards = engine.readers[id]
+                                .iter()
+                                .map(|shard| {
+                                    let count = shard.reader.header().nodes as usize;
+                                    if count <= MAX_CACHED_CLOCK_NODES_PER_SHARD {
+                                        (0..count)
+                                            .map(|_| AtomicI64::new(WALK_CLOCK_UNSET))
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    }
+                                })
+                                .collect();
+                            Arc::new(shards)
+                        })
+                        .clone();
+                    clock_caches.insert(id, cache);
+                }
+            }
         }
         let mut keep = BTreeMap::new();
         for (table, &k) in &spec.keep {
@@ -380,6 +413,7 @@ impl DiskGraphEngine {
         walk: &CompiledWalk,
         anchor: Option<i64>,
         scratch: &mut RowPackDecodeScratch,
+        feature_reads: Option<&mut u64>,
     ) -> Result<bool> {
         let Some(&column) = walk.clocks.get(&node.0) else {
             return Ok(true);
@@ -398,6 +432,9 @@ impl DiskGraphEngine {
             if cached != WALK_CLOCK_UNSET {
                 return Ok(cached != WALK_CLOCK_NULL && cached <= anchor);
             }
+        }
+        if let Some(counter) = feature_reads {
+            *counter += 1;
         }
         let row = reader
             .features_for_node(local_id)
@@ -446,6 +483,7 @@ impl DiskGraphEngine {
         cutoff: Option<&NodeCutoff<'_>>,
         scratch: &mut RowPackDecodeScratch,
         decoded: &mut u64,
+        dest_clock_reads: &mut u64,
         found: &mut impl FnMut(Node) -> bool,
     ) -> Result<bool> {
         let step = &path[0];
@@ -517,13 +555,21 @@ impl DiskGraphEngine {
                     }
                     // A non-sentinel upper bucket endpoint at or before the
                     // anchor proves destination visibility, including for a coarse index.
-                    let dest_indexed_visible = step
-                        .dest_time_range
-                        .as_ref()
-                        .and_then(|r| unclipped_bucket_end(r.decoder(), key))
-                        .zip(anchor)
-                        .is_some_and(|(end, at)| end <= at);
-                    if !dest_indexed_visible && !self.walk_visible(dest, walk, anchor, scratch)? {
+                    // When `sort_key_covers_dest_clock` is true, ingest encoded
+                    // `max(edge.at, dest.create_time)` into the edge sort key (and dropped
+                    // edges with NULL dest.create_time), so passing `edge_visible` above
+                    // already proves destination visibility without reading `features.bin`.
+                    let dest_indexed_visible = (step.sort_key_covers_dest_clock
+                        && anchor.is_some())
+                        || step
+                            .dest_time_range
+                            .as_ref()
+                            .and_then(|r| unclipped_bucket_end(r.decoder(), key))
+                            .zip(anchor)
+                            .is_some_and(|(end, at)| end <= at);
+                    if !dest_indexed_visible
+                        && !self.walk_visible(dest, walk, anchor, scratch, Some(dest_clock_reads))?
+                    {
                         continue;
                     }
                     let more = if path.len() == 1 {
@@ -537,6 +583,7 @@ impl DiskGraphEngine {
                             cutoff,
                             scratch,
                             decoded,
+                            dest_clock_reads,
                             found,
                         )?
                     };
@@ -564,10 +611,11 @@ impl DiskGraphEngine {
                 "clocked walk needs a seed timestamp".into(),
             ));
         }
-        if !self.walk_visible(start, walk, anchor, scratch)? {
+        if !self.walk_visible(start, walk, anchor, scratch, None)? {
             return Ok(WalkResult::default());
         }
         let mut decoded = 0;
+        let mut dest_clock_reads = 0;
         let pushes = forward_push_into(
             work,
             start,
@@ -583,6 +631,7 @@ impl DiskGraphEngine {
                         cutoff,
                         scratch,
                         &mut decoded,
+                        &mut dest_clock_reads,
                         &mut |x| {
                             values.push(x);
                             values.len() < limit
@@ -623,6 +672,7 @@ impl DiskGraphEngine {
             hits,
             pushes,
             decoded,
+            dest_clock_reads,
         })
     }
 
@@ -667,6 +717,7 @@ impl DiskGraphEngine {
         for ((source, origin, walk), result) in jobs.into_iter().zip(batches) {
             state.stats.walk_pushes += result.pushes;
             state.stats.walk_decoded_entries += result.decoded;
+            state.stats.walk_dest_clock_reads += result.dest_clock_reads;
             state.stats.total_edges += result.hits.len() as u64;
             for ((table, id), score, rank) in result.hits {
                 let key = LookupKey {

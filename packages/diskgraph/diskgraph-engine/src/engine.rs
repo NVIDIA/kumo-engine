@@ -427,6 +427,8 @@ pub struct DiskGraphEngine {
     /// Sort key decoders for each relation.
     pub decoders: Vec<Option<SortKeyDecoder>>,
     pub(crate) walk_sort_keys: Vec<Option<diskgraph_core::metadata::EdgeSortKeyMetadata>>,
+    /// Per-node-type `create_time_col` from `NodeTypeMetadata`, indexed by node type ID.
+    pub(crate) node_create_time_cols: Vec<Option<String>>,
     /// Node feature decoders for each type.
     pub node_decoders: Vec<Option<Arc<RowPackDecoder>>>,
     /// Precomputed Arrow schemas for each node type.
@@ -473,9 +475,11 @@ pub struct DiskGraphEngine {
     /// Lazy per-`(node_type_id, column_idx)` memoized node clocks (`[shard_idx][local_id]`)
     /// for walks whose edge sort key carries an edge-table clock rather than the destination
     /// node's clock.
-    pub(crate) walk_clock_cache:
-        parking_lot::RwLock<HashMap<(usize, usize), Arc<Vec<Vec<std::sync::atomic::AtomicI64>>>>>,
+    pub(crate) walk_clock_cache: parking_lot::RwLock<WalkClockCacheMap>,
 }
+
+pub(crate) type WalkClockShardCache = Arc<Vec<Vec<std::sync::atomic::AtomicI64>>>;
+pub(crate) type WalkClockCacheMap = HashMap<(usize, usize), WalkClockShardCache>;
 
 const NEW_NODE: u32 = u32::MAX;
 const PENDING: u32 = 1 << 31;
@@ -599,6 +603,15 @@ impl DiskGraphEngine {
             num_threads,
         );
         engine.walk_sort_keys = merged.iter().map(|r| r.dest_sort_key.clone()).collect();
+        engine.node_create_time_cols = engine
+            .id_to_node_type
+            .iter()
+            .map(|name| {
+                reader
+                    .table(name)
+                    .and_then(|table| table.create_time_col().map(str::to_string))
+            })
+            .collect();
         Ok(engine)
     }
 
@@ -746,6 +759,22 @@ impl DiskGraphEngine {
         );
         engine.walk_sort_keys = metadata.edge_relations.iter()
             .map(|r| r.dest_sort_key.clone())
+            .collect();
+        let create_time_by_table: HashMap<&str, Option<&str>> = metadata
+            .node_types
+            .iter()
+            .map(|node_type| (node_type.name.as_str(), node_type.create_time_col.as_deref()))
+            .collect();
+        engine.node_create_time_cols = engine
+            .id_to_node_type
+            .iter()
+            .map(|name| {
+                create_time_by_table
+                    .get(name.as_str())
+                    .copied()
+                    .flatten()
+                    .map(str::to_string)
+            })
             .collect();
         Ok(engine)
     }
@@ -903,6 +932,7 @@ impl DiskGraphEngine {
             random_seed,
             thread_pool,
             walk_sort_keys: Vec::new(),
+            node_create_time_cols: Vec::new(),
             legacy_recording: false,
             parallel_commit_min_edges: 1 << 15,
             walk_clock_cache: parking_lot::RwLock::new(HashMap::new()),

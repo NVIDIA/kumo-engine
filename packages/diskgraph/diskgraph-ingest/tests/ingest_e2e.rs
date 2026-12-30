@@ -4395,3 +4395,421 @@ fn ingest_survives_empty_shards() -> Result<()> {
 
     Ok(())
 }
+
+/// End-to-end Option B verification:
+/// Ingests both a 2-step link table (`Product` + `Copurchase` node table) and a
+/// 1-step `EdgeTableSpec` (`Product` + `Copurchase` edge table), loads both via
+/// `DiskGraphEngine::load`, and verifies:
+///   1. Clean case (`edge.at >= endpoint.create_time`): `edge_endpoint_clock_clamped`
+///      is empty, bit-exact `WalkSample` parity, and `walk_dest_clock_reads == 0`.
+///   2. Skewed/backdated case (`C.at = 100, P2.created_at = 200`, reverse skew, plus
+///      `P3.created_at = 500 > max(edge.at) = 120` with tight `bitwidth: 8` initial config):
+///      clamped counts recorded per direction, upper-bound encoding extended without
+///      clipping, `P2` hidden at `anchor = 150` and visible at `anchor = 250`,
+///      `P3` hidden at `anchor = 300` and visible at `anchor = 550`, bit-exact parity
+///      with 2-step baseline, and `walk_dest_clock_reads == 0`.
+///   3. NULL endpoint `create_time`: edges incident to `P_null` dropped/hidden without
+///      misaligning subsequent edge rows, bit-exact parity with 2-step baseline.
+#[test]
+fn ingest_edge_table_sort_key_covers_dest_clock_e2e() -> Result<()> {
+    use diskgraph_core::dataset::DatasetId;
+    use diskgraph_core::sampling::{
+        BatchSamplingRequest, LayerSpec, SamplingFlags, SamplingPlan, WalkSpec,
+    };
+    use diskgraph_core::time::TimeUnit;
+    use diskgraph_engine::engine::DiskGraphEngine;
+    use diskgraph_engine::output::InMemoryOutput;
+    use diskgraph_engine::state::SamplingState;
+    use std::collections::HashMap;
+
+    type WalkRecord = (u32, i64, i64, u32);
+    let run_walk = |index_dir: &Path,
+                    seed_pks: &[i64],
+                    cutoffs_sec: &[i64],
+                    paths: Vec<Vec<String>>|
+     -> Result<(Vec<WalkRecord>, u64)> {
+        let reader = GraphIndexReader::open(&index_dir.join("index_metadata.json"), index_dir)?;
+        let prod_table = reader.table("Product").unwrap();
+        let mut pk_to_gid: HashMap<i64, u64> = HashMap::new();
+        let mut gid_to_pk: HashMap<u64, i64> = HashMap::new();
+        for pk in [0i64, 1, 2, 3, 4, 99] {
+            if let Some(gid) = prod_table.node_id_from_pk(&Key::Int(pk as u64))? {
+                pk_to_gid.insert(pk, gid);
+                gid_to_pk.insert(gid, pk);
+            }
+        }
+        let seeds: Vec<u64> = seed_pks.iter().map(|pk| pk_to_gid[pk]).collect();
+        let engine = DiskGraphEngine::load(index_dir, Some(17), Some(1))?;
+        let req = BatchSamplingRequest {
+            dataset_id: DatasetId::nil(),
+            seed_nodes: HashMap::from([("Product".to_string(), seeds)]),
+            seed_timestamps: Some(HashMap::from([("Product".to_string(), cutoffs_sec.to_vec())])),
+            seed_timestamp_unit: TimeUnit::Seconds,
+            plan: SamplingPlan {
+                layers: vec![LayerSpec {
+                    walks: vec![WalkSpec {
+                        name: "cp".into(),
+                        paths,
+                        keep: HashMap::from([("Product".to_string(), 8)]),
+                        restart: 0.35,
+                        budget: 256,
+                        clocks: HashMap::from([
+                            ("Copurchase".to_string(), "at".to_string()),
+                            ("Product".to_string(), "created_at".to_string()),
+                        ]),
+                    }],
+                    default_fanout: None,
+                    fanouts: HashMap::new(),
+                }],
+            },
+            flags: SamplingFlags {
+                replace: false,
+                directed: true,
+                disjoint: true,
+                return_edge_id: false,
+                adaptive: false,
+                fused_feature_fetching: false,
+                swap_edge_direction: false,
+            },
+        };
+        let mut state = SamplingState::new();
+        let mut output = InMemoryOutput::new();
+        engine.sample(&req, &mut state, &mut output)?;
+        let prod_type_id = engine.node_type_to_id["Product"];
+        let nodes = &state.type_states[&prod_type_id].nodes;
+        let mut records = Vec::new();
+        if let Some((_, edges)) = output.walk_edges.0.first() {
+            for i in 0..edges.destination.len() {
+                let dst_row = nodes[edges.destination[i] as usize];
+                records.push((
+                    dst_row.seed_index,
+                    edges.rank[i],
+                    gid_to_pk[&dst_row.global_id],
+                    edges.score[i].to_bits(),
+                ));
+            }
+        }
+        records.sort();
+        Ok((records, state.stats.walk_dest_clock_reads))
+    };
+
+    let build_pair = |case_dir: &Path,
+                      prod_rows: &[(i64, Option<i64>)],
+                      edge_rows: &[(i64, i64, i64, i64)],
+                      bitwidth: u8|
+     -> Result<(std::path::PathBuf, std::path::PathBuf, diskgraph_core::metadata::DatasetMetadata, diskgraph_ingest::stats::IngestStats)> {
+        let input_dir = case_dir.join("input");
+        let prod_path = input_dir.join("product.parquet");
+        let cp_path = input_dir.join("copurchase.parquet");
+
+        write_parquet(
+            &prod_path,
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(
+                    "created_at",
+                    DataType::Timestamp(arrow_schema::TimeUnit::Second, None),
+                    true,
+                ),
+            ]),
+            vec![
+                Arc::new(Int64Array::from(
+                    prod_rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(TimestampSecondArray::from(
+                    prod_rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ],
+        )?;
+        write_parquet(
+            &cp_path,
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("src_id", DataType::Int64, false),
+                Field::new("dst_id", DataType::Int64, false),
+                Field::new(
+                    "at",
+                    DataType::Timestamp(arrow_schema::TimeUnit::Second, None),
+                    false,
+                ),
+            ]),
+            vec![
+                Arc::new(Int64Array::from(
+                    edge_rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(Int64Array::from(
+                    edge_rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(Int64Array::from(
+                    edge_rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(TimestampSecondArray::from(
+                    edge_rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ],
+        )?;
+
+        let out_two_step = case_dir.join("out_two_step");
+        let cfg_two_step = serde_json::json!({
+            "dataset_name": "two_step_baseline",
+            "num_shards": 1,
+            "tables": [
+                {
+                    "name": "Product",
+                    "source": {"type": "parquet", "paths": [prod_path.to_string_lossy()]},
+                    "primary_key": "id",
+                    "create_time": "created_at",
+                    "columns": [
+                        {"name": "id", "ingested_dtype": "int64"},
+                        {"name": "created_at", "ingested_dtype": "timestamp", "timestamp_unit": "seconds"}
+                    ]
+                },
+                {
+                    "name": "Copurchase",
+                    "source": {"type": "parquet", "paths": [cp_path.to_string_lossy()]},
+                    "primary_key": "id",
+                    "create_time": "at",
+                    "columns": [
+                        {"name": "id", "ingested_dtype": "int64"},
+                        {"name": "src_id", "ingested_dtype": "int64"},
+                        {"name": "dst_id", "ingested_dtype": "int64"},
+                        {"name": "at", "ingested_dtype": "timestamp", "timestamp_unit": "seconds"}
+                    ],
+                    "fkeys": [
+                        {"src_column": "src_id", "dst_table": "Product"},
+                        {"src_column": "dst_id", "dst_table": "Product"}
+                    ]
+                }
+            ]
+        });
+        let cfg_two_path = case_dir.join("cfg_two_step.json");
+        fs::write(&cfg_two_path, serde_json::to_vec_pretty(&cfg_two_step)?)?;
+        ingest(
+            &cfg_two_path,
+            out_two_step.to_str().unwrap(),
+            Dest::Local,
+            IngestOptions::default(),
+        )?;
+
+        let out_one_step = case_dir.join("out_one_step");
+        let cfg_one_step = serde_json::json!({
+            "dataset_name": "one_step_edge_table",
+            "num_shards": 1,
+            "tables": [
+                {
+                    "name": "Product",
+                    "source": {"type": "parquet", "paths": [prod_path.to_string_lossy()]},
+                    "primary_key": "id",
+                    "create_time": "created_at",
+                    "columns": [
+                        {"name": "id", "ingested_dtype": "int64"},
+                        {"name": "created_at", "ingested_dtype": "timestamp", "timestamp_unit": "seconds"}
+                    ]
+                },
+                {
+                    "name": "Copurchase",
+                    "source": {"type": "parquet", "paths": [cp_path.to_string_lossy()]},
+                    "create_time": "at",
+                    "edge_table": {
+                        "src_fk": {"edge_column": "src_id", "ref_table": "Product"},
+                        "dst_fk": {"edge_column": "dst_id", "ref_table": "Product"},
+                        "forward": {
+                            "time": {
+                                "table": "Copurchase",
+                                "column": "at",
+                                "bitwidth": bitwidth,
+                                "anchor_time": 0,
+                                "unit": "s"
+                            }
+                        },
+                        "reverse": {
+                            "time": {
+                                "table": "Copurchase",
+                                "column": "at",
+                                "bitwidth": bitwidth,
+                                "anchor_time": 0,
+                                "unit": "s"
+                            }
+                        }
+                    },
+                    "columns": [
+                        {"name": "id", "ingested_dtype": "int64"},
+                        {"name": "src_id", "ingested_dtype": "int64"},
+                        {"name": "dst_id", "ingested_dtype": "int64"},
+                        {"name": "at", "ingested_dtype": "timestamp", "timestamp_unit": "seconds"}
+                    ]
+                }
+            ]
+        });
+        let cfg_one_path = case_dir.join("cfg_one_step.json");
+        fs::write(&cfg_one_path, serde_json::to_vec_pretty(&cfg_one_step)?)?;
+        let (meta_one, stats_one) = ingest_with_stats(
+            &cfg_one_path,
+            out_one_step.to_str().unwrap(),
+            Dest::Local,
+            IngestOptions::default(),
+        )?;
+        Ok((out_two_step, out_one_step, meta_one, stats_one))
+    };
+
+    let two_step_paths = vec![
+        vec![
+            "Copurchase_src_id_to_Product_id_reverse".into(),
+            "Copurchase_dst_id_to_Product_id".into(),
+        ],
+        vec![
+            "Copurchase_dst_id_to_Product_id_reverse".into(),
+            "Copurchase_src_id_to_Product_id".into(),
+        ],
+    ];
+    let one_step_paths = vec![
+        vec!["edge_Copurchase_src_to_dst".into()],
+        vec!["edge_Copurchase_dst_to_src".into()],
+    ];
+
+    // -------------------------------------------------------------------------
+    // Case 1: Clean timestamps (edge.at >= endpoint.create_time)
+    // -------------------------------------------------------------------------
+    let dir_clean = tempdir()?;
+    let (two_clean, one_clean, _meta_clean, stats_clean) = build_pair(
+        dir_clean.path(),
+        &[
+            (0, Some(10)),
+            (1, Some(20)),
+            (2, Some(30)),
+            (3, Some(40)),
+        ],
+        &[
+            (0, 0, 1, 50),
+            (1, 1, 2, 60),
+            (2, 2, 3, 70),
+            (3, 0, 2, 80),
+        ],
+        16,
+    )?;
+    assert!(
+        stats_clean.edge_endpoint_clock_clamped.is_empty(),
+        "clean case should have 0 clamped edges, got {:?}",
+        stats_clean.edge_endpoint_clock_clamped
+    );
+    let (hits_two, _) = run_walk(
+        &two_clean,
+        &[0, 0, 1, 2],
+        &[55, 100, 65, 100],
+        two_step_paths.clone(),
+    )?;
+    let (hits_one, dest_reads_one) = run_walk(
+        &one_clean,
+        &[0, 0, 1, 2],
+        &[55, 100, 65, 100],
+        one_step_paths.clone(),
+    )?;
+    assert!(!hits_one.is_empty());
+    assert_eq!(hits_one, hits_two, "clean WalkSample must match 2-step bit-for-bit");
+    assert_eq!(
+        dest_reads_one, 0,
+        "covered 1-step walk must perform 0 walk_visible(dest) feature reads"
+    );
+
+    // -------------------------------------------------------------------------
+    // Case 2 & 3: Skewed/backdated edges + upper-bound encoding extension + NULL clock
+    // -------------------------------------------------------------------------
+    // P0: created_at=10
+    // P1: created_at=200 (backdated src for edge 1 -> 0 at 100 -> reverse clamped!)
+    // P2: created_at=200 (backdated dst for edge 0 -> 2 at 100 -> forward clamped!)
+    // P3: created_at=500 (> max(edge.at)=120 and > Int8 ceiling 127! Must widen!)
+    // P4: created_at=10  (valid node after NULL-clock edge row to verify row_idx alignment)
+    // P99: created_at=NULL (dropped; incident edges must be hidden)
+    let dir_skew = tempdir()?;
+    let (two_skew, one_skew, meta_skew, stats_skew) = build_pair(
+        dir_skew.path(),
+        &[
+            (0, Some(10)),
+            (1, Some(200)),
+            (2, Some(200)),
+            (3, Some(500)),
+            (4, Some(10)),
+            (99, None),
+        ],
+        &[
+            (0, 0, 2, 100),  // fwd clamped: max(100, 200)=200; rev clean: max(100, 10)=100
+            (1, 1, 0, 100),  // fwd clean: max(100, 10)=100;  rev clamped: max(100, 200)=200
+            (2, 0, 99, 100), // NULL dst endpoint
+            (3, 99, 0, 100), // NULL src endpoint
+            (4, 0, 3, 120),  // fwd clamped above Int8 ceiling: max(120, 500)=500
+            (5, 0, 4, 80),   // clean row AFTER null-endpoint rows (verifies alignment)
+        ],
+        8, // Intentionally narrow 8-bit initial config (ceiling=127) to verify auto-extension!
+    )?;
+    assert_eq!(
+        stats_skew
+            .edge_endpoint_clock_clamped
+            .get("edge_Copurchase_src_to_dst")
+            .copied(),
+        Some(2),
+        "expected 2 forward clamped edges (0->2 and 0->3)"
+    );
+    assert_eq!(
+        stats_skew
+            .edge_endpoint_clock_clamped
+            .get("edge_Copurchase_dst_to_src")
+            .copied(),
+        Some(1),
+        "expected 1 reverse clamped edge (0<-1)"
+    );
+    let fwd_rel = meta_skew
+        .edge_relations
+        .iter()
+        .find(|r| r.name == "edge_Copurchase_src_to_dst")
+        .unwrap();
+    assert!(
+        fwd_rel.dest_sort_key_bits.unwrap_or(0) >= 16,
+        "forward sort key should widen from 8 bits to cover dst.create_time=500 without clipping, got {:?}",
+        fwd_rel.dest_sort_key_bits
+    );
+
+    // Seed queries from P0 at anchors:
+    //   0: anchor=150 -> P4 visible (at=80), P1/P2 HIDDEN (created_at=200), P3 HIDDEN (created_at=500), P99 HIDDEN
+    //   1: anchor=250 -> P1, P2, P4 VISIBLE; P3 still HIDDEN (500 > 250)
+    //   2: anchor=300 -> P3 STILL HIDDEN (proves 500 did NOT clip to 127!)
+    //   3: anchor=550 -> P1, P2, P3, P4 ALL VISIBLE
+    let skew_seeds = &[0, 0, 0, 0];
+    let skew_cutoffs = &[150, 250, 300, 550];
+    let (hits_two_skew, _) = run_walk(
+        &two_skew,
+        skew_seeds,
+        skew_cutoffs,
+        two_step_paths.clone(),
+    )?;
+    let (hits_one_skew, dest_reads_skew) = run_walk(
+        &one_skew,
+        skew_seeds,
+        skew_cutoffs,
+        one_step_paths,
+    )?;
+    assert_eq!(
+        hits_one_skew, hits_two_skew,
+        "skewed/backdated + NULL WalkSample must match 2-step baseline bit-for-bit"
+    );
+    assert_eq!(
+        dest_reads_skew, 0,
+        "covered 1-step walk must perform 0 walk_visible(dest) feature reads"
+    );
+    // Explicit visibility checks:
+    // seed 0 (anchor=150): P4 visible, P1/P2/P3/P99 hidden
+    assert!(hits_one_skew.iter().any(|&(s, _, pk, _)| s == 0 && pk == 4));
+    assert!(!hits_one_skew.iter().any(|&(s, _, pk, _)| s == 0 && pk == 1));
+    assert!(!hits_one_skew.iter().any(|&(s, _, pk, _)| s == 0 && pk == 2));
+    assert!(!hits_one_skew.iter().any(|&(s, _, pk, _)| s == 0 && pk == 3));
+    assert!(!hits_one_skew.iter().any(|&(_, _, pk, _)| pk == 99));
+    // seed 1 (anchor=250): P1 and P2 now visible, P3 still hidden
+    assert!(hits_one_skew.iter().any(|&(s, _, pk, _)| s == 1 && pk == 1));
+    assert!(hits_one_skew.iter().any(|&(s, _, pk, _)| s == 1 && pk == 2));
+    assert!(!hits_one_skew.iter().any(|&(s, _, pk, _)| s == 1 && pk == 3));
+    // seed 2 (anchor=300): P3 still hidden (unclipped!)
+    assert!(!hits_one_skew.iter().any(|&(s, _, pk, _)| s == 2 && pk == 3));
+    // seed 3 (anchor=550): P3 now visible
+    assert!(hits_one_skew.iter().any(|&(s, _, pk, _)| s == 3 && pk == 3));
+
+    Ok(())
+}
