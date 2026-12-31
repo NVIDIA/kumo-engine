@@ -45,3 +45,37 @@ def test_portable_dtype_and_stype_preserve_training_facing_behavior():
     # that prefix, and it strips an optional one either way.
     assert str(Stype.timestamp) == "timestamp"
     assert Dtype.floatlist.title_case() == "FloatList"
+
+
+def test_pyarrow_fixed_size_and_large_lists_infer_dtype_and_stype():
+    import pyarrow as pa
+    from kumo_core.stype_inference import infer_stype_from_dtype
+    from kumo_core.types.conversions import (
+        pyarrow_to_dtype,
+        unsupported_pyarrow_composite,
+    )
+
+    for arrow_type in (
+        pa.list_(pa.float16()),
+        pa.large_list(pa.float16()),
+        pa.list_(pa.float16(), 4),
+        pa.list_(pa.float32(), 4),
+        pa.list_(pa.float64(), 4),
+        pa.large_list(pa.float32()),
+        pa.large_list(pa.float64()),
+    ):
+        dtype = pyarrow_to_dtype(arrow_type)
+        assert dtype is Dtype.floatlist
+        assert infer_stype_from_dtype(dtype) is Stype.sequence
+        assert not unsupported_pyarrow_composite(arrow_type)
+
+    assert pyarrow_to_dtype(pa.list_(pa.int64(), 3)) is Dtype.intlist
+    assert pyarrow_to_dtype(pa.large_list(pa.int32())) is Dtype.intlist
+    assert pyarrow_to_dtype(pa.list_(pa.string(), 2)) is Dtype.stringlist
+    assert pyarrow_to_dtype(pa.large_list(pa.large_string())) is Dtype.stringlist
+    assert not unsupported_pyarrow_composite(pa.list_(pa.int64(), 3))
+    assert not unsupported_pyarrow_composite(pa.list_(pa.string(), 2))
+
+    nested_struct = pa.struct([("a", pa.int64())])
+    assert unsupported_pyarrow_composite(pa.list_(nested_struct, 2))
+    assert unsupported_pyarrow_composite(pa.large_list(nested_struct))

@@ -3076,6 +3076,12 @@ impl<'p> RowAccess<'p> {
                 offsets[self.row + 1] as usize,
                 list.values(),
             )
+        } else if let Some(list) =
+            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
+        {
+            let start = list.value_offset_at(self.row) as usize;
+            let end = start + list.value_length() as usize;
+            (start, end, list.values())
         } else {
             return Err(anyhow!("list cast"));
         };
@@ -3180,6 +3186,12 @@ impl<'p> RowAccess<'p> {
                 offsets[self.row + 1] as usize,
                 list.values(),
             )
+        } else if let Some(list) =
+            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
+        {
+            let start = list.value_offset_at(self.row) as usize;
+            let end = start + list.value_length() as usize;
+            (start, end, list.values())
         } else {
             return Err(anyhow!("list cast"));
         };
@@ -3284,6 +3296,12 @@ impl<'p> RowAccess<'p> {
                 offsets[self.row + 1] as usize,
                 list.values(),
             )
+        } else if let Some(list) =
+            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
+        {
+            let start = list.value_offset_at(self.row) as usize;
+            let end = start + list.value_length() as usize;
+            (start, end, list.values())
         } else {
             return Err(anyhow!(
                 "ingest type mismatch: column={} row={} declared=Int*Array \
@@ -3398,6 +3416,12 @@ impl<'p> RowAccess<'p> {
                 offsets[self.row + 1] as usize,
                 list.values(),
             )
+        } else if let Some(list) =
+            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
+        {
+            let start = list.value_offset_at(self.row) as usize;
+            let end = start + list.value_length() as usize;
+            (start, end, list.values())
         } else if let Some(delim) = multicat_delim.as_deref() {
             return Ok(self
                 .with_string(idx, |text| Ok(split_multicat_string(text, delim)))?
@@ -3488,6 +3512,12 @@ impl<'p> RowAccess<'p> {
                 offsets[self.row + 1] as usize,
                 list.values(),
             )
+        } else if let Some(list) =
+            array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
+        {
+            let start = list.value_offset_at(self.row) as usize;
+            let end = start + list.value_length() as usize;
+            (start, end, list.values())
         } else {
             return Err(anyhow!("list cast"));
         };

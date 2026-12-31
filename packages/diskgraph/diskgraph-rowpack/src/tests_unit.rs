@@ -2568,3 +2568,202 @@ fn float_dict_round_trips_hits_and_misses() {
         other => panic!("expected Float64, got {other:?}"),
     }
 }
+
+#[test]
+fn fixed_size_list_float16_and_float32_roundtrip_native_arrow() {
+    use arrow_array::builder::{FixedSizeListBuilder, Float16Builder, Float32Builder};
+    use arrow_array::{Array, Float16Array, ListArray};
+    use arrow_schema::DataType;
+    use half::f16;
+
+    // Build FixedSizeList<Float16>(4) and FixedSizeList<Float32>(3) with a null row.
+    // Include a sliced prefix row to verify FixedSizeListArray offset handling.
+    let mut f16_builder = FixedSizeListBuilder::new(Float16Builder::new(), 4);
+    let prefix_f16 = [
+        f16::from_f32(99.0),
+        f16::from_f32(98.0),
+        f16::from_f32(97.0),
+        f16::from_f32(96.0),
+    ];
+    let row0_f16 = [
+        f16::from_f32(1.5),
+        f16::from_f32(-0.25),
+        f16::from_f32(0.0),
+        f16::from_bits(0x8000), // -0.0 in f16
+    ];
+    let row2_f16 = [
+        f16::from_f32(65504.0), // f16::MAX
+        f16::from_bits(0x0001), // smallest positive subnormal f16
+        f16::from_f32(-42.5),
+        f16::from_f32(3.125),
+    ];
+    f16_builder.values().append_slice(&prefix_f16);
+    f16_builder.append(true);
+    f16_builder.values().append_slice(&row0_f16);
+    f16_builder.append(true);
+    f16_builder.values().append_slice(&[f16::from_f32(0.0); 4]);
+    f16_builder.append(false); // null row
+    f16_builder.values().append_slice(&row2_f16);
+    f16_builder.append(true);
+    let f16_fsl: ArrayRef = Arc::new(f16_builder.finish().slice(1, 3));
+
+    let mut f32_builder = FixedSizeListBuilder::new(Float32Builder::new(), 3);
+    f32_builder.values().append_slice(&[9.0, 8.0, 7.0]);
+    f32_builder.append(true);
+    f32_builder.values().append_slice(&[0.125, -2.5, 1024.75]);
+    f32_builder.append(true);
+    f32_builder.values().append_slice(&[0.0, 0.0, 0.0]);
+    f32_builder.append(false); // null row
+    f32_builder.values().append_slice(&[-0.0, 3.5, 42.25]);
+    f32_builder.append(true);
+    let f32_fsl: ArrayRef = Arc::new(f32_builder.finish().slice(1, 3));
+
+    let cols = vec![
+        RowPackColumn {
+            name: "emb16".to_string(),
+            logical_type: IngestedType::Float16Array,
+            fixed_len: Some(4),
+            precision: None,
+            scale: None,
+        },
+        RowPackColumn {
+            name: "emb32".to_string(),
+            logical_type: IngestedType::Float32Array,
+            fixed_len: Some(3),
+            precision: None,
+            scale: None,
+        },
+    ];
+    let mut ctx_builder = RowPackContextBuilder::new(cols, RowPackConfig::default());
+    let col_arrays = vec![f16_fsl.clone(), f32_fsl.clone()];
+    let hints = vec![RowAccessHints::default(); 2];
+    let mut access = RowAccess::new(hints, RowAccessStats::new(None));
+    access.set_cols(&col_arrays);
+    for row in 0..3 {
+        access.set_row(row);
+        ctx_builder.observe_row_from_access(&mut access).unwrap();
+    }
+    let ctx = ctx_builder.finish().unwrap();
+    assert!(matches!(
+        ctx.columns[0].encoding,
+        ColumnEncoding::FixedFloatArray {
+            storage: FloatStorage::F16,
+            len: 4
+        }
+    ));
+    assert!(matches!(
+        ctx.columns[1].encoding,
+        ColumnEncoding::FixedFloatArray {
+            storage: FloatStorage::F32,
+            len: 3
+        }
+    ));
+
+    let encoder = RowPackEncoder::new(ctx.clone()).unwrap();
+    let mut scratch = RowPackScratch::new(&ctx);
+    let mut encoded_rows = Vec::new();
+    for row in 0..3 {
+        access.set_row(row);
+        let mut out = Vec::new();
+        encoder
+            .encode_row_from_access(&mut access, &mut out, &mut scratch)
+            .unwrap();
+        encoded_rows.push(out);
+    }
+
+    let decoder = RowPackDecoder::new(ctx).unwrap();
+    let batch = decoder.decode_batch_to_arrow(&encoded_rows, &[0, 1]).unwrap();
+
+    // Verify native Arrow types: List<Float16> and List<Float32>
+    match batch.schema().field(0).data_type() {
+        DataType::List(item) => assert_eq!(item.data_type(), &DataType::Float16),
+        other => panic!("expected List<Float16>, got {other:?}"),
+    }
+    match batch.schema().field(1).data_type() {
+        DataType::List(item) => assert_eq!(item.data_type(), &DataType::Float32),
+        other => panic!("expected List<Float32>, got {other:?}"),
+    }
+
+    let dec16 = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    assert!(!dec16.is_null(0));
+    assert!(dec16.is_null(1));
+    assert!(!dec16.is_null(2));
+    let dec16_row0 = dec16.value(0);
+    let dec16_row0 = dec16_row0
+        .as_any()
+        .downcast_ref::<Float16Array>()
+        .unwrap();
+    assert_eq!(
+        dec16_row0
+            .values()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        row0_f16.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    let dec16_row2 = dec16.value(2);
+    let dec16_row2 = dec16_row2
+        .as_any()
+        .downcast_ref::<Float16Array>()
+        .unwrap();
+    assert_eq!(
+        dec16_row2
+            .values()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        row2_f16.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    let dec32 = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    assert!(!dec32.is_null(0));
+    assert!(dec32.is_null(1));
+    assert!(!dec32.is_null(2));
+    let dec32_row0 = dec32.value(0);
+    let dec32_row0 = dec32_row0
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .unwrap();
+    assert_eq!(dec32_row0.values(), &[0.125f32, -2.5, 1024.75]);
+    let dec32_row2 = dec32.value(2);
+    let dec32_row2 = dec32_row2
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .unwrap();
+    assert_eq!(dec32_row2.values(), &[-0.0f32, 3.5, 42.25]);
+
+    // Verify builder_value_bytes accounts for Float16Builder element bytes (2 bytes/elem).
+    let (field, mut builder) =
+        crate::make_arrow_builder("emb16", IngestedType::Float16Array, 4, TimeUnit::Seconds)
+            .unwrap();
+    assert_eq!(
+        field.data_type(),
+        &DataType::new_list(DataType::Float16, true)
+    );
+    let mut dscratch = RowPackDecodeScratch::default();
+    let mut builders = vec![builder];
+    decoder
+        .decode_row_to_builders(&encoded_rows[0], &mut builders, &[true, false], &mut dscratch)
+        .unwrap();
+    assert_eq!(crate::builder_value_bytes(builders[0].as_ref()), 4 * 2);
+    decoder
+        .decode_row_to_builders(&encoded_rows[1], &mut builders, &[true, false], &mut dscratch)
+        .unwrap();
+    assert_eq!(crate::builder_value_bytes(builders[0].as_ref()), 4 * 2);
+    decoder
+        .decode_row_to_builders(&encoded_rows[2], &mut builders, &[true, false], &mut dscratch)
+        .unwrap();
+    assert_eq!(crate::builder_value_bytes(builders[0].as_ref()), 8 * 2);
+    builder = builders.pop().unwrap();
+    let finished = builder.finish();
+    assert_eq!(finished.len(), 3);
+    assert_eq!(finished.null_count(), 1);
+}

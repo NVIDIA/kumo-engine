@@ -404,3 +404,20 @@ def test_single_file_finalizes_writer_without_owning_output(failure):
     assert pq.read_table(pa.BufferReader(output.getvalue())).to_pydict() == {
         "id": [1, 2]
     }
+
+
+def test_unsupported_columns_accepts_fixed_size_lists():
+    from kumo_core.sources.arrow_parquet import unsupported_columns
+
+    schema = pa.schema([
+        ("emb16", pa.list_(pa.float16(), 4)),
+        ("emb32", pa.list_(pa.float32(), 4)),
+        ("emb64", pa.list_(pa.float64(), 4)),
+        ("ids", pa.list_(pa.int64(), 3)),
+        ("tags", pa.list_(pa.string(), 2)),
+        ("flags", pa.list_(pa.bool_(), 2)),
+        ("bad_fsl", pa.list_(pa.struct([("x", pa.int64())]), 2)),
+    ])
+    assert unsupported_columns(schema) == [
+        ("bad_fsl", pa.list_(pa.struct([("x", pa.int64())]), 2)),
+    ]

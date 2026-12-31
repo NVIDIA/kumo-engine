@@ -653,7 +653,14 @@ class SequenceTensorMapper(TensorMapper[MultiEmbeddingTensor]):
                 values=torch.empty(0, self.max_length, device=device),
                 offset=torch.tensor([0, self.max_length], device=device),
             )
-        assert isinstance(array, pa.ListArray)
+        assert isinstance(
+            array, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)
+        )
+        if isinstance(array, pa.FixedSizeListArray):
+            values, offsets = _list_values_and_offsets(array)
+            return self._pad_or_truncate(
+                values.to_numpy(zero_copy_only=False), offsets, device
+            )
         return self._pad_or_truncate(
             array.values.to_numpy(), array.offsets.to_numpy(), device
         )

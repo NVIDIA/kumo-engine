@@ -371,3 +371,67 @@ def test_null_type_sequences_follow_default_float_dtype() -> None:
     assert result.values.dtype == torch.get_default_dtype()
     assert result.values.isnan().all()
     assert result.offset.tolist() == [0, 3]
+
+
+@pytest.mark.parametrize("value_type", [pa.float16(), pa.float32()], ids=str)
+@pytest.mark.parametrize("max_length", [2, 4, 6])
+@pytest.mark.usefixtures("default_dtype")
+def test_fixed_size_list_float16_and_float32_forward_and_post_forward(
+    value_type: pa.DataType,
+    max_length: int,
+) -> None:
+    """FixedSizeList<float16|float32> works in forward and post_forward."""
+    rows = [[1.0, 2.0, 3.0, 4.0], None, [5.0, -0.5, 0.25, 8.0]]
+    np_dtype = np.float16 if pa.types.is_float16(value_type) else np.float32
+    flat = pa.array(
+        np.array(
+            [1.0, 2.0, 3.0, 4.0, 99.0, 99.0, 99.0, 99.0, 5.0, -0.5, 0.25, 8.0],
+            dtype=np_dtype,
+        ),
+        type=value_type,
+    )
+    arr = pa.FixedSizeListArray.from_arrays(
+        flat, 4, mask=pa.array([False, True, False])
+    )
+    mapper = SequenceTensorMapper(min_length=0, max_length=max_length)
+
+    expected = torch.full(
+        (3, max_length), float("nan"), dtype=torch.get_default_dtype()
+    )
+    width = min(4, max_length)
+    expected[0, :width] = torch.tensor(
+        rows[0][:width], dtype=torch.get_default_dtype()
+    )
+    expected[2, :width] = torch.tensor(
+        rows[2][:width], dtype=torch.get_default_dtype()
+    )
+
+    for out in (mapper(arr), mapper.post_forward(arr)):
+        assert out.values.dtype == torch.get_default_dtype()
+        assert out.offset.tolist() == [0, max_length]
+        torch.testing.assert_close(out.values, expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("list_fn", [pa.list_, pa.large_list], ids=["list", "large_list"])
+@pytest.mark.parametrize("value_type", [pa.float16(), pa.float32()], ids=str)
+@pytest.mark.usefixtures("default_dtype")
+def test_list_and_large_list_float16_post_forward(
+    list_fn,
+    value_type: pa.DataType,
+) -> None:
+    """List<float16|float32> and LargeList<float16|float32> work in post_forward."""
+    np_dtype = np.float16 if pa.types.is_float16(value_type) else np.float32
+    values = pa.array(np.array([1.0, 2.5, -0.5, 4.0, 8.0], dtype=np_dtype), type=value_type)
+    offsets_type = pa.int64() if list_fn is pa.large_list else pa.int32()
+    arr_cls = pa.LargeListArray if list_fn is pa.large_list else pa.ListArray
+    arr = arr_cls.from_arrays(pa.array([0, 2, 5], type=offsets_type), values)
+
+    mapper = SequenceTensorMapper(min_length=0, max_length=4)
+    out = mapper.post_forward(arr)
+    expected = torch.tensor(
+        [[1.0, 2.5, float("nan"), float("nan")], [-0.5, 4.0, 8.0, float("nan")]],
+        dtype=torch.get_default_dtype(),
+    )
+    assert out.values.dtype == torch.get_default_dtype()
+    assert out.offset.tolist() == [0, 4]
+    torch.testing.assert_close(out.values, expected, equal_nan=True)
