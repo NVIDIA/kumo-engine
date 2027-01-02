@@ -297,6 +297,43 @@ column by column, without building a Python record per event. It refuses raw typ
 that a model tensor can't hold (strings, dates, decimals) before fetching any
 rows, rather than converting them.
 
+### Full-history aggregate inputs
+
+Use the Kumo-Transaction graph schema and its matching PyTorch schema to
+export a shared-cutoff aggregate bank from an existing snapshot.
+
+<!-- test: skip (snapshot and schema belong to the caller) -->
+```python
+from datetime import UTC, datetime
+
+import kumo.pytorch as kp
+from kumo.pytorch.history_bank import compile_history_bank
+
+engine = kp.DiskGraphEngine.from_snapshot(snapshot)
+source = engine.open(None, pytorch_schema)
+try:
+    bank = compile_history_bank(
+        source, transaction_schema.to_dict(), datetime(2026, 6, 30, tzinfo=UTC), "bank"
+    )
+finally:
+    source.close()
+```
+
+Each table clock must identify when its row and foreign keys first became
+available. The cutoff is strict and applies at every hop, including timed
+intermediate tables. Represent independently timed relationships as tables
+with their own clocks. The compiler reads feature columns and uncapped
+adjacency from DiskGraph and reduces them with Arrow and NumPy. It writes the
+aggregate and peer arrays read by Kumo-Transaction's `AggregateInputs`,
+which fits its normalization on the supplied training roots.
+
+The recipe uses up to six hops with parent-primary-key to child-foreign-key
+relations. Root keys must be integers or UTF-8 strings. Bridge statistics
+retain repeated interactions and shared hubs exclude the query root. Fanout
+limits the peer slots passed to the model. The full aggregate calculation can
+use memory proportional to the projected columns, adjacency, and largest path.
+Categorical discovery uses up to 500,000 visible rows per table in index order.
+
 ### What it supports
 
 The DiskGraph engine supports entity fields, event histories, typed

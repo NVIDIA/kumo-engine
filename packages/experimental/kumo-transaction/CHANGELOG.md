@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an opt-in DiskGraph future-target teacher for exact global numeric
+  reductions across cutoffs, with disk-backed numeric columns and bounded
+  caches for terminal row IDs.
+
 - Encode native future categorical targets across Arrow chunks without
   concatenating raw UTF-8 buffers, preserving vocabularies and null handling
   when a column exceeds the 32-bit string-offset limit.
