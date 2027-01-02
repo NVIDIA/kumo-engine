@@ -6,6 +6,10 @@
   reductions across cutoffs, with disk-backed numeric columns and bounded
   caches for terminal row IDs.
 
+- Encode native future categorical targets across Arrow chunks without
+  concatenating raw UTF-8 buffers, preserving vocabularies and null handling
+  when a column exceeds the 32-bit string-offset limit.
+
 - Bulk-prepare fixed-window native FutureSubgraph targets using DiskGraph
   numeric reductions and indexed categorical counts. Share matching label
   banks across runs with `runtime.future_target_cache`. Prepared benchmark
